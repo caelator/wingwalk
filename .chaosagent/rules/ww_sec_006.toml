@@ -1,0 +1,29 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-006"
+
+[[rules]]
+id = "WW-SEC-006"
+title = "No hardcoded default bridge port 41900"
+severity = "MEDIUM"
+discipline = "static_audit"
+extensions = [
+    "rs",
+    "js",
+]
+pattern = '\b41900\b'
+skip_tests = true
+summary = "Binding or falling back to fixed port 41900 enables localhost port-squatting attacks to intercept bearer tokens."
+remediation = "Default BridgeConfig::port to 0 (ephemeral OS-assigned port) and require explicit loopback scriptSrc/data-bridge origin."
+created_utc = "2026-11-30T21:51:56.496030+00:00"
+
+[[rules.tests.positive]]
+filename = "src/config.rs"
+code = "Self { port: 41900 }"
+
+[[rules.tests.negative]]
+filename = "src/config.rs"
+code = "Self { port: 0 }"

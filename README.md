@@ -43,6 +43,7 @@ When a personal workstation tool, internal dashboard, or native developer app li
 `wingwalk` turns your running native `egui` binary into **living, visually self-aware software**:
 
 - **Visual Select-Area Capture + Headless GPU Camera (`src/vision.rs`):** Draw a box over anything on screen to attach a high-DPI crop + annotated full frame to your prompt, or use `HeadlessCamera` (`vision-wgpu`) to snapshot scenes offscreen at 2x Retina with zero window focus steal.
+- **Watch Me Causal Recorder + Voice Narration (`src/watch.rs`, `src/voice.rs`):** Click **`● Watch Me`** (`Cmd/Ctrl + Shift + R`) to record every pointer click/drag/dwell, keystroke, scroll, frame-time percentile, state/UI diff, network/DOM/CLS metric, and keyframe PNG synchronized with live microphone narration (**"explain it in my own words"** via pure-Rust `cpal` capture + local STT / browser `SpeechRecognition`). Automatic causal anomaly detection flags Dead Clicks, Rage Clicks, Action-Triggered Errors, Slow-Response Jank, Hesitation Hotspots, and Layout Instability before sending the bounded timeline to the AI council.
 - **Auto-Tiered Multi-CLI Routing (`src/council.rs`):**
   - Normal `?` questions route to **1 random non-repeating local AI CLI** (`claude`, `codex`, `gemini`, or `agy`).
   - Warnings, errors, and **Select-Area visual bug reports** automatically convene **all 3 AI families in parallel** across three orthogonal offices (**Physicist · Jurist · Verifier**) using a persistent $D_3$ **derangement router** so no office gets stuck on the same model twice in a row.
@@ -97,7 +98,7 @@ cargo run --release --example capture_docs
 
 ---
 
-## Quickstart: Embed in Any `egui` App
+## Quickstart: 2-Line Plugin Embed (Native `egui`)
 
 Add `wingwalk` to `Cargo.toml`:
 
@@ -106,52 +107,39 @@ Add `wingwalk` to `Cargo.toml`:
 wingwalk = { git = "https://github.com/caelator/wingwalk" }
 ```
 
-Wire it into your `eframe::App::update` loop in ~15 lines:
+Drop it into any `eframe::App` in **2 lines** (auto-loads `wingwalk.toml` if present, auto-detects your stack and CLIs, and falls back to simulation if no CLIs are installed; set `WINGWALK_DISABLED=1` for zero-overhead no-op):
 
 ```rust
-use std::sync::Arc;
-use wingwalk::ui::{
-    CalloutUiState, alert_action_button, begin_frame, help_badge, render_overlay,
-    select_area_button,
-};
-use wingwalk::{
-    CalloutSubject, CliCouncilBackend, RepairPolicy, WingwalkRuntime,
-};
-
 // On startup:
-let backend = Arc::new(CliCouncilBackend::detect());
-let policy = RepairPolicy::new(env!("CARGO_MANIFEST_DIR"));
-let runtime = WingwalkRuntime::new(backend, policy)?;
-let mut ui_state = CalloutUiState::default();
+let mut wingwalk = wingwalk::WingwalkPlugin::auto();
 
-// Inside your frame update(ctx, _frame):
-begin_frame(ctx, &runtime, &ui_state);
-
-egui::TopBottomPanel::top("bar").show(ctx, |ui| {
-    select_area_button(ui, &mut ui_state); // or press Cmd/Ctrl+Shift+S anytime
-});
-
-egui::CentralPanel::default().show(ctx, |ui| {
-    ui.horizontal(|ui| {
-        ui.label("Throughput: 58.2k req/s");
-        help_badge(
-            ui,
-            &runtime,
-            CalloutSubject::info("kpi:rps", "Throughput", "Ingress", "58.2k req/s", "Rolling 60m rate"),
-        );
-    });
-});
-
-render_overlay(ctx, &runtime, &mut ui_state, &serde_json::json!({ "status": "ok" }));
+// Inside eframe::App::update(ctx, _frame):
+wingwalk.ui(ctx);
 ```
+
+### Any Website or Desktop App (Universal Plugin CLI)
+
+- **Websites / React / Next / Vite / Electron / Tauri:**
+  ```bash
+  wingwalk init   # writes wingwalk.toml for your detected stack
+  wingwalk serve  # starts hardened 127.0.0.1 bridge & prints a 1-line <script> tag
+  ```
+- **Any Desktop App (SwiftUI, Flutter, Qt, C++, Terminal):**
+  ```bash
+  wingwalk hud    # floating always-on-top corner bubble + OS region capture
+  ```
 
 ### Feature Flags
 
 | Feature | Default | Enables |
 |---|---|---|
-| `egui` | Yes | Interactive `?` badges, `Explain & Fix` buttons, **Select Area** marquee tool, speech bubble, and background pill (`wingwalk::ui`). |
+| `egui` | Yes | Persistent bottom-right launcher bubble, `?` badges, `Select Area` marquee tool (`wingwalk::ui`). |
+| `hud` | Yes | Standalone universal desktop HUD (`wingwalk hud`, `examples/flightdeck.rs`). |
 | `vision-wgpu` | Yes | Offscreen 2x Retina GPU renderer (`HeadlessCamera`, `RenderConfig`) via `wgpu` + `egui_wgpu`. |
-| `default-features = false` | — | Pure headless core (`council`, `sandbox`, `repair`, `subject`, `CapturedFrame` PNG cropping) with zero GUI/GPU dependencies. |
+| `vision-video` | Yes | Stateful action-replay (`HeadlessSession`, `ActionScript`, `Target::Text`) + streaming APNG / GIF / PNG-frames / optional `ffmpeg` MP4 + visual diff. |
+| `bridge` | Yes | Hardened `127.0.0.1` web bridge + `<wingwalk-bubble>` Shadow DOM widget + `wingwalk` CLI binary. |
+| `voice` | Yes | Pure-Rust live microphone audio capture (`cpal`), 16 kHz mono WAV resampling, energy VAD, and local speech-to-text (`stt_cmd`, Whisper CLI, or signed macOS `SFSpeechRecognizer`). |
+| `default-features = false` | — | Pure headless core (`config`, `council` 1..N Collaborate/Murderboard, `sandbox` streaming watchdog, `repair` byte-exact undo/worktree, `CapturedFrame` PNG cropping, `watch` causal engine). |
 
 ---
 
@@ -164,7 +152,7 @@ Every boundary inside `wingwalk` is fail-closed:
 2. **Environment Scrubbing:** Child CLIs start from `env_clear()`, receiving only safe locale/home variables and `PATH` — app secrets, API tokens, and custody keys in memory or env are never forwarded.
 3. **Ephemeral Read-Only Explanations:** `?` and Select-Area diagnostics run inside empty `/tmp` sandboxes (`EphemeralSandbox`) deleted on `Drop`, with telemetry wrapped in `<UNTRUSTED_TELEMETRY_JSON>` fences.
 4. **Human Approval Gate:** No code-writing CLI runs until the user explicitly clicks **`Approve Fix & Wingwalk`**.
-5. **Post-Patch Gates:** Modified files must match `RepairPolicy::allowed_extensions` (`["rs", "toml"]`) and pass `cargo test` before building and codesigning.
+5. **Post-Patch Gates:** Modified files must match `RepairPolicy::allowed_extensions` (`["rs", "toml"]`) — and note that `.rs` / `.toml` includes `build.rs` and `Cargo.toml` during `cargo test`, which is why `wingwalk` is strictly for trusted local developer workstations — and pass `cargo test` before building and codesigning.
 
 ---
 

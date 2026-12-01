@@ -1,6 +1,25 @@
 use crate::vision::VisualAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
+
+/// Causal Watch Me recording bundle attached to a [`CalloutSubject`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchAttachment {
+    pub session_id: String,
+    pub bundle_json_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_wav_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframe_paths: Vec<PathBuf>,
+    pub transcript: String,
+    pub timeline_digest: String,
+    pub duration_ms: u64,
+    pub event_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_summary: Vec<String>,
+}
 
 /// Describes the UI widget, metric, alert, or boxed screen region the user clicked inside the app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +40,9 @@ pub struct CalloutSubject {
     /// Optional 2x Retina visual capture (`crop_png_path` + `annotated_full_png_path`) from Select Area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual: Option<VisualAttachment>,
+    /// Optional Watch Me causal recording + voice narration bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchAttachment>,
 }
 
 impl CalloutSubject {
@@ -41,6 +63,7 @@ impl CalloutSubject {
             ui_hint: ui_hint.into(),
             is_warning_or_error: false,
             visual: None,
+            watch: None,
         }
     }
 
@@ -61,6 +84,7 @@ impl CalloutSubject {
             ui_hint: ui_hint.into(),
             is_warning_or_error: true,
             visual: None,
+            watch: None,
         }
     }
 
@@ -84,6 +108,34 @@ impl CalloutSubject {
             ui_hint: desc,
             is_warning_or_error: true,
             visual: Some(attachment),
+            watch: None,
+        }
+    }
+
+    /// Creates a causal Watch Me recording callout with action/response timeline and voice narration.
+    #[must_use]
+    pub fn watch_session(
+        element_id: impl Into<String>,
+        title: impl Into<String>,
+        user_note: impl Into<String>,
+        watch: WatchAttachment,
+        visual: Option<VisualAttachment>,
+    ) -> Self {
+        let summary = format!(
+            "{:.1}s · {} events · {} anomalies",
+            watch.duration_ms as f64 / 1000.0,
+            watch.event_count,
+            watch.anomaly_summary.len()
+        );
+        Self {
+            element_id: element_id.into(),
+            title: title.into(),
+            category: "Watch Me Session".to_owned(),
+            current_value: summary,
+            ui_hint: user_note.into(),
+            is_warning_or_error: true,
+            visual,
+            watch: Some(watch),
         }
     }
 }
@@ -190,11 +242,97 @@ impl RoutingMode {
     }
 }
 
+/// Multi-agent deliberation protocol selectable in config or live in the bubble.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliberationMode {
+    /// 1 round: selected seat(s) run independently in parallel (1..N seats).
+    #[default]
+    Parallel,
+    /// 2 rounds: seats analyze in R1 then synthesize a stronger unified plan in R2 (N >= 2).
+    Collaborate,
+    /// 2 rounds: 1 Lead Proposer drafts a plan in R1 and N-1 panelists stress-test it in R2 (N > 2).
+    Murderboard,
+}
+
+impl DeliberationMode {
+    /// Human-readable display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Parallel => "Parallel",
+            Self::Collaborate => "Collaborate",
+            Self::Murderboard => "Murderboard",
+        }
+    }
+
+    /// Minimum number of enabled seats required for this protocol.
+    #[must_use]
+    pub const fn min_seats(self) -> usize {
+        match self {
+            Self::Parallel => 1,
+            Self::Collaborate => 2,
+            Self::Murderboard => 3,
+        }
+    }
+}
+
+/// Panelist verdict emitted during Round 2 of a Murderboard cross-examination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MurderboardVerdict {
+    #[default]
+    Approve,
+    Amend,
+    Kill,
+}
+
+/// Structured adversarial finding returned by a Murderboard panelist in Round 2.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MurderboardObjection {
+    pub office: String,
+    pub seat_id: String,
+    /// `"blocker"`, `"major"`, or `"minor"`.
+    pub severity: String,
+    pub summary: String,
+    #[serde(default)]
+    pub counterexample: String,
+    #[serde(default)]
+    pub verdict: MurderboardVerdict,
+}
+
+/// Live streaming liveness status for one seat during an active explain/deliberation job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatLiveStatus {
+    pub seat_id: String,
+    pub office: String,
+    pub adapter: String,
+    pub round: u8,
+    /// `"running"`, `"idle_warn"`, `"done"`, `"failed"`, or `"canceled"`.
+    pub state: String,
+    pub started_at_ms: u64,
+    pub last_activity_ms: u64,
+    pub bytes_received: usize,
+    pub last_note: String,
+}
+
+/// Bounded telemetry event or error entry captured in the app's rolling ring buffer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppEvent {
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+}
+
 /// Individual seat contribution inside a multi-seat council deliberation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatOpinion {
-    /// Chartered office (`"Physicist"`, `"Jurist"`, `"Verifier"`, or `"Single"`).
+    /// Chartered office (`"Physicist"`, `"Jurist"`, `"Verifier"`, `"Architect"`, `"SecurityAuditor"`, or `"Single"`).
     pub office: String,
     /// Canonical seat identifier.
     pub seat_id: String,
@@ -207,7 +345,7 @@ pub struct SeatOpinion {
 }
 
 /// Structured diagnosis produced by an explain request.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnosis {
     /// Crisp one-line summary of the finding.
@@ -232,6 +370,18 @@ pub struct Diagnosis {
     pub models_used: Vec<String>,
     /// Individual opinions when multiple seats deliberated.
     pub seat_notes: Vec<SeatOpinion>,
+    /// Deliberation protocol used (`parallel`, `collaborate`, `murderboard`).
+    #[serde(default)]
+    pub deliberation: DeliberationMode,
+    /// Number of deliberation rounds completed.
+    #[serde(default)]
+    pub round_count: u8,
+    /// Structured adversarial findings from Round 2 of a Murderboard.
+    #[serde(default)]
+    pub murderboard_objections: Vec<MurderboardObjection>,
+    /// True when at least one Murderboard panelist issued a `blocker` or `kill` verdict.
+    #[serde(default)]
+    pub murderboard_blocked: bool,
 }
 
 /// Request sent to a [`crate::council::CouncilBackend`] to explain a [`CalloutSubject`].
@@ -244,6 +394,18 @@ pub struct ExplainRequest {
     pub prior_turns: Vec<(String, String)>,
     pub app_context: Value,
     pub exclude_seat_id: Option<String>,
+    /// Deliberation protocol (`Parallel`, `Collaborate`, `Murderboard`).
+    #[serde(default)]
+    pub deliberation: DeliberationMode,
+    /// Explicit subset of seat IDs selected by the user (empty = use routing/seat_count).
+    #[serde(default)]
+    pub selected_seats: Vec<String>,
+    /// Optional explicit number of seats (1..N) when `selected_seats` is empty.
+    #[serde(default)]
+    pub seat_count: Option<usize>,
+    /// Recent events/errors from the rolling ring buffer attached to the prompt context.
+    #[serde(default)]
+    pub recent_events: Vec<AppEvent>,
 }
 
 /// Lifecycle phase of an in-app self-repair job.
@@ -254,6 +416,7 @@ pub enum RepairPhase {
     Idle,
     DeliberatingFixPlan,
     PatchingSource,
+    AwaitingDiffApproval,
     TestingAndBuilding,
     SigningAndInstalling,
     Relaunching,
@@ -274,6 +437,12 @@ impl RepairPhase {
                 | Self::Relaunching
         )
     }
+
+    /// Whether the repair pipeline is paused waiting for explicit human diff approval.
+    #[must_use]
+    pub const fn is_awaiting_approval(self) -> bool {
+        matches!(self, Self::AwaitingDiffApproval)
+    }
 }
 
 /// Live status snapshot of an in-flight or completed self-repair job.
@@ -289,4 +458,25 @@ pub struct RepairProgress {
     pub verification_note: Option<String>,
     pub relaunch_scheduled: bool,
     pub error: Option<String>,
+    /// Unified diff of changes applied during this repair job.
+    #[serde(default)]
+    pub patch_diff: Option<String>,
+    /// SHA-256 hex digest of the staged diff required when approving execution.
+    #[serde(default)]
+    pub patch_sha256: Option<String>,
+    /// True once verification tests (or non-test build step) have passed for this repair.
+    #[serde(default)]
+    pub verified: bool,
+    /// Security warnings flagged during static diff inspection before human approval.
+    #[serde(default)]
+    pub security_warnings: Vec<String>,
+    /// True when byte-exact pre-patch backups exist and can be reverted cleanly.
+    #[serde(default)]
+    pub can_revert: bool,
+    /// True after the user clicked Undo / Revert on this repair job.
+    #[serde(default)]
+    pub reverted: bool,
+    /// Status line from an optional Gate-2 deploy command.
+    #[serde(default)]
+    pub deploy_status: Option<String>,
 }

@@ -15,11 +15,11 @@ use wingwalk::{
 fn sample_diagnosis() -> Diagnosis {
     Diagnosis {
         headline: "Double meter-to-foot conversion (3.28x inflation)".into(),
-        what_happened: "Sensor bus delivers barometric altitude already scaled in feet (33,000 ft), but `convert_baro_altitude()` applies `3.28084` a second time, displaying 108,240 ft.".into(),
+        what_happened: "Sensor bus delivers barometric altitude already scaled in feet (33,000 ft), but `convert_baro_altitude_ft()` applies `3.28` a second time, displaying 108,240 ft.".into(),
         severity: "warn".into(),
         can_fix: true,
-        fix_title: "Remove duplicate * 3.28084 multiplier + add unit test".into(),
-        fix_plan: "Update `src/telemetry.rs` to pass calibrated feet through unchanged, run `cargo test`, rebuild `--release`, codesign, and relaunch.".into(),
+        fix_title: "Remove duplicate * 3.28 multiplier + add unit test".into(),
+        fix_plan: "Update `examples/shared/mod.rs` to pass calibrated feet through unchanged, run `cargo test`, rebuild `--release`, codesign, and relaunch.".into(),
         requires_relaunch: true,
         question_for_user: String::new(),
         seat_summary: "3-Seat Council (D_3 Derangement)".into(),
@@ -47,6 +47,7 @@ fn sample_diagnosis() -> Diagnosis {
                 elapsed_ms: 390,
             },
         ],
+        ..Default::default()
     }
 }
 
@@ -169,6 +170,11 @@ fn main() -> Result<(), String> {
             diagnosis: Some(sample_diagnosis()),
             error: None,
             history: Vec::new(),
+            live_seats: Vec::new(),
+            current_round: 1,
+            total_rounds: 1,
+            idle_warning: None,
+            deliberation: wingwalk::DeliberationMode::Parallel,
         });
 
         let mut ui = CalloutUiState::default();
@@ -201,6 +207,11 @@ fn main() -> Result<(), String> {
             diagnosis: Some(sample_diagnosis()),
             error: None,
             history: Vec::new(),
+            live_seats: Vec::new(),
+            current_round: 1,
+            total_rounds: 1,
+            idle_warning: None,
+            deliberation: wingwalk::DeliberationMode::Parallel,
         });
         rt.seed_repair_progress(
             canon_id.clone(),
@@ -219,6 +230,7 @@ fn main() -> Result<(), String> {
                 verification_note: Some("18/18 workspace tests passed (0 warnings)".into()),
                 relaunch_scheduled: false,
                 error: None,
+                ..Default::default()
             },
         );
 
@@ -260,6 +272,11 @@ fn main() -> Result<(), String> {
             diagnosis: Some(sample_diagnosis()),
             error: None,
             history: Vec::new(),
+            live_seats: Vec::new(),
+            current_round: 1,
+            total_rounds: 1,
+            idle_warning: None,
+            deliberation: wingwalk::DeliberationMode::Parallel,
         });
         rt.seed_repair_progress(
             canon_id,
@@ -273,6 +290,7 @@ fn main() -> Result<(), String> {
                 verification_note: None,
                 relaunch_scheduled: false,
                 error: None,
+                ..Default::default()
             },
         );
 

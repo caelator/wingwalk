@@ -12,30 +12,54 @@ keywords = ["egui", "self-healing", "ai-agents", "screenshot", "gui"]
 categories = ["gui", "development-tools", "development-tools::debugging"]
 
 [features]
-default = ["egui", "vision-wgpu"]
+default = ["egui", "vision-wgpu", "vision-video", "bridge", "webauthn", "hud", "voice"]
 egui = ["dep:egui"]
 vision-wgpu = ["egui", "dep:egui-wgpu", "dep:wgpu", "dep:pollster"]
+vision-video = ["vision-wgpu", "dep:png", "image/gif"]
+bridge = ["webauthn"]
+webauthn = ["dep:p256", "dep:ciborium", "dep:base64"]
+hud = ["egui", "dep:eframe"]
+voice = ["dep:cpal"]
+allow-release = []
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
+ciborium = { version = "0.2", optional = true }
+cpal = { version = "0.15", optional = true }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
 egui = { version = "0.31", optional = true }
 egui-wgpu = { version = "0.31", optional = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
+png = { version = "0.18", optional = true }
 pollster = { version = "0.4", optional = true }
 rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["process", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio = { version = "1.44", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
+toml = "0.8"
 wgpu = { version = "24", optional = true }
 
-[dev-dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+[[bin]]
+name = "wingwalk"
+path = "src/main.rs"
+required-features = ["bridge"]
+
+[[bin]]
+name = "wingwalk-app"
+path = "src/bin/wingwalk_app.rs"
+required-features = ["bridge", "hud"]
 
 [[example]]
 name = "flightdeck"
-required-features = ["egui"]
+required-features = ["hud"]
 
 [[example]]
 name = "capture_docs"
 required-features = ["vision-wgpu"]
+
+[[example]]
+name = "record_demo"
+required-features = ["vision-video"]

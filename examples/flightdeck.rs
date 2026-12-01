@@ -59,6 +59,11 @@ fn main() -> eframe::Result<()> {
         .expect("tokio runtime init")
         .with_canonicalizer(Arc::new(shared::flightdeck_canonicalizer()));
 
+    let ui_state = CalloutUiState {
+        show_launcher_bubble: true,
+        ..Default::default()
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]),
         ..Default::default()
@@ -70,7 +75,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |_cc| {
             Ok(Box::new(FlightDeckApp {
                 runtime,
-                ui_state: CalloutUiState::default(),
+                ui_state,
                 dark: true,
                 themed: false,
                 mode_badge,

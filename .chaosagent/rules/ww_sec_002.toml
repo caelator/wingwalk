@@ -1,0 +1,26 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-002"
+
+[[rules]]
+id = "WW-SEC-002"
+title = "No /bin/sh -c shell execution in app relaunch"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'Command::new\("/bin/sh"\)'
+skip_tests = true
+summary = "Spawning /bin/sh -c for application relaunch introduces shell interpolation risk."
+remediation = "Spawn /usr/bin/open or std::env::current_exe() directly via Command::new without a shell."
+created_utc = "2026-11-30T21:51:56.142857+00:00"
+
+[[rules.tests.positive]]
+filename = "src/repair.rs"
+code = 'std::process::Command::new("/bin/sh").args(["-c", &script]).spawn();'
+
+[[rules.tests.negative]]
+filename = "src/repair.rs"
+code = 'std::process::Command::new("/usr/bin/open").arg("-n").arg(bundle).spawn();'

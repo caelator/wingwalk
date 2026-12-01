@@ -71,4 +71,32 @@ pub enum Error {
     /// JSON serialization or deserialization error.
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+
+    /// Configuration parsing or validation error (`wingwalk.toml`).
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    /// Operation was canceled by the user.
+    #[error("operation canceled by user")]
+    Canceled,
+
+    /// Action-replay UI target could not be located in the rendered frame.
+    #[error("UI target not found: {0}")]
+    TargetNotFound(String),
+
+    /// Requested external encoder or video tool is unavailable.
+    #[error("missing external encoder: {0}")]
+    MissingEncoder(String),
+
+    /// Localhost web bridge error.
+    #[error("bridge error: {0}")]
+    Bridge(String),
+
+    /// Voice capture or local speech-to-text transcription error.
+    #[error("voice capture/transcription error: {0}")]
+    Voice(String),
+
+    /// Watch Me recording session error.
+    #[error("watch session error: {0}")]
+    Watch(String),
 }

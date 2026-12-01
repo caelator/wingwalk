@@ -1,3 +1,6 @@
 /target
 *.tmp
 .DS_Store
+/.chaosagent/leases/
+/.chaosagent/cache/
+/.chaosagent/traces/

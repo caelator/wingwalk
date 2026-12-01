@@ -2,7 +2,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke
 use serde_json::{Value, json};
 use wingwalk::ui::{
     CalloutUiState, alert_action_button, begin_frame, help_badge, render_overlay,
-    select_area_button,
+    select_area_button, voice_mic_button, watch_me_button,
 };
 use wingwalk::{CalloutSubject, RuleCanonicalizer, WingwalkRuntime};
 
@@ -72,6 +72,33 @@ pub fn install_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals(visuals);
 }
 
+/// Planted unit-conversion bug: `sensor_bus_altitude_ft` already arrives in calibrated feet,
+/// so multiplying by `3.28` inflates FL330 (33,000 ft) to 108,240 ft.
+#[must_use]
+pub fn convert_baro_altitude_ft(sensor_bus_altitude_ft: f64) -> f64 {
+    sensor_bus_altitude_ft * 3.28
+}
+
+#[must_use]
+pub fn format_feet(ft: f64) -> String {
+    let rounded = if ft.is_finite() {
+        ft.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+    } else {
+        0
+    };
+    let sign = if rounded < 0 { "-" } else { "" };
+    let digits = rounded.unsigned_abs().to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let formatted: String = grouped.chars().rev().collect();
+    format!("{sign}{formatted} ft")
+}
+
 #[must_use]
 pub fn flightdeck_canonicalizer() -> RuleCanonicalizer {
     RuleCanonicalizer::new().with_rule(
@@ -82,22 +109,24 @@ pub fn flightdeck_canonicalizer() -> RuleCanonicalizer {
 
 #[must_use]
 pub fn altitude_alert_subject(surface_id: &str) -> CalloutSubject {
+    let displayed = format_feet(convert_baro_altitude_ft(33_000.0));
     CalloutSubject::alert(
         surface_id,
         "Sensor Unit Mismatch · Altitude 3.28x High",
         "Flight Telemetry",
-        "108,240 ft (raw 33,000 m treated as ft)",
-        "src/telemetry.rs :: convert_baro_altitude() multiplies meters by 3.28084 twice",
+        format!("{displayed} (raw 33,000 ft treated as m)"),
+        "examples/shared/mod.rs :: convert_baro_altitude_ft() multiplies calibrated feet by 3.28 a second time",
     )
 }
 
 #[must_use]
 pub fn app_context_json() -> Value {
+    let displayed = convert_baro_altitude_ft(33_000.0);
     json!({
         "app": "FlightDeck Telemetry",
         "busRateHz": 50,
-        "baroRawMeters": 33000.0,
-        "displayedFeet": 108240.0,
+        "baroRawFeet": 33000.0,
+        "displayedFeet": displayed,
         "expectedFeet": 33000.0,
         "cabinPressurePsi": 10.9,
         "fuelFlowKgMin": 41.2,
@@ -132,6 +161,9 @@ pub fn draw_flightdeck_frame(
     mode_badge: &str,
 ) {
     let pal = Palette::for_mode(*dark);
+    let computed_alt_ft = convert_baro_altitude_ft(33_000.0);
+    let computed_alt_str = format_feet(computed_alt_ft);
+    let alt_mismatch = (computed_alt_ft - 33_000.0).abs() > 1.0;
     begin_frame(ctx, runtime, ui_state);
 
     egui::TopBottomPanel::top("flightdeck_top")
@@ -181,14 +213,28 @@ pub fn draw_flightdeck_frame(
                     ui.add_space(6.0);
                     let _ = select_area_button(ui, ui_state);
                     ui.add_space(6.0);
+                    let _ = watch_me_button(ui, ui_state, runtime, true);
+                    ui.add_space(6.0);
+                    let _ = voice_mic_button(ui, ui_state);
+                    ui.add_space(6.0);
                     pill(ui, mode_badge, pal.muted, pal.surface_alt, pal.border);
                     ui.add_space(6.0);
-                    let _ = alert_action_button(
-                        ui,
-                        runtime,
-                        altitude_alert_subject("header:altitude_warn"),
-                        "1 Active Warning · Explain & Fix",
-                    );
+                    if alt_mismatch {
+                        let _ = alert_action_button(
+                            ui,
+                            runtime,
+                            altitude_alert_subject("header:altitude_warn"),
+                            "1 Active Warning · Explain & Fix",
+                        );
+                    } else {
+                        pill(
+                            ui,
+                            "All Systems Nominal",
+                            pal.green,
+                            pal.green_soft,
+                            pal.green.gamma_multiply(0.35),
+                        );
+                    }
                 });
             });
         });
@@ -250,42 +296,46 @@ pub fn draw_flightdeck_frame(
 
             ui.add_space(16.0);
 
-            // Planted bug alert banner (shares canonical problem ID with header alert!)
-            Frame::new()
-                .fill(pal.amber_soft)
-                .stroke(Stroke::new(1.2, pal.amber.gamma_multiply(0.7)))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Planted Bug · Barometric Altitude Unit Mismatch")
+            if alt_mismatch {
+                // Planted bug alert banner (shares canonical problem ID with header alert!)
+                Frame::new()
+                    .fill(pal.amber_soft)
+                    .stroke(Stroke::new(1.2, pal.amber.gamma_multiply(0.7)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(
+                                        "Planted Bug · Barometric Altitude Unit Mismatch",
+                                    )
                                     .size(14.5)
                                     .strong()
                                     .color(pal.amber),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(
-                                    "Displayed altitude (108,240 ft) disagrees with raw pressure sensor (33,000 ft) by 3.28x. Click Explain & Fix to convene the 3-AI council and patch it mid-flight.",
-                                )
-                                .size(12.0)
-                                .color(pal.text),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let _ = alert_action_button(
-                                ui,
-                                runtime,
-                                altitude_alert_subject("banner:altitude_mismatch"),
-                                "Explain & Fix",
-                            );
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Displayed altitude ({computed_alt_str}) disagrees with raw pressure sensor (33,000 ft) by 3.28x. Click Explain & Fix to convene the 3-AI council and patch it mid-flight.",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let _ = alert_action_button(
+                                    ui,
+                                    runtime,
+                                    altitude_alert_subject("banner:altitude_mismatch"),
+                                    "Explain & Fix",
+                                );
+                            });
                         });
                     });
-                });
 
-            ui.add_space(16.0);
+                ui.add_space(16.0);
+            }
 
             ui.columns(2, |cols| {
                 card(&mut cols[0], pal, |ui| {
@@ -312,7 +362,12 @@ pub fn draw_flightdeck_frame(
                     });
                     ui.add_space(10.0);
                     for (chan, val, state, ok) in [
-                        ("BARO_ALT_COMPUTED", "108,240 ft", "UNIT_ERR", false),
+                        (
+                            "BARO_ALT_COMPUTED",
+                            computed_alt_str.as_str(),
+                            if alt_mismatch { "UNIT_ERR" } else { "NOMINAL" },
+                            !alt_mismatch,
+                        ),
                         ("BARO_ALT_RAW", "33,000 ft", "NOMINAL", true),
                         ("MACH_CRUISE", "0.842 M", "NOMINAL", true),
                         ("SAT_OUTSIDE", "-51.4 C", "NOMINAL", true),

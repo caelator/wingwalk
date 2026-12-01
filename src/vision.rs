@@ -161,7 +161,7 @@ impl CapturedFrame {
         Ok(out.into_inner())
     }
 
-    /// Saves the frame as a PNG file, creating parent directories if necessary.
+    /// Saves the frame as a private (`0o600` on Unix) PNG file, creating parent directories if necessary.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -169,13 +169,19 @@ impl CapturedFrame {
         {
             fs::create_dir_all(parent)?;
         }
-        image::save_buffer(
-            path,
-            &self.rgba,
-            self.width_px,
-            self.height_px,
-            image::ColorType::Rgba8,
-        )?;
+        let png_bytes = self.encode_png()?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write;
+        let mut file = opts.open(path)?;
+        file.write_all(&png_bytes)?;
+        file.flush()?;
+        let _ = crate::sandbox::set_private_file_permissions(path);
         Ok(())
     }
 
