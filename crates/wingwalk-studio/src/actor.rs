@@ -1783,81 +1783,120 @@ fn handle_bridge_stage_repair(
     body: &Value,
 ) -> std::result::Result<Value, BridgeError> {
     let cid = parse_cid_from_body(body)?;
+
+    // Pre-validate `edits` BEFORE allocating a git worktree so invalid/traversal/empty payloads
+    // never spawn a throwaway worktree on disk (F-013).
+    let edits_obj = body
+        .get("edits")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            BridgeError::BadRequest(
+                "`edits` must be a non-empty object mapping relative paths to string or null"
+                    .into(),
+            )
+        })?;
+
+    let mut validated_edits: Vec<(PathBuf, Option<&str>)> = Vec::with_capacity(edits_obj.len());
+    for (rel_path, content_val) in edits_obj {
+        let rel = Path::new(rel_path);
+        wingwalk_repair::validate_rel_path(rel)
+            .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
+        let text_opt = if let Some(text) = content_val.as_str() {
+            Some(text)
+        } else if content_val.is_null() {
+            None
+        } else {
+            return Err(BridgeError::BadRequest(format!(
+                "edit value for `{rel_path}` must be a string or null"
+            )));
+        };
+        validated_edits.push((rel.to_path_buf(), text_opt));
+    }
+
     let (lease, _) = actor
         .workspace
         .prepare_staging(&cid)
         .map_err(|e| BridgeError::Internal(e.to_string()))?;
 
-    // Optional inline file edits (used by Studio UI, burn-in harness, or deterministic scripted repairs).
-    if let Some(edits) = body.get("edits").and_then(Value::as_object) {
-        for (rel_path, content_val) in edits {
-            let rel = std::path::Path::new(rel_path);
-            wingwalk_repair::validate_rel_path(rel)
-                .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
+    let stage_result: std::result::Result<Value, BridgeError> = (|| {
+        for (rel, content_opt) in &validated_edits {
             let target = lease.patch_root.join(rel);
-            if let Some(text) = content_val.as_str() {
+            if let Some(text) = content_opt {
                 if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| BridgeError::Internal(e.to_string()))?;
                 }
                 std::fs::write(&target, text.as_bytes())
                     .map_err(|e| BridgeError::Internal(e.to_string()))?;
-            } else if content_val.is_null() && target.is_file() {
+            } else if target.is_file() {
                 std::fs::remove_file(&target).map_err(|e| BridgeError::Internal(e.to_string()))?;
             }
         }
+
+        let cached_diag = actor.diagnoses.get(cid.as_str()).cloned();
+        let (murderboard_blocked, murderboard_objections, questions_for_user) = match cached_diag {
+            Some(ref d) => {
+                let qs = if !d.question_for_user.trim().is_empty() {
+                    vec![d.question_for_user.clone()]
+                } else {
+                    Vec::new()
+                };
+                (d.murderboard_blocked, d.murderboard_objections.clone(), qs)
+            }
+            None => (false, Vec::new(), Vec::new()),
+        };
+
+        let (vm, bundle) = actor
+            .workspace
+            .finalize_staging(
+                &cid,
+                lease.generation,
+                FinalizeStagingInput {
+                    headline: body
+                        .get("headline")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| cached_diag.as_ref().map(|d| d.fix_title.clone()))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Staged repair patch".to_owned()),
+                    summary: body
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| cached_diag.as_ref().map(|d| d.fix_plan.clone()))
+                        .unwrap_or_default(),
+                    auth_tier: AuthTier::HardwareKeyStrict,
+                    gate_kind: ApprovalGateKind::LivePromote,
+                    murderboard_blocked,
+                    murderboard_objections,
+                    questions_for_user,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
+
+        Ok(json!({
+            "staged": true,
+            "canonicalId": cid.as_str(),
+            "generation": lease.generation.0,
+            "patchSha256": vm.patch_sha256,
+            "riskTier": vm.risk_tier,
+            "diffText": bundle.preview_diff,
+            "approval": vm,
+        }))
+    })();
+
+    if stage_result.is_err() {
+        let _ = actor
+            .workspace
+            .reject_repair(&cid, lease.generation, "staging aborted");
+        if lease.isolated_worktree && lease.patch_root.exists() {
+            let _ = std::fs::remove_dir_all(&lease.patch_root);
+        }
     }
 
-    let cached_diag = actor.diagnoses.get(cid.as_str()).cloned();
-    let (murderboard_blocked, murderboard_objections, questions_for_user) = match cached_diag {
-        Some(ref d) => {
-            let qs = if !d.question_for_user.trim().is_empty() {
-                vec![d.question_for_user.clone()]
-            } else {
-                Vec::new()
-            };
-            (d.murderboard_blocked, d.murderboard_objections.clone(), qs)
-        }
-        None => (false, Vec::new(), Vec::new()),
-    };
-
-    let (vm, bundle) = actor
-        .workspace
-        .finalize_staging(
-            &cid,
-            lease.generation,
-            FinalizeStagingInput {
-                headline: body
-                    .get("headline")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| cached_diag.as_ref().map(|d| d.fix_title.clone()))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Staged repair patch".to_owned()),
-                summary: body
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| cached_diag.as_ref().map(|d| d.fix_plan.clone()))
-                    .unwrap_or_default(),
-                auth_tier: AuthTier::HardwareKeyStrict,
-                gate_kind: ApprovalGateKind::LivePromote,
-                murderboard_blocked,
-                murderboard_objections,
-                questions_for_user,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
-
-    Ok(json!({
-        "staged": true,
-        "canonicalId": cid.as_str(),
-        "generation": lease.generation.0,
-        "patchSha256": vm.patch_sha256,
-        "riskTier": vm.risk_tier,
-        "diffText": bundle.preview_diff,
-        "approval": vm,
-    }))
+    stage_result
 }
 
 fn handle_bridge_approve_repair(

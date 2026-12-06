@@ -541,3 +541,136 @@ async fn workspace_wingwalk_toml_allowed_extensions_are_honored_on_boot_and_prof
 
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn f013_rejected_repair_never_leaks_staging_worktrees() {
+    let tmp = TempDir::new("f013-no-wt-leak");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+
+    // Initialize a real git repo so `prepare_staging` allocates real git worktrees!
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    let count_worktrees = || -> usize {
+        git(&["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|l| l.starts_with("worktree "))
+            .count()
+    };
+    assert_eq!(count_worktrees(), 1);
+
+    let profile = ProjectProfile::local("leak-check", "Leak Check", &ws, tmp.path().join("j"));
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let tok = "f013-no-leak-token";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            bridge_token: SecretBytes::new(tok.as_bytes().to_vec()),
+            allow_mutations: true,
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let auth = format!("Bearer {tok}");
+
+    // 1. Path traversal edit -> 400 BEFORE worktree alloc; 0 leaked worktrees.
+    let (st_trav, _, body_trav) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:f013-trav","edits":{"../../etc/evil.rs":"fn bad() {}\n"}}"#,
+    )
+    .await;
+    assert_eq!(st_trav, 400, "traversal must be 400: {body_trav}");
+    assert_eq!(count_worktrees(), 1, "traversal must leak 0 worktrees");
+
+    // 2. Absolute path edit -> 400 BEFORE worktree alloc; 0 leaked worktrees.
+    let (st_abs, _, body_abs) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:f013-abs","edits":{"/tmp/evil.rs":"fn bad() {}\n"}}"#,
+    )
+    .await;
+    assert_eq!(st_abs, 400, "absolute path must be 400: {body_abs}");
+    assert_eq!(count_worktrees(), 1, "absolute path must leak 0 worktrees");
+
+    // 3. Empty/missing edits -> 400 BEFORE worktree alloc; 0 leaked worktrees.
+    let (st_empty, _, body_empty) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:f013-empty","edits":{}}"#,
+    )
+    .await;
+    assert_eq!(st_empty, 400, "empty edits must be 400: {body_empty}");
+    assert_eq!(count_worktrees(), 1, "empty edits must leak 0 worktrees");
+
+    // 4. Disallowed extension (`probe.md`) -> fails during finalize_staging (400), MUST abort & clean up worktree!
+    let (st_md, _, body_md) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br##"{"canonicalId":"session:f013-md","edits":{"probe.md":"# blocked\n"}}"##,
+    )
+    .await;
+    assert_eq!(st_md, 400, "disallowed .md must be 400: {body_md}");
+    assert_eq!(
+        count_worktrees(),
+        1,
+        "disallowed extension failure in finalize_staging must abort & remove worktree"
+    );
+
+    srv.shutdown();
+}
