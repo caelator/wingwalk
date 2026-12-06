@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use thiserror::Error;
 use wingwalk_auth::{WebAuthnManager, WebAuthnPolicy};
@@ -184,6 +184,9 @@ impl AppLaunchArgs {
                 }
                 "--allow-mutations" => out.allow_mutations = true,
                 "--headless" => out.headless = true,
+                psn if psn.starts_with("-psn_") => {
+                    // macOS Finder / LaunchServices passes `-psn_<high>_<low>` on double-click.
+                }
                 other if other.starts_with('-') => {
                     return Err(LauncherError::Usage(format!(
                         "unknown flag `{other}`\n\n{}",
@@ -362,26 +365,112 @@ pub fn discover_web_asset_dir(
     workspace: &Path,
     subdir: &str,
 ) -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let home = wingwalk_sandbox::home_dir();
+    discover_web_asset_dir_with_exe(
+        explicit,
+        exe_path.as_deref(),
+        cwd.as_deref(),
+        workspace,
+        home.as_deref(),
+        subdir,
+    )
+}
+
+#[must_use]
+fn discover_web_asset_dir_with_exe(
+    explicit: Option<&Path>,
+    exe_path: Option<&Path>,
+    cwd: Option<&Path>,
+    workspace: &Path,
+    home: Option<&Path>,
+    subdir: &str,
+) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_dir().then(|| p.to_path_buf());
     }
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = exe_path
         && let Some(exe_dir) = exe.parent()
     {
-        // macOS .app/Contents/MacOS/wingwalk-app -> ../Resources/<subdir>
+        // macOS .app/Contents/MacOS/Wingwalk -> ../Resources/<subdir>
         candidates.push(exe_dir.join("../Resources").join(subdir));
         // Dev build target/debug|release -> ../../web/dist/<subdir>
         candidates.push(exe_dir.join("../../web/dist").join(subdir));
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("web/dist").join(subdir));
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("web/dist").join(subdir));
     }
     candidates.push(workspace.join("web/dist").join(subdir));
+    if let Some(h) = home {
+        candidates.push(
+            h.join("Applications/Wingwalk.app/Contents/Resources")
+                .join(subdir),
+        );
+    }
+    candidates.push(PathBuf::from("/Applications/Wingwalk.app/Contents/Resources").join(subdir));
 
     candidates
         .into_iter()
         .find(|p| p.is_dir() && p.join("index.html").is_file())
+}
+
+/// Resolves the effective workspace directory, gracefully falling back to `home_dir()` when
+/// launched without an explicit workspace argument from `/` or an unwritable working directory
+/// (such as macOS Finder / LaunchServices double-click launches).
+#[must_use]
+pub fn resolve_effective_workspace(
+    requested: &Path,
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if requested != Path::new(".") {
+        return requested.to_path_buf();
+    }
+    if let Some(dir) = cwd
+        && is_usable_default_workspace(dir)
+    {
+        return dir.to_path_buf();
+    }
+    if let Some(h) = home
+        && h.is_dir()
+    {
+        return h.to_path_buf();
+    }
+    cwd.map(Path::to_path_buf)
+        .unwrap_or_else(|| requested.to_path_buf())
+}
+
+fn is_usable_default_workspace(dir: &Path) -> bool {
+    if dir == Path::new("/") || !dir.is_dir() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o222 == 0 {
+            return false;
+        }
+        Command::new("/bin/test")
+            .arg("-w")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Auto-discovers the compiled SwiftPM `wingwalk-helper` binary.
@@ -406,8 +495,12 @@ pub fn start_studio_stack(
     args: &AppLaunchArgs,
     clock: Arc<dyn Clock>,
 ) -> Result<RunningStudioStack> {
-    let canon_ws =
-        std::fs::canonicalize(&args.workspace).unwrap_or_else(|_| args.workspace.clone());
+    let effective_ws = resolve_effective_workspace(
+        &args.workspace,
+        std::env::current_dir().ok().as_deref(),
+        wingwalk_sandbox::home_dir().as_deref(),
+    );
+    let canon_ws = std::fs::canonicalize(&effective_ws).unwrap_or(effective_ws);
     let mut cfg = AppLauncherConfig::from_workspace(&canon_ws);
     if let Some(ref custom_cfg_dir) = args.config_dir {
         cfg.config_dir = custom_cfg_dir.clone();
@@ -744,6 +837,111 @@ mod tests {
         assert_eq!(stack.readiness.protocol_version, PROTOCOL_VERSION);
 
         stack.shutdown();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_macos_launchservices_psn_flags_and_handles_finder_cwd_fallback() {
+        let parsed = AppLaunchArgs::parse([
+            "-psn_0_1234567",
+            "--headless",
+            "--sim",
+            "--webauthn-mode",
+            "off",
+        ])
+        .unwrap();
+        assert_eq!(parsed.workspace, PathBuf::from("."));
+        assert!(parsed.headless);
+        assert_eq!(parsed.webauthn_mode, WebAuthnMode::Off);
+
+        let root = std::env::temp_dir().join(format!("ww-app-finder-{}", random_hex(8)));
+        let fake_home = root.join("home");
+        let writable_cwd = root.join("project");
+        let readonly_cwd = root.join("readonly");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&writable_cwd).unwrap();
+        fs::create_dir_all(&readonly_cwd).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&readonly_cwd, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        // Finder launches with cwd = "/" -> MUST fall back to home_dir().
+        assert_eq!(
+            resolve_effective_workspace(Path::new("."), Some(Path::new("/")), Some(&fake_home)),
+            fake_home
+        );
+        // Unwritable cwd -> MUST fall back to home_dir().
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_effective_workspace(Path::new("."), Some(&readonly_cwd), Some(&fake_home)),
+            fake_home
+        );
+        // Normal writable cwd -> preserved.
+        assert_eq!(
+            resolve_effective_workspace(Path::new("."), Some(&writable_cwd), Some(&fake_home)),
+            writable_cwd
+        );
+        // Explicit workspace arg -> always respected even when cwd = "/".
+        assert_eq!(
+            resolve_effective_workspace(&writable_cwd, Some(Path::new("/")), Some(&fake_home)),
+            writable_cwd
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&readonly_cwd, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_bundle_relative_studio_ui_and_auth_page_from_app_exe() {
+        let root = std::env::temp_dir().join(format!("ww-app-bundle-{}", random_hex(8)));
+        let macos_dir = root.join("Wingwalk.app/Contents/MacOS");
+        let res_ui = root.join("Wingwalk.app/Contents/Resources/studio-ui");
+        let res_auth = root.join("Wingwalk.app/Contents/Resources/auth-page");
+        let fake_home = root.join("home");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&res_ui).unwrap();
+        fs::create_dir_all(&res_auth).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::write(res_ui.join("index.html"), "<!doctype html>").unwrap();
+        fs::write(res_auth.join("index.html"), "<!doctype html>").unwrap();
+        let fake_exe = macos_dir.join("Wingwalk");
+        fs::write(&fake_exe, b"").unwrap();
+
+        let found_ui = discover_web_asset_dir_with_exe(
+            None,
+            Some(&fake_exe),
+            Some(Path::new("/")),
+            &fake_home,
+            Some(&fake_home),
+            "studio-ui",
+        )
+        .expect("bundle-relative studio-ui");
+        assert_eq!(
+            fs::canonicalize(&found_ui).unwrap(),
+            fs::canonicalize(&res_ui).unwrap()
+        );
+
+        let found_auth = discover_web_asset_dir_with_exe(
+            None,
+            Some(&fake_exe),
+            Some(Path::new("/")),
+            &fake_home,
+            Some(&fake_home),
+            "auth-page",
+        )
+        .expect("bundle-relative auth-page");
+        assert_eq!(
+            fs::canonicalize(&found_auth).unwrap(),
+            fs::canonicalize(&res_auth).unwrap()
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

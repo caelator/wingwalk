@@ -58,6 +58,39 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 
 cd "${ROOT_DIR}"
 
+WEB_DIST_NEEDS_BUILD=0
+if [[ ! -f "${ROOT_DIR}/web/dist/studio-ui/index.html" ]] \
+    || [[ ! -f "${ROOT_DIR}/web/dist/auth-page/index.html" ]] \
+    || [[ ! -f "${ROOT_DIR}/web/dist/extension/manifest.json" ]]; then
+    WEB_DIST_NEEDS_BUILD=1
+elif [[ -d "${ROOT_DIR}/web/apps" ]] \
+    && [[ -n "$(find "${ROOT_DIR}/web/apps" "${ROOT_DIR}/web/packages" "${ROOT_DIR}/web/scripts" \
+        -type f -newer "${ROOT_DIR}/web/dist/studio-ui/index.html" -print -quit 2>/dev/null)" ]]; then
+    WEB_DIST_NEEDS_BUILD=1
+fi
+
+if [[ "${WEB_DIST_NEEDS_BUILD}" -eq 1 ]]; then
+    if [[ -d "${ROOT_DIR}/web/node_modules" ]] && command -v npm >/dev/null 2>&1; then
+        echo "Building Wingwalk web bundles (studio-ui, auth-page, extension)..."
+        (cd "${ROOT_DIR}/web" && npm run build)
+    else
+        echo "error: web/dist/{studio-ui,auth-page,extension} missing or stale and web/node_modules/npm unavailable." >&2
+        echo "hint: run '(cd web && npm install && npm run build)' first." >&2
+        exit 1
+    fi
+fi
+
+for required_asset in \
+    "${ROOT_DIR}/web/dist/studio-ui/index.html" \
+    "${ROOT_DIR}/web/dist/auth-page/index.html" \
+    "${ROOT_DIR}/web/dist/extension/manifest.json"
+do
+    if [[ ! -f "${required_asset}" ]]; then
+        echo "error: required web bundle missing after build: ${required_asset}" >&2
+        exit 1
+    fi
+done
+
 echo "Building release Wingwalk binaries (wingwalk-app, wingwalk, wingwalk-nmh)..."
 CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --release -p wingwalk-app -p wingwalk-cli -p wingwalk-nmh --bins
 
@@ -108,8 +141,10 @@ mkdir -p "${STAGE_APP}/Contents/MacOS" "${STAGE_APP}/Contents/Resources"
 cp "${TARGET_DIR}/release/wingwalk-app" "${STAGE_APP}/Contents/MacOS/Wingwalk"
 chmod 755 "${STAGE_APP}/Contents/MacOS/Wingwalk"
 
-cp "${TARGET_DIR}/release/wingwalk" "${STAGE_APP}/Contents/MacOS/wingwalk"
-chmod 755 "${STAGE_APP}/Contents/MacOS/wingwalk"
+# Distinct case-insensitive filename on macOS APFS so CLI never clobbers CFBundleExecutable `Wingwalk`.
+CLI_DST="${STAGE_APP}/Contents/MacOS/wingwalk-cli"
+cp "${TARGET_DIR}/release/wingwalk" "${CLI_DST}"
+chmod 755 "${CLI_DST}"
 
 NMH_DST="${STAGE_APP}/Contents/MacOS/wingwalk-nmh"
 cp "${TARGET_DIR}/release/wingwalk-nmh" "${NMH_DST}"
@@ -133,9 +168,9 @@ if [[ -d "${ICONSET_DIR}" ]]; then
     iconutil -c icns "${ICONSET_DIR}" -o "${STAGE_APP}/Contents/Resources/AppIcon.icns"
 fi
 
-if [[ -d "${ROOT_DIR}/web/dist/extension" ]]; then
-    cp -R "${ROOT_DIR}/web/dist/extension" "${STAGE_APP}/Contents/Resources/extension"
-fi
+cp -R "${ROOT_DIR}/web/dist/studio-ui" "${STAGE_APP}/Contents/Resources/studio-ui"
+cp -R "${ROOT_DIR}/web/dist/auth-page" "${STAGE_APP}/Contents/Resources/auth-page"
+cp -R "${ROOT_DIR}/web/dist/extension" "${STAGE_APP}/Contents/Resources/extension"
 
 printf 'APPL????' > "${STAGE_APP}/Contents/PkgInfo"
 
@@ -202,7 +237,7 @@ if [[ -f "${HELPER_DST}" ]]; then
     codesign --force --sign "${SIGN_IDENTITY}" "${HELPER_DST}"
 fi
 codesign --force --sign "${SIGN_IDENTITY}" "${NMH_DST}"
-codesign --force --sign "${SIGN_IDENTITY}" "${STAGE_APP}/Contents/MacOS/wingwalk"
+codesign --force --sign "${SIGN_IDENTITY}" "${CLI_DST}"
 codesign --force --sign "${SIGN_IDENTITY}" "${STAGE_APP}"
 
 mkdir -p "${APP_BASE_DIR}"
@@ -210,10 +245,12 @@ rm -rf "${APP_BUNDLE}"
 mv "${STAGE_APP}" "${APP_BUNDLE}"
 
 if [[ -d "${HOME}/.cargo/bin" ]]; then
-    cp "${TARGET_DIR}/release/wingwalk" "${HOME}/.cargo/bin/.wingwalk.new"
-    chmod 755 "${HOME}/.cargo/bin/.wingwalk.new"
-    mv -f "${HOME}/.cargo/bin/.wingwalk.new" "${HOME}/.cargo/bin/wingwalk"
-    echo "Updated CLI binary at ${HOME}/.cargo/bin/wingwalk"
+    for bin in wingwalk wingwalk-app wingwalk-nmh; do
+        cp "${TARGET_DIR}/release/${bin}" "${HOME}/.cargo/bin/.${bin}.new"
+        chmod 755 "${HOME}/.cargo/bin/.${bin}.new"
+        mv -f "${HOME}/.cargo/bin/.${bin}.new" "${HOME}/.cargo/bin/${bin}"
+        echo "Updated binary at ${HOME}/.cargo/bin/${bin}"
+    done
 fi
 
 if [[ -n "${NMH_EXTENSION_ID}" ]]; then
