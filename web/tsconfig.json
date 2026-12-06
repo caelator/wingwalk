@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@wingwalk/protocol": ["packages/protocol/src/index.ts"],
+      "@wingwalk/design-tokens": ["packages/design-tokens/src/index.ts"],
+      "@wingwalk/bridge-client": ["packages/bridge-client/src/index.ts"],
+      "@wingwalk/dom-telemetry": ["packages/dom-telemetry/src/index.ts"],
+      "@wingwalk/overlay-ui": ["packages/overlay-ui/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "apps/*/src/**/*.ts",
+    "test/**/*.ts"
+  ]
+}

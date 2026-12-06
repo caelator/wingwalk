@@ -1,0 +1,40 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-012"
+
+[[rules]]
+id = "WW-SEC-012"
+title = "No hardcoded private vendor paths (ZCode.app) or RFC1918 LAN IPs (192.168.x.x)"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = [
+    "rs",
+    "ts",
+    "tsx",
+    "js",
+    "mjs",
+    "swift",
+    "toml",
+    "sh",
+]
+pattern = 'ZCode\.app|\b192\.168\.\d{1,3}\.\d{1,3}\b'
+suppress_if_window_matches = 'allowPrivateNetwork|RFC1918|blocksPrivate|is_rfc1918'
+skip_tests = true
+summary = "Hardcoding private vendor application paths (ZCode.app) or personal RFC1918 LAN IP addresses (192.168.x.x) violates clean-room portability and leaks operator environment details."
+remediation = "Discover CLIs via PATH or user configuration, and use RFC-5737 documentation IPs (192.0.2.x, 198.51.100.x, 203.0.113.x) in fixtures and examples."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-council/src/cli.rs"
+code = 'let p = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";'
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-transports/src/device.rs"
+code = 'let url = "http://192.168.1.42:8080/frame";'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-transports/src/device.rs"
+code = 'let url = "http://192.0.2.10:8765/frame";'

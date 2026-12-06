@@ -2,14 +2,14 @@
 
 # wingwalk
 
-**Walk out onto the wing and repair your native Rust app mid-flight.**
+**Walk out onto the wing and repair whatever you're running mid-flight.** · **[walkthewing.com](https://walkthewing.com)**
 
-Draw a box around anything broken in your `egui` app — or click any `?` badge or alert — to capture a **2x Retina screenshot**, convene a **3-AI CLI council**, patch the Rust source under guardrails, run `cargo test`, rebuild, ad-hoc codesign, and relaunch automatically.
+Point `wingwalk` at any native desktop app, browser tab, container sandbox, or **live-streamed SSH remote machine** — draw a box around anything broken (or record `● Watch Me` with voice), let your local **multi-CLI AI council** diagnose and deliberate with an adversarial Murderboard, inspect a Myers unified diff under risk-tiered FIDO2/WebAuthn WYSIWYS gates, and atomically apply, verify, and undo with durable disk backups.
 
-[![Pure Rust](https://img.shields.io/badge/100%25_pure_Rust-edition_2024-orange?style=flat-square)](Cargo.toml)
+[![Pure Rust](https://img.shields.io/badge/Rust-edition_2024_workspace_(19_crates)-orange?style=flat-square)](Cargo.toml)
 [![Safe Rust](https://img.shields.io/badge/unsafe-forbidden-brightgreen?style=flat-square)](src/lib.rs)
 [![License](https://img.shields.io/badge/license-MIT_OR_Apache--2.0-blue?style=flat-square)](LICENSE-MIT)
-[![Platform](https://img.shields.io/badge/egui_0.31-wgpu_Metal_%C2%B7_Vulkan_%C2%B7_DX12-6366f1?style=flat-square)](src/vision.rs)
+[![Platform](https://img.shields.io/badge/egui_0.31-wgpu_Metal_%C2%B7_Vulkan_%C2%B7_DX12-6366f1?style=flat-square)](crates/wingwalk-gpu/src/lib.rs)
 
 </div>
 
@@ -17,88 +17,52 @@ Draw a box around anything broken in your `egui` app — or click any `?` badge 
 
 ## See It in Action
 
-Every screenshot below was rendered offscreen at **2x Retina (`2560×1600` px)** directly by `wingwalk`'s built-in `HeadlessCamera` — zero windows opened, zero macOS Screen Recording prompts.
-
 ### 1. Draw a Box Around Any UI Bug (`Select Area` · `Cmd/Ctrl + Shift + S`)
 ![Wingwalk Select Area Marquee Overlay](assets/select-area-dark.png)
 
-Releasing the box captures a **2x Retina cropped PNG** of the selection plus an **amber-annotated full-window PNG**, attaches both to the callout, and lets you describe what you're seeing before sending it to the council.
-
-### 2. Multi-AI Council Diagnosis + 1-Click Self-Repair
-| 3-Seat Council with 2x Retina Vision Attached | Live 4-Stage Guarded Self-Repair |
+### 2. Multi-AI Council Diagnosis + Dissent-First Murderboard & Self-Repair
+| 3-Seat Council with 2x Retina Vision Attached | Live Guarded Self-Repair Pipeline |
 |---|---|
 | ![Wingwalk 3-Seat Council Callout](assets/callout-council-dark.png) | ![Wingwalk Live Repair Progress](assets/repair-progress-dark.png) |
 
 ### 3. Background Continuation (Keep Working While It Fixes)
 ![Wingwalk Background Activity Pill in Light Mode](assets/background-pill-light.png)
 
-Closing the bubble never cancels in-flight deliberations or builds. A floating bottom-right activity pill tracks live elapsed seconds so you can switch panels or check other metrics and pop back in with one click.
-
 ---
 
-## Why `wingwalk`?
+## Architecture (v2 Modular Workspace)
 
-When a personal workstation tool, internal dashboard, or native developer app lives right next to its own Rust repo, kicking yourself out to a terminal every time a label clips, a unit is off by `3.28x`, or an alert fires breaks flow — and trying to describe *where* on screen a layout looks wrong in plain text is slow.
-
-`wingwalk` turns your running native `egui` binary into **living, visually self-aware software**:
-
-- **Visual Select-Area Capture + Headless GPU Camera (`src/vision.rs`):** Draw a box over anything on screen to attach a high-DPI crop + annotated full frame to your prompt, or use `HeadlessCamera` (`vision-wgpu`) to snapshot scenes offscreen at 2x Retina with zero window focus steal.
-- **Watch Me Causal Recorder + Voice Narration (`src/watch.rs`, `src/voice.rs`):** Click **`● Watch Me`** (`Cmd/Ctrl + Shift + R`) to record every pointer click/drag/dwell, keystroke, scroll, frame-time percentile, state/UI diff, network/DOM/CLS metric, and keyframe PNG synchronized with live microphone narration (**"explain it in my own words"** via pure-Rust `cpal` capture + local STT / browser `SpeechRecognition`). Automatic causal anomaly detection flags Dead Clicks, Rage Clicks, Action-Triggered Errors, Slow-Response Jank, Hesitation Hotspots, and Layout Instability before sending the bounded timeline to the AI council.
-- **Auto-Tiered Multi-CLI Routing (`src/council.rs`):**
-  - Normal `?` questions route to **1 random non-repeating local AI CLI** (`claude`, `codex`, `gemini`, or `agy`).
-  - Warnings, errors, and **Select-Area visual bug reports** automatically convene **all 3 AI families in parallel** across three orthogonal offices (**Physicist · Jurist · Verifier**) using a persistent $D_3$ **derangement router** so no office gets stuck on the same model twice in a row.
-- **Canonical Problem Deduplication (`src/subject.rs`):** Clicking a header warning badge and a body alert banner for the same underlying bug attaches to **one shared council session and one repair job**.
-- **Zero-Trust Ephemeral Sandboxes (`src/sandbox.rs`):** Read-only explain queries run inside disposable per-seat temp directories (`Drop`-cleaned), with `env_clear()` secret scrubbing, `kill_on_drop(true)` timeouts, and `<UNTRUSTED_TELEMETRY_JSON>` prompt-injection fences.
-- **Guarded Self-Repair Loop (`src/repair.rs`):**
-  1. Explicit **Principal approval button** (`Approve Fix & Wingwalk`) before any workspace file can be written.
-  2. **File-extension allowlist** (`["rs", "toml"]` by default) deletes unauthorized non-Rust files immediately.
-  3. Mandatory **`cargo test` gate** + **`cargo build --release`**.
-  4. **Safe Apple Silicon bundle deploy:** `rm -f` before `cp` + `codesign --force --sign -` (prevents kernel vnode signature invalidation crashes) + detached mid-flight relaunch.
-
----
-
-## Architecture
+Wingwalk v2 is organized as a strict acyclic **19-crate Rust workspace** (`#![forbid(unsafe_code)]` enforced workspace-wide), paired with a **SwiftPM macOS helper**, a **TypeScript `web/` monorepo**, and standalone **fuzzing & ChaosAgent security ratchet gates**.
 
 ```mermaid
-flowchart LR
-    U["Click '?' / Alert / Select Area Box"] --> V["2x Retina Crop + Annotated Full PNG"]
-    V --> C["ProblemCanonicalizer (Deduplicate Surfaces)"]
-    C --> R{"AutoTiered Router"}
-    R -- "Normal '?'" --> S1["1 Random Non-Repeating CLI Seat"]
-    R -- "Alert / Visual Box / Fix" --> S3["Parallel 3-Seat D3 Council (Physicist · Jurist · Verifier)"]
-    S1 --> SB["EphemeralSandbox + Scrubbed Env + Injection Fence"]
-    S3 --> SB
-    SB --> B["Anchored Speech Bubble (Continues in BG)"]
-    B -- "Principal Clicks Approve" --> P["Guarded Workspace Patch"]
-    P --> G["Extension Gate (.rs/.toml) -> cargo test -> build --release -> codesign -> Relaunch"]
+flowchart TD
+    L0["L0: wingwalk-protocol · wingwalk-tokens · design/tokens.json"]
+    L1["L1: wingwalk-core · wingwalk-egui"]
+    L2["L2: wingwalk-sandbox · wingwalk-auth · wingwalk-media · wingwalk-platform · wingwalk-watch · wingwalk-nmh"]
+    L3["L3: wingwalk-council · wingwalk-repair · wingwalk-bridge · wingwalk-gpu · wingwalk-transports"]
+    L4["L4: wingwalk-studio · wingwalk (facade)"]
+    L5["L5: wingwalk-cli (wingwalk) · wingwalk-app (wingwalk-app)"]
+
+    L0 --> L1 --> L2 --> L3 --> L4 --> L5
 ```
+
+### Canonical Binaries & Components
+
+| Component | Path | Role |
+|---|---|---|
+| **`wingwalk` CLI** | [`crates/wingwalk-cli`](crates/wingwalk-cli) | Canonical CLI (`app`, `init`, `serve`, `key`, `security`, `nmh-install`, `migrate`, `clean`). |
+| **`wingwalk-app`** | [`crates/wingwalk-app`](crates/wingwalk-app) | Thin Studio launcher owning a single multi-thread Tokio runtime (never calls `rt.enter()` on the GUI thread), running startup migration & orphan GC. |
+| **`wingwalk-nmh`** | [`crates/wingwalk-nmh`](crates/wingwalk-nmh) | Chrome/Chromium/Arc/Brave Native Messaging Host (4-byte native-endian framed stdio <-> `0o600` UDS/loopback bridge). |
+| **`wingwalk` facade** | [`src/lib.rs`](src/lib.rs) | Re-exports modular crates + 2-line embeddable `WingwalkPlugin` (`egui` feature, fail-closed in release unless `--features release-embed`). |
+| **SwiftPM Native Helper** | [`swift/WingwalkHelper`](swift/WingwalkHelper) | Native macOS helper (`wingwalk-helper`) providing ScreenCaptureKit, on-device `SFSpeechRecognizer`, out-of-process `WKWebView`, tray status item (`--token-stdin`), and `WWP2` binary UDS IPC. |
+| **TypeScript Web Monorepo** | [`web/`](web/) | 5 shared zero-dep packages (`tokens`, `protocol`, `bridge-client`, `ui-kit`, `watch-browser`) powering 4 esbuild apps (`extension`, `widget`, `auth-page`, `studio-ui`). |
+| **Fuzz & Ratchet Gates** | [`fuzz/`](fuzz/) · [`.chaosagent/rules/`](.chaosagent/rules/) | 7 adversarial parser/protocol fuzz targets + 14 custom ChaosAgent security ratchet rules (`WW-SEC-001..014`). |
 
 ---
 
-## Try the Interactive Demo in 10 Seconds
+## Quickstart
 
-No paid API keys required to try the full workflow — `flightdeck` automatically runs in `--sim` mode if no AI CLIs are installed (or pass `--live` to use your local `claude` / `codex` / `gemini` / `agy` CLIs):
-
-```bash
-git clone https://github.com/caelator/wingwalk
-cd wingwalk
-cargo run --example flightdeck -- --sim
-```
-
-Inside the demo:
-1. Click **`Select Area`** (or press `Cmd/Ctrl + Shift + S`) and drag a box around the planted **Barometric Altitude Unit Mismatch** alert.
-2. Describe what you see → click **`Inspect Box & Plan Fix`**.
-3. Dismiss the bubble to watch the **bottom-right floating background pill**, or click **`Approve Fix & Wingwalk`** to watch the 4-stage repair pipeline.
-
-To regenerate the 2x Retina screenshots in `assets/` headlessly on your own GPU:
-
-```bash
-cargo run --release --example capture_docs
-```
-
----
-
-## Quickstart: 2-Line Plugin Embed (Native `egui`)
+### 2-Line Native `egui` Plugin Embed
 
 Add `wingwalk` to `Cargo.toml`:
 
@@ -107,63 +71,75 @@ Add `wingwalk` to `Cargo.toml`:
 wingwalk = { git = "https://github.com/caelator/wingwalk" }
 ```
 
-Drop it into any `eframe::App` in **2 lines** (auto-loads `wingwalk.toml` if present, auto-detects your stack and CLIs, and falls back to simulation if no CLIs are installed; set `WINGWALK_DISABLED=1` for zero-overhead no-op):
+Drop it into any `eframe::App` in **2 lines** (fails closed to a zero-overhead no-op in `--release` unless `--features release-embed` is enabled; set `WINGWALK_DISABLED=1` to disable at runtime):
 
 ```rust
 // On startup:
 let mut wingwalk = wingwalk::WingwalkPlugin::auto();
 
 // Inside eframe::App::update(ctx, _frame):
-wingwalk.ui(ctx);
+let commands = wingwalk.ui(ctx);
 ```
 
-### Any Website or Desktop App (Universal Plugin CLI)
+### Canonical CLI & Studio Workflows
 
-- **Websites / React / Next / Vite / Electron / Tauri:**
-  ```bash
-  wingwalk init   # writes wingwalk.toml for your detected stack
-  wingwalk serve  # starts hardened 127.0.0.1 bridge & prints a 1-line <script> tag
-  ```
-- **Any Desktop App (SwiftUI, Flutter, Qt, C++, Terminal):**
-  ```bash
-  wingwalk hud    # floating always-on-top corner bubble + OS region capture
-  ```
+```bash
+# Initialize a hardened v2 wingwalk.toml for your workspace
+cargo run -p wingwalk-cli --bin wingwalk -- init
 
-### Feature Flags
+# Start the Protocol v2 loopback HTTP/SSE bridge (FIDO2/WebAuthn Strict by default)
+cargo run -p wingwalk-cli --bin wingwalk -- serve --workspace .
+
+# Migrate legacy v1 ~/.config/wingwalk files losslessly (supports --dry-run)
+cargo run -p wingwalk-cli --bin wingwalk -- migrate --dry-run
+
+# Install pinned Native Messaging Host manifests for Chrome/Chromium/Arc/Brave
+cargo run -p wingwalk-cli --bin wingwalk -- nmh-install \
+  --extension-id <32-char-id> --binary /usr/local/bin/wingwalk-nmh
+
+# Run clean-room pre-push audit or prune orphaned dead-PID worktrees & expired backups
+cargo run -p wingwalk-cli --bin wingwalk -- security audit --workspace .
+cargo run -p wingwalk-cli --bin wingwalk -- clean --workspace .
+
+# Launch the Studio desktop runtime
+cargo run -p wingwalk-app --bin wingwalk-app -- .
+```
+
+### Root Facade Feature Flags
 
 | Feature | Default | Enables |
 |---|---|---|
-| `egui` | Yes | Persistent bottom-right launcher bubble, `?` badges, `Select Area` marquee tool (`wingwalk::ui`). |
-| `hud` | Yes | Standalone universal desktop HUD (`wingwalk hud`, `examples/flightdeck.rs`). |
-| `vision-wgpu` | Yes | Offscreen 2x Retina GPU renderer (`HeadlessCamera`, `RenderConfig`) via `wgpu` + `egui_wgpu`. |
-| `vision-video` | Yes | Stateful action-replay (`HeadlessSession`, `ActionScript`, `Target::Text`) + streaming APNG / GIF / PNG-frames / optional `ffmpeg` MP4 + visual diff. |
-| `bridge` | Yes | Hardened `127.0.0.1` web bridge + `<wingwalk-bubble>` Shadow DOM widget + `wingwalk` CLI binary. |
-| `voice` | Yes | Pure-Rust live microphone audio capture (`cpal`), 16 kHz mono WAV resampling, energy VAD, and local speech-to-text (`stt_cmd`, Whisper CLI, or signed macOS `SFSpeechRecognizer`). |
-| `default-features = false` | — | Pure headless core (`config`, `council` 1..N Collaborate/Murderboard, `sandbox` streaming watchdog, `repair` byte-exact undo/worktree, `CapturedFrame` PNG cropping, `watch` causal engine). |
+| `egui` | Yes | Stateless MVU `wingwalk_egui` overlay + `wingwalk::WingwalkPlugin`. |
+| `gpu` | No | `wingwalk_gpu` (`wgpu` WGSL NV12/RGBA compositors + double-buffered async readback). |
+| `transports` | No | `wingwalk_transports` (strict host-key pinned SSH ControlMaster, bounded VT/PTY, device stream). |
+| `bridge` | No | `wingwalk_bridge` (Protocol v2 localhost HTTP/SSE bridge) + `wingwalk_nmh`. |
+| `studio` | No | `bridge` + `gpu` + `transports` + `wingwalk_studio` (`StudioActor` + strict-CSP `StudioShellHost`). |
+| `release-embed` | No | Explicitly opts in to rendering `WingwalkPlugin` in `--release` builds (fail-closed by default). |
+| `all` | No | `egui` + `studio`. |
 
 ---
 
 ## Security & Trust Model
 
-`wingwalk` is built explicitly for **sovereign developer workstations and personal/internal native apps** whose source repository lives on the same trusted machine — **never** ship writable workspace self-patching inside untrusted multi-tenant consumer binaries.
+`wingwalk` is built explicitly for **sovereign developer workstations and trusted local repositories**. Every boundary is fail-closed:
 
-Every boundary inside `wingwalk` is fail-closed:
-1. **Strict `#![forbid(unsafe_code)]`** across the entire crate.
-2. **Environment Scrubbing:** Child CLIs start from `env_clear()`, receiving only safe locale/home variables and `PATH` — app secrets, API tokens, and custody keys in memory or env are never forwarded.
-3. **Ephemeral Read-Only Explanations:** `?` and Select-Area diagnostics run inside empty `/tmp` sandboxes (`EphemeralSandbox`) deleted on `Drop`, with telemetry wrapped in `<UNTRUSTED_TELEMETRY_JSON>` fences.
-4. **Human Approval Gate:** No code-writing CLI runs until the user explicitly clicks **`Approve Fix & Wingwalk`**.
-5. **Post-Patch Gates:** Modified files must match `RepairPolicy::allowed_extensions` (`["rs", "toml"]`) — and note that `.rs` / `.toml` includes `build.rs` and `Cargo.toml` during `cargo test`, which is why `wingwalk` is strictly for trusted local developer workstations — and pass `cargo test` before building and codesigning.
+1. **Workspace-Wide `#![forbid(unsafe_code)]`** enforced across all 19 workspace crates and `fuzz/`.
+2. **Default-Deny OS Sandboxing (`wingwalk-sandbox`):** macOS Seatbelt `(deny default)` + Linux `bwrap --unshare-net`, per-job credential-injecting Egress Proxy blocking SSRF/RFC1918/metadata IPs, `env_clear()` secret scrubbing, process-group watchdogs, and 128-bit nonce-fenced telemetry envelopes.
+3. **FIDO2/WebAuthn Hardware Gates (`wingwalk-auth` & `wingwalk-bridge`):** Verified `packed`/`fido-u2f` attestation chains, strict monotonic counters, origin/site-scoped sessions with 8h workday cap & 1h idle expiry, PKCE `POST /api/auth/result`, WYSIWYS `/auth` challenge inspection, separate API/SSE permit pools, and hardened `git verify-commit HEAD` verification before Gate-2 deploys.
+4. **Deterministic Diff, Merkle Snapshot & Durable Undo (`wingwalk-repair`):** Real Myers $O(ND)$ unified diffs (`git apply --check -` compatible), SHA-256 Merkle snapshots catching `.git` & worktree `gitdir:`/`commondir` tampering, TOCTOU digest checks before atomic promote, `0o600` NDJSON WAL + streaming disk backups surviving relaunch, and 3-way conflict detection on undo.
+5. **Risk-Tiered Human-Factors Friction (`wingwalk-protocol` & `wingwalk-egui`):** Graduated `T0`–`T3` classification, dissent-first Murderboard objections with mandatory typed `OVERRIDE`/`APPLY` confirmation phrases, and immediate sensor teardown on profile switches.
 
 ---
 
 ## Local Verification
 
+All verification runs locally via [`scripts/verify-local.sh`](scripts/verify-local.sh) (zero hosted `.github/workflows/` CI):
+
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cargo test --no-default-features
-cargo doc --all-features --no-deps
+./scripts/verify-local.sh --tier a   # Fast check (<15s): fmt, unit tests, web, swift, ratchet
+./scripts/verify-local.sh --tier b   # Pre-push (<45s): workspace clippy -D warnings, full tests, ChaosAgent
+./scripts/verify-local.sh --tier c   # Full suite: --all-features, --no-default-features, fuzz, docs
+./scripts/verify-local.sh --tier d   # Release fail-closed & clean-room hygiene checks
 ```
 
 ## License

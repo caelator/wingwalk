@@ -1,0 +1,127 @@
+#![forbid(unsafe_code)]
+
+//! Object-safe trait seam ([`BridgeService`]) decoupling `wingwalk-bridge` HTTP/SSE/Auth
+//! transport from downstream council, repair, and daemon implementations.
+
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+use wingwalk_auth::{ActionIntent, GateApprovalReceipt};
+use wingwalk_protocol::{DiffFileSummary, RiskFlag, RiskTier};
+
+/// Boxed `Send` future alias so [`BridgeService`] is object-safe without `async-trait`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Authenticated request metadata passed into [`BridgeService`] handlers.
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    pub caller_origin: String,
+    pub site: Option<String>,
+    pub key_id: Option<String>,
+    pub mutations_enabled: bool,
+}
+
+/// Metadata returned when binary media is accepted by `POST /api/media/upload`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaUploadResult {
+    pub media_ref_id: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub mime_type: String,
+}
+
+/// WYSIWYS semantic context supplied by [`BridgeService`] when issuing a WebAuthn challenge so
+/// `/auth` renders exact files, risk flags, commands, workspace, and digest before signing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChallengeWysiwysContext {
+    pub site: String,
+    pub canonical_id: String,
+    pub workspace_path: String,
+    pub artifact_digest: String,
+    pub risk_tier: RiskTier,
+    pub files: Vec<DiffFileSummary>,
+    pub risk_flags: Vec<RiskFlag>,
+    pub commands_to_run: Vec<String>,
+    pub summary: String,
+}
+
+/// Push event broadcast over `/api/events` SSE streams (zero polling).
+#[derive(Clone, Debug)]
+pub struct BridgeEvent {
+    /// Target `canonical_id` (or `None` to broadcast to all active streams).
+    pub canonical_id: Option<String>,
+    /// SSE `event:` name (e.g., `"session"`, `"repair"`, `"ping"`).
+    pub event_name: String,
+    /// JSON payload emitted on `data:`.
+    pub data_json: String,
+}
+
+/// Domain backend implemented by the daemon / test harness and served by [`crate::BridgeServer`].
+pub trait BridgeService: Send + Sync + 'static {
+    fn health<'a>(&'a self, ctx: RequestContext) -> BoxFuture<'a, Result<Value>>;
+
+    fn list_sessions<'a>(&'a self, ctx: RequestContext) -> BoxFuture<'a, Result<Value>>;
+
+    fn get_session<'a>(
+        &'a self,
+        ctx: RequestContext,
+        canonical_id: String,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn delete_session<'a>(
+        &'a self,
+        ctx: RequestContext,
+        canonical_id: String,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn explain<'a>(&'a self, ctx: RequestContext, body: Value) -> BoxFuture<'a, Result<Value>>;
+
+    fn stage_repair<'a>(&'a self, ctx: RequestContext, body: Value)
+    -> BoxFuture<'a, Result<Value>>;
+
+    fn approve_repair<'a>(
+        &'a self,
+        ctx: RequestContext,
+        body: Value,
+        gate_receipt: Option<GateApprovalReceipt>,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn reject_repair<'a>(
+        &'a self,
+        ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn revert_repair<'a>(
+        &'a self,
+        ctx: RequestContext,
+        body: Value,
+        gate_receipt: Option<GateApprovalReceipt>,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn deploy<'a>(
+        &'a self,
+        ctx: RequestContext,
+        body: Value,
+        gate_receipt: Option<GateApprovalReceipt>,
+    ) -> BoxFuture<'a, Result<Value>>;
+
+    fn store_media<'a>(
+        &'a self,
+        ctx: RequestContext,
+        mime_type: String,
+        filename: Option<String>,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<MediaUploadResult>>;
+
+    fn challenge_context<'a>(
+        &'a self,
+        ctx: RequestContext,
+        intent: ActionIntent,
+        canonical_id: Option<String>,
+    ) -> BoxFuture<'a, Result<ChallengeWysiwysContext>>;
+}

@@ -1,0 +1,30 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-013"
+
+[[rules]]
+id = "WW-SEC-013"
+title = "No O(N^2) out.chars().count() loop checks or fail-open auto_test_in_worktree: true default"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'out\.chars\(\)\.count\(\)\s*>=|auto_test_in_worktree\s*:\s*true\b'
+skip_tests = true
+summary = "Calling out.chars().count() inside per-character sanitization loops causes O(N^2) CPU stalls on large telemetry, and defaulting auto_test_in_worktree to true enables pre-approval code execution."
+remediation = "Track character count in an O(1) usize counter during sanitization, and keep auto_test_in_worktree defaulted to false."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-sandbox/src/telemetry.rs"
+code = 'if out.chars().count() >= max_chars { break; }'
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-core/src/config.rs"
+code = 'Self { auto_test_in_worktree: true }'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-core/src/config.rs"
+code = 'Self { auto_test_in_worktree: false }'

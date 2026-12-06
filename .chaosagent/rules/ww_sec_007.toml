@@ -10,7 +10,12 @@ id = "WW-SEC-007"
 title = "No EventSource in browser widget (prevents URL query token)"
 severity = "HIGH"
 discipline = "static_audit"
-extensions = ["js"]
+extensions = [
+    "js",
+    "mjs",
+    "ts",
+    "tsx",
+]
 pattern = 'new\s+EventSource\s*\('
 skip_tests = true
 summary = "Browser EventSource cannot send Authorization headers, forcing bearer tokens into query strings."

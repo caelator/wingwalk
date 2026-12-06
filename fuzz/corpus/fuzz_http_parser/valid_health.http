@@ -1,0 +1,5 @@
+GET /api/health HTTP/1.1
+Host: localhost:51234
+Origin: http://localhost:3000
+X-Wingwalk-Protocol: 2
+

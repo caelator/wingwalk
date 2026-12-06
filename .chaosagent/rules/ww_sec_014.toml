@@ -1,0 +1,29 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-014"
+
+[[rules]]
+id = "WW-SEC-014"
+title = "No codesign --deep in macOS packaging scripts"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = [
+    "sh",
+    "rs",
+]
+pattern = '\bcodesign\b[^\n]*--deep\b'
+skip_tests = true
+summary = "Apple deprecated codesign --deep because it mis-signs nested helpers and entitlements, breaking macOS TCC permissions and code-signing verification."
+remediation = "Sign nested binaries (wingwalk-helper, wingwalk) first and then sign the outer Wingwalk.app bundle inside-out without --deep."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "scripts/install-macos-app.sh"
+code = 'codesign --force --deep --sign - "${STAGE_APP}"'
+
+[[rules.tests.negative]]
+filename = "scripts/install-macos-app.sh"
+code = 'codesign --force --sign "${SIGN_IDENTITY}" "${STAGE_APP}"'

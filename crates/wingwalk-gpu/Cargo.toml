@@ -1,0 +1,17 @@
+[package]
+name = "wingwalk-gpu"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Shared wgpu device context, double-buffered async ReadbackRing, WGSL NV12->sRGB & Video/OSD compositor shaders, and CPU fallback compositor for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+pollster = "0.4"
+thiserror = "2.0"
+wgpu = "24"
+wingwalk-media = { path = "../wingwalk-media" }

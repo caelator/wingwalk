@@ -1,0 +1,22 @@
+[package]
+name = "wingwalk-council"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Multi-model AI orchestration, D_n office derangement, token/image context budgeting, fail-closed Murderboard deliberation, and sim-live parity engine for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-sandbox = { path = "../wingwalk-sandbox" }
+wingwalk-watch = { path = "../wingwalk-watch" }

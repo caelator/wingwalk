@@ -4,3 +4,6 @@
 /.chaosagent/leases/
 /.chaosagent/cache/
 /.chaosagent/traces/
+/web/node_modules/
+/web/dist/
+/swift/WingwalkHelper/.build/

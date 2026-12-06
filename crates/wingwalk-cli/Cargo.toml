@@ -1,0 +1,28 @@
+[package]
+name = "wingwalk-cli"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Typed Protocol v2 CLI for Wingwalk (`wingwalk`): app, init, serve, key, security, nmh-install, migrate, clean."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wingwalk"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "signal"] }
+toml = "0.8"
+wingwalk-auth = { path = "../wingwalk-auth" }
+wingwalk-bridge = { path = "../wingwalk-bridge" }
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-nmh = { path = "../wingwalk-nmh" }
+wingwalk-repair = { path = "../wingwalk-repair" }
+wingwalk-sandbox = { path = "../wingwalk-sandbox" }
+wingwalk-studio = { path = "../wingwalk-studio" }

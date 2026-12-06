@@ -1,0 +1,1 @@
+]0;Window Title[1;38;2;255;128;0mhello[0m

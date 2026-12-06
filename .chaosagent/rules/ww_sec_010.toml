@@ -1,0 +1,27 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-010"
+
+[[rules]]
+id = "WW-SEC-010"
+title = "No <all_urls> host permission in MV3 extension manifest"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["json"]
+pattern = '"<all_urls>"'
+require_file_matches = '"manifest_version"'
+skip_tests = true
+summary = "Requesting <all_urls> in host_permissions grants broad cross-origin access to every visited website and triggers excessive localhost health probes."
+remediation = "Use activeTab plus per-origin optional_host_permissions requested explicitly when the user attaches Wingwalk to a site."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/apps/extension/manifest.json"
+code = '{"manifest_version": 3, "host_permissions": ["<all_urls>"]}'
+
+[[rules.tests.negative]]
+filename = "web/apps/extension/manifest.json"
+code = '{"manifest_version": 3, "permissions": ["activeTab", "nativeMessaging"], "optional_host_permissions": ["http://localhost/*"]}'

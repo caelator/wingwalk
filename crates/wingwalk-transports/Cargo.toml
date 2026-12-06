@@ -1,0 +1,21 @@
+[package]
+name = "wingwalk-transports"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Hardened SSH ControlMaster transport with strict host-key pinning, bounded VT/PTY terminal state machine, and clean-room pluggable device streaming for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["io-util", "net", "process", "sync", "time"] }
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-media = { path = "../wingwalk-media" }
+wingwalk-platform = { path = "../wingwalk-platform" }
+wingwalk-protocol = { path = "../wingwalk-protocol" }

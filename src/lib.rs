@@ -1,83 +1,165 @@
 #![forbid(unsafe_code)]
 
-//! **wingwalk** — Visual, in-app self-repairing UI callouts for native Rust apps.
+//! Wingwalk v2 facade crate (`#![forbid(unsafe_code)]`).
 //!
-//! Draw a box around anything broken on screen (or click any `?` / **Explain & Fix** button) to:
-//! 1. Capture a crisp 2x Retina crop + annotated full-frame PNG directly from your app (`vision`).
-//! 2. Route normal `?` questions to 1 random non-repeating local AI CLI (`claude`, `codex`, `gemini`, `agy`).
-//! 3. Escalate warnings, errors, and visual bug reports to a parallel 3-seat council (`Physicist · Jurist · Verifier`) with `D_3` role derangement.
-//! 4. Deduplicate identical problems across UI panels and continue running in the background when dismissed.
-//! 5. Apply a Principal-approved minimal Rust source patch, enforce file-extension & `cargo test` gates, rebuild, ad-hoc codesign, and relaunch mid-flight.
+//! Unifies the 18 modular Wingwalk workspace crates behind a lean public surface and provides
+//! the 2-line `egui` embeddable plugin ([`WingwalkPlugin`], enabled by the default `egui` feature).
+//!
+//! ## 2-Line `egui` Quickstart
+//! ```no_run
+//! # #[cfg(feature = "egui")]
+//! # fn demo(ctx: &egui::Context) {
+//! let mut wingwalk = wingwalk::WingwalkPlugin::auto();
+//! let _commands = wingwalk.ui(ctx);
+//! # }
+//! ```
+//!
+//! In release builds, [`WingwalkPlugin`] fails closed to a zero-overhead no-op unless the
+//! `release-embed` feature is explicitly enabled. Setting `WINGWALK_DISABLED=1` disables the
+//! overlay at runtime in all build profiles.
+
+pub use wingwalk_auth as auth;
+pub use wingwalk_core as core;
+pub use wingwalk_council as council;
+pub use wingwalk_media as media;
+pub use wingwalk_platform as platform;
+pub use wingwalk_protocol as protocol;
+pub use wingwalk_repair as repair;
+pub use wingwalk_sandbox as sandbox;
+pub use wingwalk_tokens as tokens;
+pub use wingwalk_watch as watch;
 
 #[cfg(feature = "bridge")]
-pub mod bridge;
-pub mod config;
-pub mod council;
-pub(crate) mod crypto;
-pub mod error;
-#[cfg(feature = "hud")]
-pub mod hud;
-pub mod plugin;
-pub mod repair;
-pub mod sandbox;
-#[cfg(feature = "hud")]
-pub mod studio;
-pub mod subject;
+pub use wingwalk_bridge as bridge;
 #[cfg(feature = "egui")]
-pub mod ui;
-#[cfg(feature = "vision-video")]
-pub mod video;
-pub mod vision;
-pub mod voice;
-pub mod watch;
-#[cfg(feature = "webauthn")]
-pub mod webauthn;
+pub use wingwalk_egui as egui;
+#[cfg(feature = "gpu")]
+pub use wingwalk_gpu as gpu;
+#[cfg(feature = "bridge")]
+pub use wingwalk_nmh as nmh;
+#[cfg(feature = "studio")]
+pub use wingwalk_studio as studio;
+#[cfg(feature = "transports")]
+pub use wingwalk_transports as transports;
 
-pub use config::{
-    BridgeConfig, BubbleConfig, CoreConfig, CouncilConfig, DockCorner, RepairConfig,
-    SeatConfigEntry, SiteTarget, StackPreset, UserVerificationPolicy, VoiceConfig, WatchConfig,
-    WebAuthnConfig, WebAuthnMode, WingwalkConfig, detect_stack, stack_defaults,
-};
-pub use council::{
-    CliAdapter, CliCouncilBackend, CliDiscovery, CouncilBackend, CouncilOffice,
-    DeliberationControl, PatchOutcome, PatchRequest, SeatSpec, SimulatedBackend,
-    assign_derangement, assign_derangement_n, build_explain_prompt, build_seat_args,
-    build_seat_args_for_workspace, default_seats, office_roles_for_count, pick_non_repeating_queue,
-    select_active_seats, synthesize_council_diagnosis, synthesize_council_diagnosis_roles,
-    synthesize_murderboard_diagnosis,
-};
-pub use error::{Error, Result};
-pub use plugin::{WingwalkPlugin, WingwalkPluginBuilder};
-pub use repair::{
-    BackgroundTaskSummary, ExplainSession, MacOsBundleTarget, RepairPolicy, WingwalkRuntime,
-    compute_staged_patch_digest, diff_modified_files, enforce_extension_policy,
-    install_and_codesign_binary, is_blocked_sensitive_path, now_ms, relaunch_current_app,
-    scan_diff_security_warnings, shell_quote_argv, snapshot_file_mtimes, verify_git_signed_head,
-};
-pub use sandbox::{
-    EphemeralSandbox, OsSandboxMode, StreamProgress, StreamingWatchdog, build_seatbelt_profile,
-    build_seatbelt_profile_with_port, build_verify_seatbelt_profile, clear_blocked_bridge_port,
-    confined_ai_command, confined_build_command, create_private_dir_unique, home_dir,
-    private_capture_dir, run_command_captured, run_command_streaming, sanitize_text,
-    scrubbed_build_command, scrubbed_command, scrubbed_command_with_home, set_blocked_bridge_port,
-    set_private_file_permissions, unique_private_capture_path, wrap_untrusted_json,
-    write_private_file,
-};
-pub use subject::{
-    AppEvent, CalloutSubject, DefaultCanonicalizer, DeliberationMode, Diagnosis, ExplainRequest,
-    MurderboardObjection, MurderboardVerdict, ProblemCanonicalizer, RepairPhase, RepairProgress,
-    RoutingMode, RuleCanonicalizer, SeatLiveStatus, SeatOpinion, WatchAttachment,
-};
-#[cfg(feature = "vision-wgpu")]
-pub use vision::{CameraOptions, HeadlessCamera, RenderConfig};
-pub use vision::{CapturedFrame, SelectionRegion, VisualAttachment};
-pub use voice::{
-    LiveVoiceMetrics, SpeechSpan, VoiceCaptureResult, VoiceRecorder, VoiceSegment,
-    VoiceTranscriptResult, compute_rms_and_db, detect_speech_spans, encode_wav_pcm16,
-    parse_stt_output, resample_mono_to_16k, transcribe_wav, write_wav_pcm16,
-};
-pub use watch::{
-    AnomalyKind, DetectedAnomaly, StateFieldChange, WatchBundle, WatchEvent, WatchEventKind,
-    WatchMetricsSummary, WatchSession, compute_json_diff, compute_rgba_change_ratio,
-    detect_anomalies,
-};
+/// Environment variable that disables [`WingwalkPlugin`] at runtime when set to `1`, `true`, or `yes`.
+pub const DISABLED_ENV_VAR: &str = "WINGWALK_DISABLED";
+
+/// Returns `true` when `WINGWALK_DISABLED` is set to a truthy value (`1`, `true`, `yes`).
+#[must_use]
+pub fn is_env_disabled() -> bool {
+    std::env::var(DISABLED_ENV_VAR)
+        .ok()
+        .is_some_and(|v| is_truthy_flag(&v))
+}
+
+fn is_truthy_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// 2-line embeddable `egui` visual repair plugin wrapping [`wingwalk_egui::WingwalkUiState`]
+/// and [`wingwalk_egui::render`].
+///
+/// Fails closed in release builds unless `--features release-embed` is active, and honors
+/// `WINGWALK_DISABLED=1` for zero-overhead runtime kill-switch control.
+#[cfg(feature = "egui")]
+#[derive(Clone, Debug)]
+pub struct WingwalkPlugin {
+    state: wingwalk_egui::WingwalkUiState,
+    disabled: bool,
+}
+
+#[cfg(feature = "egui")]
+impl Default for WingwalkPlugin {
+    fn default() -> Self {
+        Self::auto()
+    }
+}
+
+#[cfg(feature = "egui")]
+impl WingwalkPlugin {
+    /// Initializes the plugin with safe defaults, checking `WINGWALK_DISABLED` and release
+    /// fail-closed embedding rules.
+    #[must_use]
+    pub fn auto() -> Self {
+        Self::with_state(wingwalk_egui::WingwalkUiState::default())
+    }
+
+    /// Initializes the plugin with an explicit initial [`wingwalk_egui::WingwalkUiState`].
+    #[must_use]
+    pub fn with_state(state: wingwalk_egui::WingwalkUiState) -> Self {
+        let disabled = !wingwalk_egui::is_embed_enabled() || is_env_disabled();
+        Self { state, disabled }
+    }
+
+    /// Returns `true` when the embedded Wingwalk UI is active for this process.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        !self.disabled && wingwalk_egui::is_embed_enabled()
+    }
+
+    /// Programmatically enables or disables rendering (cannot override release fail-closed guard).
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled || !wingwalk_egui::is_embed_enabled();
+    }
+
+    /// Immutable view of the current UI state snapshot.
+    #[must_use]
+    pub const fn state(&self) -> &wingwalk_egui::WingwalkUiState {
+        &self.state
+    }
+
+    /// Mutable access to update view state from host application / background actors.
+    pub fn state_mut(&mut self) -> &mut wingwalk_egui::WingwalkUiState {
+        &mut self.state
+    }
+
+    /// Renders one frame of the Wingwalk overlay, applies local UI state transitions, and returns
+    /// emitted [`wingwalk_egui::WingwalkUiCommand`]s for the host application to dispatch.
+    pub fn ui(&mut self, ctx: &::egui::Context) -> Vec<wingwalk_egui::WingwalkUiCommand> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let cmds = wingwalk_egui::render(ctx, &self.state);
+        for cmd in &cmds {
+            self.state.apply_local_command(cmd);
+        }
+        cmds
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truthy_env_flag_parser_handles_expected_values() {
+        assert!(is_truthy_flag("1"));
+        assert!(is_truthy_flag("TRUE"));
+        assert!(is_truthy_flag(" yes "));
+        assert!(!is_truthy_flag("0"));
+        assert!(!is_truthy_flag("false"));
+        assert!(!is_truthy_flag(""));
+    }
+
+    #[cfg(feature = "egui")]
+    #[test]
+    fn plugin_respects_kill_switch_and_renders_cleanly_in_headless_egui() {
+        let mut plugin = WingwalkPlugin::auto();
+        assert_eq!(plugin.is_enabled(), wingwalk_egui::is_embed_enabled());
+
+        let ctx = ::egui::Context::default();
+        let _ = ctx.run(::egui::RawInput::default(), |ctx| {
+            let _ = plugin.ui(ctx);
+        });
+
+        plugin.set_disabled(true);
+        assert!(!plugin.is_enabled());
+        let _ = ctx.run(::egui::RawInput::default(), |ctx| {
+            assert!(plugin.ui(ctx).is_empty());
+        });
+    }
+}

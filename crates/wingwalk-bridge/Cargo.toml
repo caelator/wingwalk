@@ -1,0 +1,24 @@
+[package]
+name = "wingwalk-bridge"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Hardened Protocol v2 localhost HTTP/SSE bridge with bounded pre-auth parsing, separate API/SSE semaphores, HKDF handshake, WYSIWYS WebAuthn gates, PKCE result pickup, and binary media upload for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0" }
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+wingwalk-auth = { path = "../wingwalk-auth" }
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-sandbox = { path = "../wingwalk-sandbox" }
+
+[dev-dependencies]
+ciborium = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic"] }
+rand = "0.8"

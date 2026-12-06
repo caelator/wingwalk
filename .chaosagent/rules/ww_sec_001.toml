@@ -12,6 +12,9 @@ severity = "CRITICAL"
 discipline = "static_audit"
 extensions = [
     "js",
+    "mjs",
+    "ts",
+    "tsx",
     "rs",
 ]
 pattern = '''localStorage\.(getItem|setItem)\(\s*["']wingwalk_token["']|#wingwalk=|query\.get\("token"\)'''

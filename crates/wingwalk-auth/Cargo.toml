@@ -1,0 +1,24 @@
+[package]
+name = "wingwalk-auth"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "WebAuthn/FIDO2 attestation & assertion verification, X.509 certificate chain validation, origin-scoped sessions with PKCE result binding, and hardened git signed-HEAD verification for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-protocol = { path = "../wingwalk-protocol" }
+
+[dev-dependencies]
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic"] }
+rand = "0.8"

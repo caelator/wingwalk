@@ -1,65 +1,81 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/wingwalk-protocol",
+    "crates/wingwalk-core",
+    "crates/wingwalk-tokens",
+    "crates/wingwalk-sandbox",
+    "crates/wingwalk-auth",
+    "crates/wingwalk-media",
+    "crates/wingwalk-gpu",
+    "crates/wingwalk-platform",
+    "crates/wingwalk-transports",
+    "crates/wingwalk-repair",
+    "crates/wingwalk-watch",
+    "crates/wingwalk-council",
+    "crates/wingwalk-egui",
+    "crates/wingwalk-bridge",
+    "crates/wingwalk-nmh",
+    "crates/wingwalk-studio",
+    "crates/wingwalk-cli",
+    "crates/wingwalk-app",
+]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "wingwalk"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "In-app self-repairing UI callouts with Select-Area 2x Retina vision capture and a multi-CLI AI council — draw a box around any UI bug, patch source, test, codesign, and relaunch mid-flight."
+description = "Universal OS-wide visual repair companion with hardened FIDO2/WebAuthn gates, causal Watch Me telemetry, multi-CLI AI council, and guarded self-repair."
 repository = "https://github.com/caelator/wingwalk"
-homepage = "https://github.com/caelator/wingwalk"
+homepage = "https://walkthewing.com"
 readme = "README.md"
 keywords = ["egui", "self-healing", "ai-agents", "screenshot", "gui"]
 categories = ["gui", "development-tools", "development-tools::debugging"]
+autoexamples = false
+
+[lints]
+workspace = true
 
 [features]
-default = ["egui", "vision-wgpu", "vision-video", "bridge", "webauthn", "hud", "voice"]
-egui = ["dep:egui"]
-vision-wgpu = ["egui", "dep:egui-wgpu", "dep:wgpu", "dep:pollster"]
-vision-video = ["vision-wgpu", "dep:png", "image/gif"]
-bridge = ["webauthn"]
-webauthn = ["dep:p256", "dep:ciborium", "dep:base64"]
-hud = ["egui", "dep:eframe"]
-voice = ["dep:cpal"]
-allow-release = []
+default = ["egui"]
+egui = ["dep:wingwalk-egui", "dep:egui"]
+gpu = ["dep:wingwalk-gpu"]
+transports = ["dep:wingwalk-transports"]
+bridge = ["dep:wingwalk-bridge", "dep:wingwalk-nmh"]
+studio = ["bridge", "gpu", "transports", "dep:wingwalk-studio"]
+release-embed = ["egui", "wingwalk-egui/release-embed"]
+all = ["egui", "studio"]
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
-chrono = { version = "0.4", features = ["serde"] }
-ciborium = { version = "0.2", optional = true }
-cpal = { version = "0.15", optional = true }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"], optional = true }
 egui = { version = "0.31", optional = true }
-egui-wgpu = { version = "0.31", optional = true }
-image = { version = "0.25", default-features = false, features = ["png"] }
-p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
-png = { version = "0.18", optional = true }
-pollster = { version = "0.4", optional = true }
-rand = "0.8"
-serde = { version = "1.0", features = ["derive"] }
+wingwalk-auth = { path = "crates/wingwalk-auth" }
+wingwalk-bridge = { path = "crates/wingwalk-bridge", optional = true }
+wingwalk-core = { path = "crates/wingwalk-core" }
+wingwalk-council = { path = "crates/wingwalk-council" }
+wingwalk-egui = { path = "crates/wingwalk-egui", optional = true }
+wingwalk-gpu = { path = "crates/wingwalk-gpu", optional = true }
+wingwalk-media = { path = "crates/wingwalk-media" }
+wingwalk-nmh = { path = "crates/wingwalk-nmh", optional = true }
+wingwalk-platform = { path = "crates/wingwalk-platform" }
+wingwalk-protocol = { path = "crates/wingwalk-protocol" }
+wingwalk-repair = { path = "crates/wingwalk-repair" }
+wingwalk-sandbox = { path = "crates/wingwalk-sandbox" }
+wingwalk-studio = { path = "crates/wingwalk-studio", optional = true }
+wingwalk-tokens = { path = "crates/wingwalk-tokens" }
+wingwalk-transports = { path = "crates/wingwalk-transports", optional = true }
+wingwalk-watch = { path = "crates/wingwalk-watch" }
+
+[dev-dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
 serde_json = "1.0"
-thiserror = "2.0"
-tokio = { version = "1.44", features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
-toml = "0.8"
-wgpu = { version = "24", optional = true }
-
-[[bin]]
-name = "wingwalk"
-path = "src/main.rs"
-required-features = ["bridge"]
-
-[[bin]]
-name = "wingwalk-app"
-path = "src/bin/wingwalk_app.rs"
-required-features = ["bridge", "hud"]
+tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 
 [[example]]
 name = "flightdeck"
-required-features = ["hud"]
-
-[[example]]
-name = "capture_docs"
-required-features = ["vision-wgpu"]
-
-[[example]]
-name = "record_demo"
-required-features = ["vision-video"]
+required-features = ["egui"]

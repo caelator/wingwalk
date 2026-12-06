@@ -1,0 +1,33 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-008"
+
+[[rules]]
+id = "WW-SEC-008"
+title = "No insecure SSH StrictHostKeyChecking=accept-new or no"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = [
+    "rs",
+    "sh",
+]
+pattern = 'StrictHostKeyChecking=(accept-new|no)\b'
+skip_tests = true
+summary = "Using StrictHostKeyChecking=accept-new or no allows silent TOFU/MITM host-key acceptance on remote SSH targets."
+remediation = "Require StrictHostKeyChecking=yes with explicit interactive host-key fingerprint pinning into a dedicated known_hosts file."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-transports/src/ssh.rs"
+code = 'args.push("StrictHostKeyChecking=accept-new".to_owned());'
+
+[[rules.tests.positive]]
+filename = "scripts/deploy.sh"
+code = 'ssh -o StrictHostKeyChecking=no user@host'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-transports/src/ssh.rs"
+code = 'args.push("StrictHostKeyChecking=yes".to_owned());'

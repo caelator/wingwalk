@@ -1,0 +1,33 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-009"
+
+[[rules]]
+id = "WW-SEC-009"
+title = "No --token passed as CLI argv literal to helper binaries"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = [
+    "rs",
+    "sh",
+]
+pattern = '''\.arg(s)?\([^)]*"--token"|wingwalk-helper[^\n]*\s--token(\s|$|"|')|"--token"\s*,'''
+skip_tests = true
+summary = "Passing bearer or bridge tokens via --token CLI argv exposes secrets to all local processes via ps aux / procfs."
+remediation = "Pass --token-stdin and write the secret over a private piped stdin stream, or authenticate over a 0o600 UDS socket."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-platform/src/tray.rs"
+code = 'cmd.args(["tray", "--token", &bridge_token]);'
+
+[[rules.tests.positive]]
+filename = "scripts/run.sh"
+code = 'wingwalk-helper tray --token "$TOKEN"'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-platform/src/tray.rs"
+code = 'cmd.args(["tray", "--token-stdin"]);'

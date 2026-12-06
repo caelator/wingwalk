@@ -1,0 +1,26 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-011"
+
+[[rules]]
+id = "WW-SEC-011"
+title = "No allow(unsafe_code) opt-outs in Rust crates"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '#!?\[\s*(cfg_attr\([^)]*,\s*)?allow\([^)]*\bunsafe_code\b'
+skip_tests = false
+summary = "Wingwalk enforces #![forbid(unsafe_code)] workspace-wide; opting out via allow(unsafe_code) breaks the memory-safety invariant."
+remediation = "Remove allow(unsafe_code) and use safe Rust abstractions or delegate OS/FFI integration to the isolated Swift helper process."
+created_utc = "2026-12-06T02:27:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-core/src/lib.rs"
+code = '#[allow(unsafe_code)] fn bad() {}'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-core/src/lib.rs"
+code = '#![forbid(unsafe_code)]'

@@ -1,0 +1,16 @@
+[package]
+name = "wingwalk-protocol"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Versioned zero-IO wire protocol schemas, risk classification, and pure validators for Wingwalk."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"

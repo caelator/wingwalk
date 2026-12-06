@@ -1,0 +1,23 @@
+[package]
+name = "wingwalk-app"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Thin desktop launcher (`wingwalk-app`) owning a single Tokio runtime without entering it on the GUI main thread."
+repository = "https://github.com/caelator/wingwalk"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wingwalk-app"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "signal"] }
+wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-repair = { path = "../wingwalk-repair" }
+wingwalk-sandbox = { path = "../wingwalk-sandbox" }
+wingwalk-studio = { path = "../wingwalk-studio" }

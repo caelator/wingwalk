@@ -13,6 +13,10 @@ discipline = "static_audit"
 extensions = [
     "rs",
     "js",
+    "mjs",
+    "ts",
+    "tsx",
+    "html",
 ]
 pattern = '\b41900\b'
 skip_tests = true

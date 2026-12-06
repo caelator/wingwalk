@@ -1,0 +1,59 @@
+[workspace]
+
+[package]
+name = "wingwalk-fuzz"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+serde_json = "1.0"
+tokio = { version = "1.44", features = ["rt", "io-util"] }
+wingwalk-auth = { path = "../crates/wingwalk-auth" }
+wingwalk-bridge = { path = "../crates/wingwalk-bridge" }
+wingwalk-core = { path = "../crates/wingwalk-core" }
+wingwalk-platform = { path = "../crates/wingwalk-platform" }
+wingwalk-protocol = { path = "../crates/wingwalk-protocol" }
+wingwalk-repair = { path = "../crates/wingwalk-repair" }
+wingwalk-sandbox = { path = "../crates/wingwalk-sandbox" }
+wingwalk-transports = { path = "../crates/wingwalk-transports" }
+wingwalk-watch = { path = "../crates/wingwalk-watch" }
+
+[[bin]]
+name = "fuzz_http_parser"
+path = "fuzz_targets/fuzz_http_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_webauthn_cbor_x5c"
+path = "fuzz_targets/fuzz_webauthn_cbor_x5c.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_unified_diff"
+path = "fuzz_targets/fuzz_unified_diff.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_wwp2_framing"
+path = "fuzz_targets/fuzz_wwp2_framing.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_vt_ansi"
+path = "fuzz_targets/fuzz_vt_ansi.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_telemetry_json"
+path = "fuzz_targets/fuzz_telemetry_json.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_fmp4_trun"
+path = "fuzz_targets/fuzz_fmp4_trun.rs"
+doc = false

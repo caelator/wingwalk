@@ -1,0 +1,19 @@
+[package]
+name = "wingwalk-egui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Lean, stateless MVU egui overlay plugin for Wingwalk with token-driven theming and fail-closed release embedding."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[features]
+default = []
+release-embed = []
+
+[dependencies]
+egui = "0.31"
+wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-tokens = { path = "../wingwalk-tokens" }
