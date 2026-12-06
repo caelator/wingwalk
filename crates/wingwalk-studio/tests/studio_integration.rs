@@ -393,5 +393,151 @@ async fn studio_shell_host_enforces_strict_csp_loopback_and_blocks_traversal() {
     let (st_host, _, _) = http_req(host.addr(), "GET", "/", &[("Host", "evil.com")], b"").await;
     assert_eq!(st_host, 403);
 
+    // 5. Built-in /favicon.ico and /favicon.svg return 200 OK with strict CSP (0 console 404s!).
+    let (st_ico, hdr_ico, body_ico) = http_req(host.addr(), "GET", "/favicon.ico", &[], b"").await;
+    assert_eq!(st_ico, 200);
+    assert!(hdr_ico.contains("Content-Type: image/x-icon"));
+    assert!(hdr_ico.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(!body_ico.is_empty());
+
+    let (st_svg, hdr_svg, body_svg) = http_req(host.addr(), "GET", "/favicon.svg", &[], b"").await;
+    assert_eq!(st_svg, 200);
+    assert!(hdr_svg.contains("Content-Type: image/svg+xml"));
+    assert!(hdr_svg.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(body_svg.contains("<svg"));
+
     host.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_wingwalk_toml_allowed_extensions_are_honored_on_boot_and_profile_switch() {
+    let tmp = TempDir::new("ws-toml-policy");
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    fs::create_dir_all(ws_a.join("app")).unwrap();
+    fs::create_dir_all(ws_b.join("app")).unwrap();
+    fs::write(ws_a.join("app/main.py"), "print('v1')\n").unwrap();
+    fs::write(ws_a.join("README.md"), "# docs\n").unwrap();
+    // Legacy v1 wingwalk.toml without schema_version or auto_test_in_worktree.
+    fs::write(
+        ws_a.join("wingwalk.toml"),
+        "[wingwalk]\nworkspace = \".\"\n\n[repair]\nallowed_extensions = [\"rs\", \"toml\", \"py\", \"html\", \"js\", \"css\"]\n",
+    )
+    .unwrap();
+    fs::write(ws_b.join("app/script.py"), "x = 1\n").unwrap();
+    fs::write(
+        ws_b.join("wingwalk.toml"),
+        "schema_version = 2\n\n[repair]\nallowed_extensions = [\"py\", \"html\"]\n",
+    )
+    .unwrap();
+
+    // 1. Boot profile loads `<ws_a>/wingwalk.toml` and keeps fail-closed `auto_test_in_worktree = false`.
+    let profile_a = ProjectProfile::local("ws-a", "Workspace A", &ws_a, tmp.path().join("j-a"));
+    assert_eq!(profile_a.config_path, Some(ws_a.join("wingwalk.toml")));
+    assert_eq!(
+        profile_a.config.repair.allowed_extensions,
+        vec!["rs", "toml", "py", "html", "js", "css"]
+    );
+    assert!(
+        !profile_a.config.repair.auto_test_in_worktree,
+        "auto_test_in_worktree must stay fail-closed false when omitted"
+    );
+
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let actor = StudioActor::new(profile_a, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let tok = "ws-toml-policy-token";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            bridge_token: SecretBytes::new(tok.as_bytes().to_vec()),
+            allow_mutations: true,
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let auth = format!("Bearer {tok}");
+
+    // 2. `/api/studio/state` reports the loaded `allowedExtensions`.
+    let (st_state, _, body_state) = http_req(
+        srv.addr(),
+        "GET",
+        "/api/studio/state",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_state, 200);
+    let state_json: Value = serde_json::from_str(&body_state).unwrap();
+    assert_eq!(
+        state_json["guardrails"]["allowedExtensions"],
+        serde_json::json!(["rs", "toml", "py", "html", "js", "css"])
+    );
+    assert_eq!(state_json["guardrails"]["autoTestInWorktree"], false);
+
+    // 3. Staging a `.py` repair SUCCEEDS under ws-a's wingwalk.toml, while unlisted `.md` is BLOCKED!
+    let (st_py, _, body_py) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:py-ok","edits":{"app/main.py":"print('v2')\n"}}"#,
+    )
+    .await;
+    assert_eq!(st_py, 200, "py repair should succeed: {body_py}");
+
+    let (st_md, _, body_md) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br##"{"canonicalId":"session:md-blocked","edits":{"README.md":"# blocked\n"}}"##,
+    )
+    .await;
+    assert_eq!(st_md, 400, "unlisted .md must still be rejected: {body_md}");
+
+    // 4. Switching profile via `POST /api/studio/profile` loads `<ws_b>/wingwalk.toml`!
+    let switch_body = serde_json::json!({
+        "workspace": ws_b.display().to_string(),
+        "name": "Workspace B"
+    })
+    .to_string();
+    let (st_sw, _, body_sw) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/studio/profile",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        switch_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st_sw, 200, "profile switch failed: {body_sw}");
+    let sw_json: Value = serde_json::from_str(&body_sw).unwrap();
+    assert_eq!(
+        sw_json["guardrails"]["allowedExtensions"],
+        serde_json::json!(["py", "html"])
+    );
+
+    srv.shutdown();
 }

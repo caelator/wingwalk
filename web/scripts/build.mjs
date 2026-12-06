@@ -97,6 +97,21 @@ for (const [src, dst] of copies) {
   fs.mkdirSync(path.dirname(absDst), { recursive: true });
   fs.copyFileSync(absSrc, absDst);
 }
+
+// Emit crisp vector favicon into studio-ui & auth-page dist directories
+const faviconSvg = [
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">',
+  '  <rect width="64" height="64" rx="14" fill="#0B0E14"/>',
+  '  <path d="M12 20l9 24h5l6-16 6 16h5l9-24h-6l-5.5 16-6-16h-5l-6 16L18 20z" fill="#60A5FA"/>',
+  '</svg>',
+  '',
+].join('\n');
+for (const relFav of ['dist/studio-ui/favicon.svg', 'dist/auth-page/favicon.svg']) {
+  const absFav = path.join(webRoot, relFav);
+  fs.mkdirSync(path.dirname(absFav), { recursive: true });
+  fs.writeFileSync(absFav, faviconSvg, 'utf8');
+}
+
 // Verify unpacked MV3 extension and Studio UI completeness
 const builtManifest = JSON.parse(
   fs.readFileSync(path.join(distRoot, 'extension/manifest.json'), 'utf8')
@@ -107,10 +122,10 @@ for (const iconPath of Object.values(builtManifest.icons || {})) {
     throw new Error(`Missing unpacked extension icon: ${absIcon}`);
   }
 }
-for (const studioAsset of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css']) {
+for (const studioAsset of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css', 'favicon.svg']) {
   const absStudio = path.join(distRoot, 'studio-ui', studioAsset);
   if (!fs.existsSync(absStudio)) {
     throw new Error(`Missing Studio UI dist asset: ${absStudio}`);
   }
 }
-console.log(`Copied ${copies.length} static app assets into web/dist/ (MV3 & Studio UI verified)`);
+console.log(`Copied ${copies.length} static app assets + 2 favicons into web/dist/ (MV3 & Studio UI verified)`);

@@ -85,6 +85,30 @@ export interface StudioTargetStatus {
   readonly sseConnected: boolean;
 }
 
+export const STUDIO_GUARDRAIL_LABELS = {
+  activeProfile: 'Active Profile',
+  workspaceRoot: 'Workspace Root',
+  autoTestWorktree: 'Auto-Test Worktree',
+  isolatedWorktree: 'Isolated Worktree',
+  diffApproval: 'Diff Approval',
+  signedHead: 'Signed HEAD',
+  webauthnMode: 'WebAuthn Mode',
+  mutations: 'Mutations',
+  allowedExts: 'Allowed Exts',
+  enrolledKeys: 'Enrolled Keys',
+  protocolVersion: 'Protocol Version',
+} as const;
+
+export function formatWorkspacePathDisplay(fullPath: string): string {
+  const trimmed = fullPath.trim();
+  if (trimmed.length <= 28) return trimmed || '—';
+  const parts = trimmed.split('/').filter(Boolean);
+  if (parts.length >= 2) {
+    return `…/${parts.slice(-2).join('/')}`;
+  }
+  return `…${trimmed.slice(-24)}`;
+}
+
 export interface StudioGuardrailsView {
   readonly workspacePath: string;
   readonly profileName: string;
@@ -94,6 +118,7 @@ export interface StudioGuardrailsView {
   readonly requireSignedHead: boolean;
   readonly webauthnMode: string;
   readonly allowMutations: boolean;
+  readonly allowedExtensions?: readonly string[];
   readonly enrolledKeys: number;
   readonly protocolVersion: number;
 }
@@ -137,15 +162,24 @@ export interface StudioShellCallbacks {
   readonly onOpenAuthCeremony?: () => void;
 }
 
-function addKvItem(doc: Document, grid: HTMLElement, key: string, value: string): void {
+function addKvItem(
+  doc: Document,
+  grid: HTMLElement,
+  key: string,
+  value: string,
+  opts?: { readonly title?: string; readonly isPath?: boolean }
+): void {
   const cell = doc.createElement('div');
   cell.className = 'ww-kv';
   const k = doc.createElement('span');
-  k.className = 'ww-kv-k';
+  k.className = 'ww-kv-k ww-kv-label';
   k.textContent = key;
   const v = doc.createElement('span');
-  v.className = 'ww-kv-v';
+  v.className = opts?.isPath ? 'ww-kv-v ww-path-val' : 'ww-kv-v';
   v.textContent = value;
+  if (opts?.title) {
+    v.title = opts.title;
+  }
   cell.append(k, v);
   grid.appendChild(cell);
 }
@@ -208,6 +242,7 @@ export class WingwalkStudioShell {
   private readonly stageFilePathInput: HTMLInputElement;
   private readonly stageFileContentInput: HTMLTextAreaElement;
   private readonly stageSubmitBtn: HTMLButtonElement;
+  private readonly stageHelperEl: HTMLParagraphElement;
   private readonly approvalEmptyEl: HTMLDivElement;
 
   // Project & Guardrails elements
@@ -706,6 +741,12 @@ export class WingwalkStudioShell {
     this.stageSubmitBtn.dataset['testid'] = 'stage-repair-btn';
     this.stageSubmitBtn.textContent = 'Stage Repair';
     this.stageSubmitBtn.disabled = true;
+    this.stageSubmitBtn.setAttribute('aria-disabled', 'true');
+
+    this.stageHelperEl = doc.createElement('p');
+    this.stageHelperEl.className = 'ww-muted ww-stage-helper';
+    this.stageHelperEl.dataset['testid'] = 'stage-repair-helper';
+    this.stageHelperEl.textContent = 'Select or run an Explain session first';
 
     stageForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -722,7 +763,7 @@ export class WingwalkStudioShell {
         callbacks.onStageRepair?.(this.councilDrawer.isMurderboardAcknowledged);
       }
     });
-    stageForm.append(fpLbl, fcLbl, this.stageSubmitBtn);
+    stageForm.append(fpLbl, fcLbl, this.stageSubmitBtn, this.stageHelperEl);
     stageCard.append(stageHead, stageForm);
     threadsLeft.append(sessionsCard, stageCard);
 
@@ -935,7 +976,13 @@ export class WingwalkStudioShell {
       : 'ww-slot';
     this.targetKvGrid.replaceChildren();
     addKvItem(this.doc, this.targetKvGrid, 'Profile', status.profileName);
-    addKvItem(this.doc, this.targetKvGrid, 'Workspace', status.workspacePath);
+    addKvItem(
+      this.doc,
+      this.targetKvGrid,
+      'Workspace',
+      formatWorkspacePathDisplay(status.workspacePath),
+      { title: status.workspacePath, isPath: true }
+    );
     addKvItem(this.doc, this.targetKvGrid, 'Git Branch', `${status.branch} (${status.dirtyFiles} dirty)`);
     addKvItem(this.doc, this.targetKvGrid, 'Mode', status.modeLabel);
     addKvItem(
@@ -975,14 +1022,25 @@ export class WingwalkStudioShell {
     }
   }
 
+  get isStageRepairDisabled(): boolean {
+    return this.stageSubmitBtn.disabled;
+  }
+
+  get stageRepairHelperText(): string {
+    return this.stageHelperEl.hidden ? '' : (this.stageHelperEl.textContent ?? '');
+  }
+
   renderSessions(
     items: readonly StudioSessionListItem[],
     selectedId: string | null,
     callbacks: Pick<StudioShellCallbacks, 'onSelectSession' | 'onDeleteSession'>
   ): void {
     this.selectedSessionId = selectedId;
+    const hasSession = Boolean(selectedId);
     this.stageSessionLabel.textContent = selectedId ?? 'No session selected';
-    this.stageSubmitBtn.disabled = !selectedId;
+    this.stageSubmitBtn.disabled = !hasSession;
+    this.stageSubmitBtn.setAttribute('aria-disabled', hasSession ? 'false' : 'true');
+    this.stageHelperEl.hidden = hasSession;
     this.sessionsListEl.replaceChildren();
     if (items.length === 0) {
       const li = this.doc.createElement('li');
@@ -1050,41 +1108,65 @@ export class WingwalkStudioShell {
 
   updateGuardrails(g: StudioGuardrailsView): void {
     this.guardrailsKvGrid.replaceChildren();
-    addKvItem(this.doc, this.guardrailsKvGrid, 'Active Profile', g.profileName);
-    addKvItem(this.doc, this.guardrailsKvGrid, 'Workspace Root', g.workspacePath);
+    addKvItem(this.doc, this.guardrailsKvGrid, STUDIO_GUARDRAIL_LABELS.activeProfile, g.profileName);
     addKvItem(
       this.doc,
       this.guardrailsKvGrid,
-      'auto_test_in_worktree',
-      g.autoTestInWorktree ? 'true' : 'false (fail-closed)'
+      STUDIO_GUARDRAIL_LABELS.workspaceRoot,
+      formatWorkspacePathDisplay(g.workspacePath),
+      { title: g.workspacePath, isPath: true }
     );
     addKvItem(
       this.doc,
       this.guardrailsKvGrid,
-      'isolated_worktree',
-      g.isolatedWorktree ? 'true' : 'false'
+      STUDIO_GUARDRAIL_LABELS.autoTestWorktree,
+      g.autoTestInWorktree ? 'Enabled' : 'Disabled (fail-closed)'
     );
     addKvItem(
       this.doc,
       this.guardrailsKvGrid,
-      'require_diff_approval',
-      g.requireDiffApproval ? 'true' : 'false'
+      STUDIO_GUARDRAIL_LABELS.isolatedWorktree,
+      g.isolatedWorktree ? 'Enabled' : 'Disabled'
     );
     addKvItem(
       this.doc,
       this.guardrailsKvGrid,
-      'require_signed_head',
-      g.requireSignedHead ? 'true' : 'false'
+      STUDIO_GUARDRAIL_LABELS.diffApproval,
+      g.requireDiffApproval ? 'Required' : 'Optional'
     );
-    addKvItem(this.doc, this.guardrailsKvGrid, 'webauthn_mode', g.webauthnMode);
     addKvItem(
       this.doc,
       this.guardrailsKvGrid,
-      'allow_mutations',
-      g.allowMutations ? 'true' : 'false'
+      STUDIO_GUARDRAIL_LABELS.signedHead,
+      g.requireSignedHead ? 'Required' : 'Optional'
     );
-    addKvItem(this.doc, this.guardrailsKvGrid, 'Enrolled Keys', String(g.enrolledKeys));
-    addKvItem(this.doc, this.guardrailsKvGrid, 'Protocol Version', `v${g.protocolVersion}`);
+    addKvItem(this.doc, this.guardrailsKvGrid, STUDIO_GUARDRAIL_LABELS.webauthnMode, g.webauthnMode);
+    addKvItem(
+      this.doc,
+      this.guardrailsKvGrid,
+      STUDIO_GUARDRAIL_LABELS.mutations,
+      g.allowMutations ? 'Enabled' : 'Read-Only'
+    );
+    addKvItem(
+      this.doc,
+      this.guardrailsKvGrid,
+      STUDIO_GUARDRAIL_LABELS.allowedExts,
+      g.allowedExtensions && g.allowedExtensions.length > 0
+        ? g.allowedExtensions.join(', ')
+        : 'Workspace policy'
+    );
+    addKvItem(
+      this.doc,
+      this.guardrailsKvGrid,
+      STUDIO_GUARDRAIL_LABELS.enrolledKeys,
+      String(g.enrolledKeys)
+    );
+    addKvItem(
+      this.doc,
+      this.guardrailsKvGrid,
+      STUDIO_GUARDRAIL_LABELS.protocolVersion,
+      `v${g.protocolVersion}`
+    );
   }
 
   updateMetrics(m: StudioMetricsView): void {

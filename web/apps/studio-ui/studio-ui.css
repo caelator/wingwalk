@@ -285,9 +285,18 @@ body {
   border-color: var(--ww-focus-ring);
 }
 
-.ww-btn:disabled {
-  opacity: 0.48;
+.ww-btn:disabled,
+.ww-btn[aria-disabled='true'] {
+  opacity: 0.45;
   cursor: not-allowed;
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-muted);
+  border-color: var(--ww-border-subtle);
+  filter: grayscale(0.4);
+}
+
+.ww-stage-helper {
+  margin: 0;
 }
 
 .ww-btn.primary {
@@ -466,20 +475,32 @@ body {
   min-width: 0;
 }
 
-.ww-kv-k {
+.ww-kv-k,
+.ww-kv-label {
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
   color: var(--ww-text-muted);
+  overflow-wrap: normal;
+  word-break: keep-all;
+  hyphens: none;
 }
 
 .ww-kv-v {
   font-size: 13px;
   font-weight: 600;
   color: var(--ww-text-primary);
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.ww-kv-v.ww-path-val {
+  font-family: var(--ww-font-mono);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Native GPU / Select Area Stage */

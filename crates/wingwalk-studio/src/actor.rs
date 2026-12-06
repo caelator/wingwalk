@@ -385,6 +385,7 @@ impl StudioActor {
             "activeProfileId": snap.active_profile_id,
             "activeProfileName": snap.active_profile_name,
             "workspaceRoot": self.profile.workspace_root.display().to_string(),
+            "configPath": self.profile.config_path.as_ref().map(|p| p.display().to_string()),
             "activeTab": snap.active_tab,
             "theme": format!("{:?}", snap.theme).to_ascii_lowercase(),
             "mode": self.council_mode.as_str(),

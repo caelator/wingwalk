@@ -17,6 +17,7 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
@@ -29,6 +30,24 @@ pub const STUDIO_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; styl
 
 const MAX_REQ_LINE_BYTES: usize = 4096;
 const MAX_STATIC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+const SHELL_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Built-in crisp Wingwalk SVG favicon served when `studio-ui/favicon.svg` is absent on disk.
+const FALLBACK_FAVICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0f172a"/><path d="M6 10l4.5 12L16 12l5.5 10L26 10" fill="none" stroke="#38bdf8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+/// Built-in valid 1x1 32-bit BGRA ICO fallback served when `studio-ui/favicon.ico` is absent on disk.
+const FALLBACK_FAVICON_ICO: &[u8] = &[
+    // ICONDIR (6 bytes)
+    0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+    // ICONDIRENTRY (16 bytes: 1x1, 32bpp, 48-byte DIB at offset 22)
+    0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00, 0x30, 0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00,
+    // BITMAPINFOHEADER (40 bytes: width=1, height=2 for XOR+AND, 32bpp, image size=8)
+    0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x20, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    // XOR pixel (BGRA: #38bdf8 opaque) + 32-bit aligned AND mask
+    0xF8, 0xBD, 0x38, 0xFF, 0x00, 0x00, 0x00, 0x00,
+];
 
 /// Native viewport binding connecting zero-copy [`FrameSlot`] to [`GpuContext`] (with CPU fallback).
 #[derive(Clone)]
@@ -248,44 +267,82 @@ impl Drop for StudioShellHost {
 }
 
 async fn serve_asset_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     studio_root: &Path,
     auth_root: Option<&Path>,
     runtime_config_json: Option<&Vec<u8>>,
 ) -> std::io::Result<()> {
-    let mut reader = BufReader::new(&mut stream);
-    let mut line_buf = Vec::new();
-    let n = reader.read_until(b'\n', &mut line_buf).await?;
-    if n == 0 || line_buf.len() > MAX_REQ_LINE_BYTES {
-        return Ok(());
-    }
-    let req_line = String::from_utf8_lossy(&line_buf).into_owned();
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_owned();
-    let raw_target = parts.next().unwrap_or("/").to_owned();
+    serve_asset_connection_with_timeout(
+        stream,
+        studio_root,
+        auth_root,
+        runtime_config_json,
+        SHELL_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
 
-    // Drain bounded headers (max 32 lines) and check loopback Host.
-    let mut host_ok = true;
-    for _ in 0..32 {
-        line_buf.clear();
-        let h_n = reader.read_until(b'\n', &mut line_buf).await?;
-        if h_n == 0 || line_buf == b"\r\n" || line_buf == b"\n" {
-            break;
+async fn serve_asset_connection_with_timeout(
+    mut stream: TcpStream,
+    studio_root: &Path,
+    auth_root: Option<&Path>,
+    runtime_config_json: Option<&Vec<u8>>,
+    header_timeout: Duration,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut stream);
+    let header_read = tokio::time::timeout(header_timeout, async {
+        let mut line_buf = Vec::new();
+        let n = reader.read_until(b'\n', &mut line_buf).await?;
+        if n == 0 || line_buf.len() > MAX_REQ_LINE_BYTES {
+            return Ok::<Option<(String, String, bool)>, std::io::Error>(None);
         }
-        let hdr = String::from_utf8_lossy(&line_buf);
-        if let Some((k, v)) = hdr.split_once(':')
-            && k.trim().eq_ignore_ascii_case("host")
-        {
-            let hv = v.trim().to_ascii_lowercase();
-            let host_only = hv
-                .strip_prefix("[::1]")
-                .map(|_| "[::1]")
-                .unwrap_or_else(|| hv.split(':').next().unwrap_or(""));
-            if !matches!(host_only, "127.0.0.1" | "localhost" | "[::1]") {
-                host_ok = false;
+        let req_line = String::from_utf8_lossy(&line_buf).into_owned();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let raw_target = parts.next().unwrap_or("/").to_owned();
+
+        // Drain bounded headers (max 32 lines) and check loopback Host.
+        let mut host_ok = true;
+        for _ in 0..32 {
+            line_buf.clear();
+            let h_n = reader.read_until(b'\n', &mut line_buf).await?;
+            if h_n == 0 || line_buf == b"\r\n" || line_buf == b"\n" {
+                break;
+            }
+            let hdr = String::from_utf8_lossy(&line_buf);
+            if let Some((k, v)) = hdr.split_once(':')
+                && k.trim().eq_ignore_ascii_case("host")
+            {
+                let hv = v.trim().to_ascii_lowercase();
+                let host_only = hv
+                    .strip_prefix("[::1]")
+                    .map(|_| "[::1]")
+                    .unwrap_or_else(|| hv.split(':').next().unwrap_or(""));
+                if !matches!(host_only, "127.0.0.1" | "localhost" | "[::1]") {
+                    host_ok = false;
+                }
             }
         }
-    }
+        Ok(Some((method, raw_target, host_ok)))
+    })
+    .await;
+
+    let (method, raw_target, host_ok) = match header_read {
+        Ok(Ok(Some(parsed))) => parsed,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_elapsed) => {
+            let out = reader.get_mut();
+            return write_shell_response(
+                out,
+                408,
+                "Request Timeout",
+                "text/plain; charset=utf-8",
+                b"Request Timeout",
+            )
+            .await;
+        }
+    };
 
     let out = reader.get_mut();
     if !host_ok {
@@ -331,6 +388,31 @@ async fn serve_asset_connection(
                 .await
             }
         };
+    }
+    if path_only == "/favicon.svg" || path_only == "/favicon.ico" {
+        let rel = path_only.trim_start_matches('/');
+        if let Some(resolved) = resolve_confined_asset(studio_root, Path::new(rel))
+            && let Ok(meta) = fs::symlink_metadata(&resolved)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= MAX_STATIC_ASSET_BYTES
+            && let Ok(bytes) = fs::read(&resolved)
+        {
+            let mime = content_type_for_path(&resolved);
+            let body = if method == "HEAD" {
+                &[][..]
+            } else {
+                &bytes[..]
+            };
+            return write_shell_response(out, 200, "OK", mime, body).await;
+        }
+        let (mime, fallback) = if path_only == "/favicon.svg" {
+            ("image/svg+xml", FALLBACK_FAVICON_SVG)
+        } else {
+            ("image/x-icon", FALLBACK_FAVICON_ICO)
+        };
+        let body = if method == "HEAD" { &[][..] } else { fallback };
+        return write_shell_response(out, 200, "OK", mime, body).await;
     }
     if path_only.contains("..")
         || path_only.contains('\\')
@@ -464,6 +546,7 @@ fn content_type_for_path(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
         Some("png") => "image/png",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
@@ -494,4 +577,54 @@ async fn write_shell_response(
         stream.write_all(body).await?;
     }
     stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn stalled_header_connection_returns_408_request_timeout() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ww-shell-timeout-{}",
+            wingwalk_core::crypto::random_hex(6)
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = tmp.clone();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_asset_connection_with_timeout(
+                stream,
+                &root,
+                None,
+                None,
+                Duration::from_millis(80),
+            )
+            .await
+        });
+
+        // Connect and send an incomplete request line, then stall past the header timeout.
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+        let _ = server_task.await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "expected 408 Request Timeout, got: {text:?}"
+        );
+        assert!(text.contains("Connection: close"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

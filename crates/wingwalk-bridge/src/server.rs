@@ -19,9 +19,11 @@
 
 use crate::error::{BridgeError, Result};
 use crate::http::{
-    AUTH_JSON_MAX_BODY_BYTES, AUTH_MEDIA_MAX_BODY_BYTES, HttpRequestHead, PRE_AUTH_MAX_BODY_BYTES,
-    read_bounded_body, read_request_head, validate_loopback_host_header, validate_media_magic,
-    write_json_response, write_raw_response, write_sse_headers,
+    AUTH_JSON_MAX_BODY_BYTES, AUTH_MEDIA_MAX_BODY_BYTES, DEFAULT_REQUEST_BODY_TIMEOUT,
+    DEFAULT_REQUEST_HEAD_TIMEOUT, HttpRequestHead, PRE_AUTH_MAX_BODY_BYTES,
+    percent_decode_path_segment, read_bounded_body_with_timeout, read_request_head_with_timeout,
+    validate_loopback_host_header, validate_media_magic, write_json_response, write_raw_response,
+    write_sse_headers,
 };
 use crate::service::{BridgeEvent, BridgeService, RequestContext};
 use serde_json::{Value, json};
@@ -62,6 +64,10 @@ pub struct BridgeServerConfig {
     pub max_sse_concurrency: usize,
     /// Maximum interval (ms) between non-refreshing session expiry checks on open SSE streams.
     pub sse_liveness_check_ms: u64,
+    /// Per-request deadline for receiving the full HTTP request line + headers (mitigates header slowloris).
+    pub request_head_timeout: Duration,
+    /// Per-request deadline for receiving the full HTTP request body (mitigates body slowloris).
+    pub request_body_timeout: Duration,
     /// Optional explicit bridge identifier returned by `/api/handshake`.
     pub bridge_id: String,
 }
@@ -77,6 +83,8 @@ impl Default for BridgeServerConfig {
             max_api_concurrency: 32,
             max_sse_concurrency: 16,
             sse_liveness_check_ms: 200,
+            request_head_timeout: DEFAULT_REQUEST_HEAD_TIMEOUT,
+            request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
             bridge_id: format!("bridge-{}", random_hex(8)),
         }
     }
@@ -405,15 +413,25 @@ fn normalize_pkce_challenge_to_hex(raw: &str) -> Result<String> {
     Ok(to_hex(&decoded))
 }
 
+fn error_http_status(e: &BridgeError) -> (u16, &'static str) {
+    if let BridgeError::Io(io_err) = e
+        && io_err.kind() == std::io::ErrorKind::TimedOut
+    {
+        return (408, "Request Timeout");
+    }
+    e.http_status()
+}
+
 async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Result<()> {
     let mut reader = BufReader::new(&mut stream);
 
-    // Stage 1: Parse strictly bounded HTTP request head BEFORE allocating any body.
-    let head = match read_request_head(&mut reader).await {
+    // Stage 1: Parse strictly bounded HTTP request head with read timeout BEFORE allocating any body.
+    let head = match read_request_head_with_timeout(&mut reader, rt.cfg.request_head_timeout).await
+    {
         Ok(Some(h)) => h,
         Ok(None) => return Ok(()),
         Err(e) => {
-            let (code, reason) = e.http_status();
+            let (code, reason) = error_http_status(&e);
             let _ = write_json_response(
                 reader.get_mut(),
                 code,
@@ -422,6 +440,7 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
                 &json!({ "error": e.to_string(), "protocolVersion": PROTOCOL_VERSION }),
             )
             .await;
+            let _ = reader.get_mut().shutdown().await;
             return Ok(());
         }
     };
@@ -515,7 +534,7 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
             .await;
         }
         Err(e) => {
-            let (code, reason) = e.http_status();
+            let (code, reason) = error_http_status(&e);
             if code >= 500 {
                 rt.errors_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -660,8 +679,9 @@ async fn read_json_body(
     reader: &mut BufReader<&mut TcpStream>,
     head: &HttpRequestHead,
     max_bytes: usize,
+    timeout: Duration,
 ) -> Result<Value> {
-    let raw = read_bounded_body(reader, head, max_bytes).await?;
+    let raw = read_bounded_body_with_timeout(reader, head, max_bytes, timeout).await?;
     if raw.is_empty() {
         return Ok(json!({}));
     }
@@ -869,7 +889,13 @@ async fn dispatch_api(
 
         "/api/auth/challenge" => {
             require_post(head)?;
-            let body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let intent_str = body
                 .get("intent")
                 .and_then(Value::as_str)
@@ -1007,7 +1033,13 @@ async fn dispatch_api(
 
         "/api/auth/verify" => {
             require_post(head)?;
-            let body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let cid = body
                 .get("challengeId")
                 .or_else(|| body.get("requestId"))
@@ -1058,7 +1090,13 @@ async fn dispatch_api(
         "/api/auth/result" => {
             // STRICTLY POST ONLY — never GET (prevents URL/history/referer leakage of verifier/tokens).
             require_post(head)?;
-            let body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let cid = body
                 .get("cid")
                 .or_else(|| body.get("challengeId"))
@@ -1135,7 +1173,13 @@ async fn dispatch_api(
 
         "/api/auth/enroll/challenge" => {
             require_post(head)?;
-            let _body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let _body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let caller_origin = effective_caller_origin(rt, head);
             let issued = rt.webauthn.issue_enroll_challenge(
                 "localhost",
@@ -1149,7 +1193,13 @@ async fn dispatch_api(
 
         "/api/auth/enroll/verify" => {
             require_post(head)?;
-            let body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let req_id = body
                 .get("requestId")
                 .or_else(|| body.get("challengeId"))
@@ -1198,7 +1248,13 @@ async fn dispatch_api(
 
         "/api/auth/logout" => {
             require_post(head)?;
-            let _body = read_json_body(reader, head, PRE_AUTH_MAX_BODY_BYTES).await?;
+            let _body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let auth = authenticate_request(rt, head, None, false)?;
             let revoked = if auth.is_webauthn_session {
                 rt.webauthn.revoke_session(&auth.token_raw)
@@ -1229,7 +1285,13 @@ async fn dispatch_api(
             }
             let auth = authenticate_request(rt, head, None, true)?;
             let _body = if head.method == "POST" {
-                read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?
+                read_json_body(
+                    reader,
+                    head,
+                    AUTH_JSON_MAX_BODY_BYTES,
+                    rt.cfg.request_body_timeout,
+                )
+                .await?
             } else {
                 json!({})
             };
@@ -1268,7 +1330,13 @@ async fn dispatch_api(
             }
             let auth = authenticate_request(rt, head, None, true)?;
             if head.method == "POST" {
-                let _ = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+                let _ = read_json_body(
+                    reader,
+                    head,
+                    AUTH_JSON_MAX_BODY_BYTES,
+                    rt.cfg.request_body_timeout,
+                )
+                .await?;
             }
             let val = rt
                 .service
@@ -1290,7 +1358,13 @@ async fn dispatch_api(
             }
             let auth = authenticate_request(rt, head, None, true)?;
             let canonical_id = if head.method == "POST" {
-                let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+                let body = read_json_body(
+                    reader,
+                    head,
+                    AUTH_JSON_MAX_BODY_BYTES,
+                    rt.cfg.request_body_timeout,
+                )
+                .await?;
                 body.get("id")
                     .or_else(|| body.get("canonicalId"))
                     .and_then(Value::as_str)
@@ -1319,7 +1393,13 @@ async fn dispatch_api(
         "/api/session/delete" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let canonical_id = body
                 .get("canonicalId")
                 .or_else(|| body.get("id"))
@@ -1350,7 +1430,13 @@ async fn dispatch_api(
                 .header("content-type")
                 .ok_or_else(|| BridgeError::BadRequest("missing Content-Type header".into()))?;
             let filename = head.header("x-wingwalk-filename").map(str::to_owned);
-            let bytes = read_bounded_body(reader, head, AUTH_MEDIA_MAX_BODY_BYTES).await?;
+            let bytes = read_bounded_body_with_timeout(
+                reader,
+                head,
+                AUTH_MEDIA_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             if bytes.is_empty() {
                 return Err(BridgeError::BadRequest("empty media upload body".into()));
             }
@@ -1377,7 +1463,13 @@ async fn dispatch_api(
         "/api/media/upload/chunk" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let upload_id = body
                 .get("uploadId")
                 .and_then(Value::as_str)
@@ -1490,7 +1582,13 @@ async fn dispatch_api(
         "/api/explain" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .explain(
@@ -1519,7 +1617,13 @@ async fn dispatch_api(
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
             require_mutations(rt)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .stage_repair(
@@ -1548,7 +1652,13 @@ async fn dispatch_api(
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
             require_mutations(rt)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let canonical_id = body.get("canonicalId").and_then(Value::as_str);
             let patch_sha = body.get("patchSha256").and_then(Value::as_str);
 
@@ -1587,7 +1697,13 @@ async fn dispatch_api(
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
             require_mutations(rt)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .reject_repair(
@@ -1607,7 +1723,13 @@ async fn dispatch_api(
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
             require_mutations(rt)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let canonical_id = body.get("canonicalId").and_then(Value::as_str);
 
             match enforce_or_issue_gate(
@@ -1645,7 +1767,13 @@ async fn dispatch_api(
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
             require_mutations(rt)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let canonical_id = body.get("canonicalId").and_then(Value::as_str);
             let digest = body.get("artifactDigest").and_then(Value::as_str);
 
@@ -1741,7 +1869,13 @@ async fn dispatch_api(
         "/api/studio/profile" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .switch_studio_profile(
@@ -1765,7 +1899,13 @@ async fn dispatch_api(
         "/api/watch/start" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .watch_start(
@@ -1789,7 +1929,13 @@ async fn dispatch_api(
         "/api/watch/event" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .watch_event(
@@ -1808,7 +1954,13 @@ async fn dispatch_api(
         "/api/watch/stop" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .watch_stop(
@@ -1832,7 +1984,13 @@ async fn dispatch_api(
         "/api/watch/panic-discard" => {
             require_post(head)?;
             let auth = authenticate_request(rt, head, None, true)?;
-            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
             let val = rt
                 .service
                 .watch_panic_discard(
@@ -1853,6 +2011,373 @@ async fn dispatch_api(
             Ok((200, "OK", val))
         }
 
+        other if other.starts_with("/api/sessions/") => {
+            if head.method != "GET" {
+                return Err(BridgeError::MethodNotAllowed(
+                    "/api/sessions/<id> requires GET".into(),
+                ));
+            }
+            let auth = authenticate_request(rt, head, None, true)?;
+            let raw_seg = &other["/api/sessions/".len()..];
+            if raw_seg.is_empty() || raw_seg.contains('/') {
+                return Err(BridgeError::BadRequest(
+                    "invalid session id path segment".into(),
+                ));
+            }
+            let canonical_id = percent_decode_path_segment(raw_seg);
+            if canonical_id.is_empty()
+                || canonical_id.contains("..")
+                || canonical_id.contains('/')
+                || canonical_id.contains('\\')
+                || canonical_id.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return Err(BridgeError::BadRequest("invalid session id".into()));
+            }
+            let val = rt
+                .service
+                .get_session(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    canonical_id,
+                )
+                .await?;
+            Ok((200, "OK", val))
+        }
+
         other => Err(BridgeError::NotFound(format!("unknown route `{other}`"))),
+    }
+}
+
+#[cfg(test)]
+mod batch1_regression_tests {
+    use super::*;
+    use crate::service::{BoxFuture, ChallengeWysiwysContext, MediaUploadResult};
+    use std::fs;
+    use std::path::PathBuf;
+    use tokio::io::AsyncReadExt;
+    use wingwalk_auth::WebAuthnPolicy;
+    use wingwalk_core::clock::MockClock;
+    use wingwalk_core::config::WebAuthnMode;
+
+    struct RegressionMockService;
+
+    impl BridgeService for RegressionMockService {
+        fn health<'a>(&'a self, _ctx: RequestContext) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn list_sessions<'a>(&'a self, _ctx: RequestContext) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "sessions": [] })) })
+        }
+        fn get_session<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            canonical_id: String,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move { Ok(json!({ "canonicalId": canonical_id, "found": true })) })
+        }
+        fn delete_session<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            canonical_id: String,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async move { Ok(json!({ "deleted": true, "canonicalId": canonical_id })) })
+        }
+        fn explain<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "canonicalId": "studio:panel" })) })
+        }
+        fn stage_repair<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "staged": true })) })
+        }
+        fn approve_repair<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+            _gate: Option<GateApprovalReceipt>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "approved": true })) })
+        }
+        fn reject_repair<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "rejected": true })) })
+        }
+        fn revert_repair<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+            _gate: Option<GateApprovalReceipt>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "reverted": true })) })
+        }
+        fn deploy<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _body: Value,
+            _gate: Option<GateApprovalReceipt>,
+        ) -> BoxFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(json!({ "deployed": true })) })
+        }
+        fn store_media<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            mime_type: String,
+            _filename: Option<String>,
+            bytes: Vec<u8>,
+        ) -> BoxFuture<'a, Result<MediaUploadResult>> {
+            Box::pin(async move {
+                Ok(MediaUploadResult {
+                    media_ref_id: "m-reg".into(),
+                    sha256: "00".into(),
+                    bytes: bytes.len(),
+                    mime_type,
+                })
+            })
+        }
+        fn challenge_context<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _intent: ActionIntent,
+            _cid: Option<String>,
+        ) -> BoxFuture<'a, Result<ChallengeWysiwysContext>> {
+            Box::pin(async { Ok(ChallengeWysiwysContext::default()) })
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ww-bridge-reg-{tag}-{}", random_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn simple_raw_http(addr: SocketAddr, req: &[u8]) -> (u16, Value) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let _ = s.write_all(req).await;
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        let text = String::from_utf8_lossy(&resp);
+        let (hdr, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn f004_get_api_sessions_by_id_handles_encoded_and_literal_canonical_ids_and_rejects_traversal()
+     {
+        let dir = temp_dir("f004");
+        let token = "tok-f004-regression";
+        let mgr = Arc::new(
+            WebAuthnManager::with_clock(
+                WebAuthnPolicy {
+                    mode: WebAuthnMode::Off,
+                    keys_path: dir.join("keys.toml"),
+                    ..Default::default()
+                },
+                Arc::new(MockClock::new(1_767_225_600_000)),
+            )
+            .unwrap(),
+        );
+        let srv = BridgeServer::start(
+            BridgeServerConfig {
+                bridge_token: SecretBytes::new(token.as_bytes().to_vec()),
+                ..Default::default()
+            },
+            Arc::new(RegressionMockService),
+            mgr,
+        )
+        .await
+        .unwrap();
+
+        let port = srv.addr().port();
+
+        // 1. Percent-encoded canonical ID (`studio%3Apanel`) -> 200 OK with decoded `studio:panel`.
+        let (st_enc, body_enc) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "GET /api/sessions/studio%3Apanel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_enc, 200);
+        assert_eq!(body_enc["canonicalId"], "studio:panel");
+
+        // 2. Literal canonical ID (`studio:panel`) -> 200 OK.
+        let (st_lit, body_lit) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "GET /api/sessions/studio:panel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_lit, 200);
+        assert_eq!(body_lit["canonicalId"], "studio:panel");
+
+        // 3. Unauthenticated -> 401.
+        let (st_unauth, _) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "GET /api/sessions/studio:panel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_unauth, 401);
+
+        // 4. Traversal / empty / multi-segment rejected with 400.
+        for bad in [
+            "/api/sessions/",
+            "/api/sessions/..%2fetc",
+            "/api/sessions/a/b",
+        ] {
+            let (st_bad, _) = simple_raw_http(
+                srv.addr(),
+                format!(
+                    "GET {bad} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert_eq!(st_bad, 400, "bad path `{bad}` must return 400");
+        }
+
+        // 5. POST on /api/sessions/<id> -> 405.
+        let (st_post, _) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "POST /api/sessions/studio:panel HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_post, 405);
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn chaos_seed_0x5eedww04_slowloris_body_times_out_408_and_releases_api_permit() {
+        let dir = temp_dir("f007-slowloris");
+        let token = "tok-f007-slowloris";
+        let mgr = Arc::new(
+            WebAuthnManager::with_clock(
+                WebAuthnPolicy {
+                    mode: WebAuthnMode::Off,
+                    keys_path: dir.join("keys.toml"),
+                    ..Default::default()
+                },
+                Arc::new(MockClock::new(1_767_225_600_000)),
+            )
+            .unwrap(),
+        );
+        let srv = BridgeServer::start(
+            BridgeServerConfig {
+                bridge_token: SecretBytes::new(token.as_bytes().to_vec()),
+                // Small pool (4) so 4 concurrent stalled body sockets saturate ALL api_permits!
+                max_api_concurrency: 4,
+                request_head_timeout: Duration::from_millis(200),
+                request_body_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            Arc::new(RegressionMockService),
+            mgr,
+        )
+        .await
+        .unwrap();
+
+        let addr = srv.addr();
+        let port = addr.port();
+
+        // 1. Fire 4 concurrent slowloris body sockets sending only 4 of 64 promised bytes.
+        let t0 = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                let partial = format!(
+                    "POST /api/auth/challenge HTTP/1.1\r\n\
+                     Host: 127.0.0.1:{port}\r\n\
+                     Content-Type: application/json\r\n\
+                     Content-Length: 64\r\n\
+                     Connection: close\r\n\r\n\
+                     {{\"a\""
+                );
+                s.write_all(partial.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                tokio::time::timeout(Duration::from_secs(1), s.read_to_end(&mut resp))
+                    .await
+                    .expect("slowloris body socket must close within < 1s")
+                    .unwrap();
+                String::from_utf8_lossy(&resp).into_owned()
+            }));
+        }
+
+        for h in handles {
+            let text = h.await.unwrap();
+            assert!(
+                text.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 Request Timeout on stalled body, got: {text}"
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "all 4 slowloris sockets must time out in < 1s, took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Header slowloris socket (incomplete headers) must ALSO receive 408 Request Timeout.
+        let mut hdr_sock = TcpStream::connect(addr).await.unwrap();
+        hdr_sock
+            .write_all(
+                format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Slow: ")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut hdr_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), hdr_sock.read_to_end(&mut hdr_resp))
+            .await
+            .expect("header slowloris must close within < 1s")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&hdr_resp).starts_with("HTTP/1.1 408 Request Timeout"),
+            "expected 408 on stalled headers, got: {}",
+            String::from_utf8_lossy(&hdr_resp)
+        );
+
+        // 3. All api_permits are cleanly released -> honest GET /api/health returns 200 OK!
+        let (st_ok, body_ok) = simple_raw_http(
+            addr,
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_ok, 200);
+        assert_eq!(body_ok["ok"], true);
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

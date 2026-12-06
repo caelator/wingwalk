@@ -8,7 +8,6 @@
 
 use crate::error::Result;
 use crate::journal::BackupManifest;
-use crate::policy::safe_git_command;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -129,12 +128,14 @@ fn resolve_git_worktrees_dir(workspace_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Safely prunes dead-PID `.git/worktrees/wingwalk-*` worktrees and expired backup journals
-/// under `journal_state_dir/backups/*` on startup.
+/// Safely prunes dead-PID `.git/worktrees/wingwalk-*` worktrees, prunable legacy v1
+/// `wingwalk-wt-*` worktrees whose checkout directories no longer exist, and expired backup
+/// journals under `journal_state_dir/backups/*` on startup.
 ///
 /// Safety invariants:
 /// - NEVER touches non-`wingwalk-*` git worktrees.
-/// - NEVER touches worktrees whose owner PID is still alive (or whose PID cannot be verified dead).
+/// - NEVER touches worktrees whose owner PID is still alive.
+/// - NEVER deletes an existing checkout directory whose owner PID cannot be verified dead.
 /// - NEVER deletes backups younger than `backup_ttl_ms` or owned by a live PID other than expired.
 pub fn gc_orphaned_worktrees_and_backups(
     workspace_root: &Path,
@@ -145,11 +146,10 @@ pub fn gc_orphaned_worktrees_and_backups(
 ) -> Result<GcReport> {
     let mut report = GcReport::default();
 
-    // 1. Prune dead-PID `.git/worktrees/wingwalk-*` entries.
+    // 1. Prune dead-PID `.git/worktrees/wingwalk-*` entries and prunable legacy `wingwalk-wt-*` entries.
     if let Some(wt_root) = resolve_git_worktrees_dir(workspace_root)
         && let Ok(entries) = fs::read_dir(&wt_root)
     {
-        let mut removed_any = false;
         for entry in entries.flatten() {
             let admin_dir = entry.path();
             if !admin_dir.is_dir() {
@@ -165,43 +165,56 @@ pub fn gc_orphaned_worktrees_and_backups(
             // Read linked checkout path from `.git/worktrees/<name>/gitdir` (points to `<wt>/.git`).
             let linked_wt_dir = fs::read_to_string(admin_dir.join("gitdir"))
                 .ok()
-                .map(|raw| PathBuf::from(raw.trim()))
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        admin_dir.join(p)
+                    }
+                })
                 .and_then(|p| p.parent().map(Path::to_path_buf));
 
-            let Some(owner_pid) = resolve_worktree_owner_pid(&admin_dir, linked_wt_dir.as_deref())
-            else {
-                // Fail-closed: if we cannot identify an owner PID, do not destroy it.
-                report.skipped_live_worktrees.push(name.to_owned());
-                continue;
-            };
+            match resolve_worktree_owner_pid(&admin_dir, linked_wt_dir.as_deref()) {
+                Some(owner_pid) => {
+                    if liveness.is_pid_alive(owner_pid) {
+                        report.skipped_live_worktrees.push(name.to_owned());
+                        continue;
+                    }
 
-            if liveness.is_pid_alive(owner_pid) {
-                report.skipped_live_worktrees.push(name.to_owned());
-                continue;
-            }
-
-            // Owner PID is confirmed dead: remove detached checkout dir (if distinct from primary
-            // workspace) and remove the worktree admin entry.
-            if let Some(ref wt_dir) = linked_wt_dir {
-                let canon_ws = fs::canonicalize(workspace_root)
-                    .unwrap_or_else(|_| workspace_root.to_path_buf());
-                let canon_wt = fs::canonicalize(wt_dir).unwrap_or_else(|_| wt_dir.clone());
-                if canon_wt != canon_ws && wt_dir.exists() {
-                    let _ = fs::remove_dir_all(wt_dir);
+                    // Owner PID is confirmed dead: remove detached checkout dir (if distinct from primary
+                    // workspace) and remove the worktree admin entry.
+                    if let Some(ref wt_dir) = linked_wt_dir {
+                        let canon_ws = fs::canonicalize(workspace_root)
+                            .unwrap_or_else(|_| workspace_root.to_path_buf());
+                        let canon_wt = fs::canonicalize(wt_dir).unwrap_or_else(|_| wt_dir.clone());
+                        if canon_wt != canon_ws && wt_dir.exists() {
+                            let _ = fs::remove_dir_all(wt_dir);
+                        }
+                    }
+                    if fs::remove_dir_all(&admin_dir).is_ok() {
+                        report.pruned_worktrees.push(name.to_owned());
+                    }
+                }
+                None => {
+                    // Legacy v1 `wingwalk-wt-*` worktrees did not record a v2 owner PID marker.
+                    // When unlocked and already prunable (target checkout directory is missing or
+                    // `gitdir` is absent/broken), safely prune the stale admin entry; otherwise
+                    // fail-closed and leave existing checkouts untouched.
+                    let is_legacy_prunable = name.starts_with("wingwalk-wt-")
+                        && !admin_dir.join("locked").exists()
+                        && linked_wt_dir.as_ref().is_none_or(|d| !d.exists());
+                    if is_legacy_prunable {
+                        if fs::remove_dir_all(&admin_dir).is_ok() {
+                            report.pruned_worktrees.push(name.to_owned());
+                        }
+                    } else {
+                        report.skipped_live_worktrees.push(name.to_owned());
+                    }
                 }
             }
-            if fs::remove_dir_all(&admin_dir).is_ok() {
-                report.pruned_worktrees.push(name.to_owned());
-                removed_any = true;
-            }
-        }
-
-        if removed_any && workspace_root.join(".git").exists() {
-            let _ = safe_git_command(workspace_root)
-                .args(["worktree", "prune"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
         }
     }
 

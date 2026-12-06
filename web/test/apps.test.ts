@@ -17,7 +17,10 @@ import {
 } from '../apps/widget/src/index.ts';
 import { formatWysiwysSummaryFields, generatePkcePair } from '../apps/auth-page/src/index.ts';
 import {
+  STUDIO_GUARDRAIL_LABELS,
   STUDIO_WORKSPACES,
+  WingwalkStudioShell,
+  formatWorkspacePathDisplay,
   nextWorkspaceTabForKey,
   normalizeApprovalViewModel,
   normalizeExplainDiagnosis,
@@ -242,7 +245,8 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   assert.ok(fields.warnings.includes('[CRITICAL] Live deploy'));
 
   const authHtml = fs.readFileSync(path.join(webRoot, 'apps/auth-page/index.html'), 'utf8');
-  assert.ok(authHtml.includes("default-src 'none'; script-src 'self'; style-src 'self'"));
+  assert.ok(authHtml.includes("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"));
+  assert.ok(authHtml.includes('href="/favicon.svg"'));
   assert.ok(authHtml.includes('id="d-warnings"'));
   assert.ok(authHtml.includes('id="d-files"'));
   assert.ok(authHtml.includes('id="d-commands"'));
@@ -258,6 +262,7 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   assert.ok(!studioHtml.includes('frame-ancestors'), 'frame-ancestors must be HTTP header only to avoid meta CSP console errors');
   assert.ok(!studioHtml.includes('<style'), 'studio-ui HTML must not contain inline <style> tags');
   assert.ok(studioHtml.includes('id="wingwalk-studio-root"'));
+  assert.ok(studioHtml.includes('href="/favicon.svg"'));
   assert.ok(studioHtml.includes('href="tokens.css"'));
   assert.ok(studioHtml.includes('href="studio-ui.css"'));
   assert.ok(!studioHtml.includes('41900'));
@@ -266,12 +271,15 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   assert.ok(studioCss.includes('@media (max-width: 640px)'), 'studio-ui.css must define mobile responsive rules');
   assert.ok(studioCss.includes('min-height: 44px'), 'mobile touch targets must be >= 44px');
   assert.ok(studioCss.includes('overflow-x: hidden'), 'must prevent horizontal overflow');
+  assert.ok(studioCss.includes('word-break: keep-all'), 'guardrail labels must not break mid-word');
+  assert.ok(studioCss.includes('.ww-btn:disabled'), 'disabled buttons must have muted styling');
 
   const distStudioDir = path.join(webRoot, 'dist/studio-ui');
   if (fs.existsSync(distStudioDir)) {
-    for (const f of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css']) {
+    for (const f of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css', 'favicon.svg']) {
       assert.equal(fs.existsSync(path.join(distStudioDir, f)), true, `missing dist/studio-ui/${f}`);
     }
+    assert.equal(fs.existsSync(path.join(webRoot, 'dist/auth-page/favicon.svg')), true);
   }
 
   assert.deepEqual(
@@ -368,4 +376,101 @@ test('studio-ui normalizers validate loopback studio-config.json and decode snak
   assert.equal(metrics.uptimeSecs, 42);
   assert.equal(metrics.apiRequestsTotal, 17);
   assert.equal(metrics.frameTelemetry, '120 frames (0 dropped)');
+});
+
+test('studio-ui F-009 guardrail labels + path truncation and F-010 Stage Repair disabled state', () => {
+  // F-009: clean human-readable guardrail labels (zero raw uppercase snake_case)
+  const labels = Object.values(STUDIO_GUARDRAIL_LABELS);
+  assert.ok(labels.includes('Auto-Test Worktree'));
+  assert.ok(labels.includes('Isolated Worktree'));
+  assert.ok(labels.includes('Diff Approval'));
+  assert.ok(labels.includes('Signed HEAD'));
+  assert.ok(labels.includes('Allowed Exts'));
+  assert.ok(labels.includes('Mutations'));
+  for (const lbl of labels) {
+    assert.ok(!lbl.includes('_'), `guardrail label must not contain raw snake_case: ${lbl}`);
+  }
+  assert.equal(
+    formatWorkspacePathDisplay('/tmp/deep/nested/workspaces/sample-app'),
+    '…/workspaces/sample-app'
+  );
+  assert.equal(formatWorkspacePathDisplay('/tmp/short'), '/tmp/short');
+
+  // F-010: Stage Repair is disabled with helper text when no session is selected, enabled once selected
+  const makeStubEl = (tag: string): Record<string, unknown> => {
+    const attrs = new Map<string, string>();
+    const children: unknown[] = [];
+    const el: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      value: '',
+      title: '',
+      disabled: false,
+      hidden: false,
+      tabIndex: 0,
+      dataset: {} as Record<string, string>,
+      style: {} as Record<string, string>,
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+      },
+      append(...nodes: unknown[]) {
+        children.push(...nodes);
+      },
+      appendChild(node: unknown) {
+        children.push(node);
+        return node;
+      },
+      replaceChildren(...nodes: unknown[]) {
+        children.length = 0;
+        children.push(...nodes);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+      get childElementCount() {
+        return children.length;
+      },
+      _children: children,
+    };
+    return el;
+  };
+  const stubDoc = {
+    documentElement: makeStubEl('html'),
+    createElement: (tag: string) => makeStubEl(tag),
+  } as unknown as Document;
+
+  const shell = new WingwalkStudioShell(stubDoc, {
+    onStopAndReview: () => {},
+    onPanicDiscard: () => {},
+    onApproveDiff: () => {},
+    onRejectDiff: () => {},
+  });
+  assert.equal(shell.isStageRepairDisabled, true);
+  assert.equal(shell.stageRepairHelperText, 'Select or run an Explain session first');
+
+  shell.renderSessions(
+    [
+      {
+        canonicalId: 'studio:1',
+        headline: 'Test issue',
+        phase: 'IDLE',
+        canRevert: false,
+        murderboardBlocked: false,
+      },
+    ],
+    'studio:1',
+    {}
+  );
+  assert.equal(shell.isStageRepairDisabled, false);
+  assert.equal(shell.stageRepairHelperText, '');
 });

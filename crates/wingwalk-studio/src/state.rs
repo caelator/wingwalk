@@ -3,8 +3,10 @@
 //! Studio workspace navigation state, project profiles, and immutable UI snapshots.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use wingwalk_core::config::{TargetKind, WingwalkConfig};
+use wingwalk_core::migrate::migrate_v1_wingwalk_toml;
 use wingwalk_egui::{ExecutionMode, SafetyChromeState, WatchSensorState};
 use wingwalk_media::SurfaceTelemetry;
 use wingwalk_protocol::SurfaceKind;
@@ -36,6 +38,11 @@ pub struct ProjectProfile {
 
 impl ProjectProfile {
     /// Creates a hardened local profile rooted at `workspace_root` with a dedicated `journal_dir`.
+    ///
+    /// When `<workspace_root>/wingwalk.toml` exists as a regular, non-symlink, non-group/world-writable
+    /// file, it is loaded (with automatic v1->v2 normalization) so workspace repair guardrails
+    /// (`allowed_extensions`, `verify_cmd`, `build_cmd`, `deploy_cmd`, `isolated_worktree`, etc.)
+    /// are honored while preserving fail-closed defaults (`auto_test_in_worktree = false` when unset).
     #[must_use]
     pub fn local(
         id: impl Into<String>,
@@ -44,12 +51,12 @@ impl ProjectProfile {
         journal_dir: impl Into<PathBuf>,
     ) -> Self {
         let ws = workspace_root.into();
-        let mut config = WingwalkConfig::default();
+        let (mut config, config_path) = load_workspace_config(&ws);
         config.wingwalk.workspace = ws.clone();
         Self {
             id: id.into(),
             name: name.into(),
-            config_path: None,
+            config_path,
             workspace_root: ws,
             journal_dir: journal_dir.into(),
             config,
@@ -98,4 +105,36 @@ pub struct StudioSnapshot {
     pub repo_identity: RepoIdentity,
     pub helper_browser_running: bool,
     pub profile_switch_count: u64,
+}
+
+fn load_workspace_config(workspace_root: &Path) -> (WingwalkConfig, Option<PathBuf>) {
+    let toml_path = workspace_root.join("wingwalk.toml");
+    let Ok(meta) = fs::symlink_metadata(&toml_path) else {
+        return (WingwalkConfig::default(), None);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return (WingwalkConfig::default(), None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o022) != 0 {
+            return (WingwalkConfig::default(), None);
+        }
+    }
+    let Ok(raw) = fs::read_to_string(&toml_path) else {
+        return (WingwalkConfig::default(), None);
+    };
+    // Normalize legacy v1 TOML first (stamping schema_version=2 and fail-closed defaults),
+    // falling back to direct v2 parsing if needed.
+    let parsed = migrate_v1_wingwalk_toml(&raw)
+        .and_then(|(migrated, _)| WingwalkConfig::from_toml_str(&migrated))
+        .or_else(|_| WingwalkConfig::from_toml_str(&raw));
+    match parsed {
+        Ok(mut cfg) => {
+            cfg.wingwalk.workspace = workspace_root.to_path_buf();
+            (cfg, Some(toml_path))
+        }
+        Err(_) => (WingwalkConfig::default(), None),
+    }
 }

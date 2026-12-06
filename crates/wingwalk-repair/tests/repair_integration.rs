@@ -689,6 +689,87 @@ fn startup_gc_prunes_dead_worktrees_and_expired_backups_without_touching_live_on
 }
 
 #[test]
+fn gc_prunes_legacy_prunable_wingwalk_worktrees_without_pid_markers() {
+    let tmp = TempDir::new("legacy-wt-gc");
+    let repo = tmp.path().join("repo");
+    let journal_dir = tmp.path().join("journal");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("README.md"), "# Legacy GC Test\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "init"]);
+
+    // 1. Legacy v1 `wingwalk-wt-legacy-dead` (no PID in name, no `.wingwalk-owner.json`)
+    //    whose checkout directory has already been deleted -> MUST be pruned!
+    let legacy_prunable_wt = tmp.path().join("wingwalk-wt-legacy-dead");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            legacy_prunable_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::remove_dir_all(&legacy_prunable_wt).unwrap();
+    let legacy_prunable_admin = repo.join(".git/worktrees/wingwalk-wt-legacy-dead");
+    assert!(legacy_prunable_admin.is_dir());
+
+    // 2. Legacy v1 `wingwalk-wt-legacy-existing` (no PID marker) whose checkout dir STILL exists
+    //    -> MUST stay fail-closed skipped!
+    let legacy_existing_wt = tmp.path().join("wingwalk-wt-legacy-existing");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            legacy_existing_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    // 3. Non-wingwalk user worktree (even if checkout dir is deleted) -> NEVER touched!
+    let user_missing_wt = tmp.path().join("user-feature-missing");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            user_missing_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::remove_dir_all(&user_missing_wt).unwrap();
+    let user_missing_admin = repo.join(".git/worktrees/user-feature-missing");
+    assert!(user_missing_admin.is_dir());
+
+    let clock = MockClock::new(1_000_000);
+    let liveness = MockLiveness {
+        alive: BTreeSet::new(),
+    };
+
+    let report =
+        gc_orphaned_worktrees_and_backups(&repo, &journal_dir, 5_000, &clock, &liveness).unwrap();
+
+    assert_eq!(report.pruned_worktrees, vec!["wingwalk-wt-legacy-dead"]);
+    assert!(!legacy_prunable_admin.exists());
+    assert!(
+        report
+            .skipped_live_worktrees
+            .contains(&"wingwalk-wt-legacy-existing".to_owned())
+    );
+    assert!(legacy_existing_wt.is_dir());
+    assert!(
+        user_missing_admin.is_dir(),
+        "non-wingwalk user worktree admin entry must NEVER be pruned even if checkout is missing"
+    );
+    assert!(!report.pruned_worktrees.iter().any(|w| w.contains("user-")));
+}
+
+#[test]
 fn hygiene_audit_catches_private_paths_rfc1918_secrets_legacy_port_vendor_app_and_ci() {
     let mut findings = Vec::new();
     // Construct test needles with `concat!` so clean-room scanners never trigger on this test file.

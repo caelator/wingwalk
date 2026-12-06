@@ -14,8 +14,14 @@
 
 use crate::error::{BridgeError, Result};
 use std::collections::BTreeMap;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use wingwalk_protocol::{PROTOCOL_HEADER, PROTOCOL_VERSION};
+
+/// Default timeout for receiving a complete HTTP request head (mitigates header slowloris).
+pub const DEFAULT_REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default timeout for receiving a complete HTTP request body (mitigates body slowloris).
+pub const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum length of the HTTP request line (`METHOD /path HTTP/1.1`).
 pub const MAX_REQUEST_LINE_BYTES: usize = 4_096;
@@ -216,6 +222,25 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
     }))
 }
 
+/// Parses an HTTP/1.1 request head with a strict overall read deadline (returning
+/// `std::io::ErrorKind::TimedOut` on elapsed timeout so callers emit `408 Request Timeout`).
+pub async fn read_request_head_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    timeout: Duration,
+) -> Result<Option<HttpRequestHead>> {
+    tokio::time::timeout(timeout, read_request_head(reader))
+        .await
+        .map_err(|_| {
+            BridgeError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "HTTP request header read exceeded {}ms timeout",
+                    timeout.as_millis()
+                ),
+            ))
+        })?
+}
+
 /// Reads the request body up to `max_bytes`, failing closed with `413 Payload Too Large` before
 /// allocating if `head.content_length > max_bytes`.
 pub async fn read_bounded_body<R: AsyncRead + Unpin>(
@@ -238,6 +263,33 @@ pub async fn read_bounded_body<R: AsyncRead + Unpin>(
         .await
         .map_err(|e| BridgeError::BadRequest(format!("failed reading full request body: {e}")))?;
     Ok(body)
+}
+
+/// Reads the request body up to `max_bytes` within `timeout`, returning `413` if oversized or
+/// `std::io::ErrorKind::TimedOut` (`408 Request Timeout`) if the client stalls mid-body.
+pub async fn read_bounded_body_with_timeout<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    head: &HttpRequestHead,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    if head.content_length > max_bytes {
+        return Err(BridgeError::PayloadTooLarge(format!(
+            "request body {} bytes exceeds limit of {max_bytes} bytes",
+            head.content_length
+        )));
+    }
+    tokio::time::timeout(timeout, read_bounded_body(reader, head, max_bytes))
+        .await
+        .map_err(|_| {
+            BridgeError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "HTTP request body read exceeded {}ms timeout",
+                    timeout.as_millis()
+                ),
+            ))
+        })?
 }
 
 /// Validates the HTTP `Host` header against DNS rebinding (`127.0.0.1`, `localhost`, `[::1]` only).
@@ -430,6 +482,26 @@ fn split_path_and_query(raw: &str) -> (String, BTreeMap<String, String>) {
         }
     }
     (path.to_owned(), map)
+}
+
+/// Decodes percent-encoded bytes in a URL path segment (preserving literal `+`).
+pub(crate) fn percent_decode_path_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn percent_decode(raw: &str) -> String {
