@@ -98,6 +98,16 @@ fn parse_pid_from_wingwalk_name(name: &str) -> Option<u32> {
     first_seg.parse::<u32>().ok()
 }
 
+fn path_has_wingwalk_wt_component(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(seg)
+                if seg.to_str().is_some_and(|s| s.starts_with("wingwalk-wt-"))
+        )
+    })
+}
+
 fn resolve_git_worktrees_dir(workspace_root: &Path) -> Option<PathBuf> {
     let dot_git = workspace_root.join(".git");
     if dot_git.is_dir() {
@@ -158,11 +168,10 @@ pub fn gc_orphaned_worktrees_and_backups(
             let Some(name) = admin_dir.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !name.starts_with("wingwalk-") {
-                continue;
-            }
 
             // Read linked checkout path from `.git/worktrees/<name>/gitdir` (points to `<wt>/.git`).
+            // Legacy v1 created checkouts at `<tmp>/wingwalk-wt-<hex>/worktree`, so git named the
+            // admin entry `worktree`, `worktree1`, `worktree2`, etc. instead of `wingwalk-*`.
             let linked_wt_dir = fs::read_to_string(admin_dir.join("gitdir"))
                 .ok()
                 .map(|raw| raw.trim().to_owned())
@@ -176,6 +185,14 @@ pub fn gc_orphaned_worktrees_and_backups(
                     }
                 })
                 .and_then(|p| p.parent().map(Path::to_path_buf));
+
+            let is_wingwalk_admin = name.starts_with("wingwalk-");
+            let has_legacy_wingwalk_wt_gitdir = linked_wt_dir
+                .as_ref()
+                .is_some_and(|d| path_has_wingwalk_wt_component(d));
+            if !is_wingwalk_admin && !has_legacy_wingwalk_wt_gitdir {
+                continue;
+            }
 
             match resolve_worktree_owner_pid(&admin_dir, linked_wt_dir.as_deref()) {
                 Some(owner_pid) => {
@@ -203,7 +220,8 @@ pub fn gc_orphaned_worktrees_and_backups(
                     // When unlocked and already prunable (target checkout directory is missing or
                     // `gitdir` is absent/broken), safely prune the stale admin entry; otherwise
                     // fail-closed and leave existing checkouts untouched.
-                    let is_legacy_prunable = name.starts_with("wingwalk-wt-")
+                    let is_legacy_prunable = (name.starts_with("wingwalk-wt-")
+                        || has_legacy_wingwalk_wt_gitdir)
                         && !admin_dir.join("locked").exists()
                         && linked_wt_dir.as_ref().is_none_or(|d| !d.exists());
                     if is_legacy_prunable {

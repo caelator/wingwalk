@@ -770,6 +770,100 @@ fn gc_prunes_legacy_prunable_wingwalk_worktrees_without_pid_markers() {
 }
 
 #[test]
+fn gc_prunes_legacy_nested_worktree_admin_dirs_matching_wingwalk_wt_gitdir_component() {
+    let tmp = TempDir::new("legacy-nested-wt-gc");
+    let repo = tmp.path().join("repo");
+    let journal_dir = tmp.path().join("journal");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join("README.md"), "# Nested Legacy GC Test\n").unwrap();
+    git_in(&repo, &["add", "."]);
+    git_in(&repo, &["commit", "-m", "init"]);
+
+    // Exact legacy v1 layout: `<tmp>/wingwalk-wt-abc123/worktree` and `<tmp>/wingwalk-wt-def456/worktree`,
+    // which git registers under `.git/worktrees/worktree` and `.git/worktrees/worktree1`.
+    let nested_parent_a = tmp.path().join("wingwalk-wt-abc123");
+    let nested_wt_a = nested_parent_a.join("worktree");
+    let nested_parent_b = tmp.path().join("wingwalk-wt-def456");
+    let nested_wt_b = nested_parent_b.join("worktree");
+    fs::create_dir_all(&nested_parent_a).unwrap();
+    fs::create_dir_all(&nested_parent_b).unwrap();
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            nested_wt_a.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            nested_wt_b.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    // Delete checkout `b` (admin dir `worktree1`), keep checkout `a` (`worktree`) on disk.
+    fs::remove_dir_all(&nested_parent_b).unwrap();
+    let admin_a = repo.join(".git/worktrees/worktree");
+    let admin_b = repo.join(".git/worktrees/worktree1");
+    assert!(admin_a.is_dir());
+    assert!(admin_b.is_dir());
+
+    // Also add a non-wingwalk nested worktree whose checkout is deleted -> MUST NOT be pruned.
+    let user_nested_parent = tmp.path().join("my-custom-branch");
+    let user_nested_wt = user_nested_parent.join("worktree");
+    fs::create_dir_all(&user_nested_parent).unwrap();
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            user_nested_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    fs::remove_dir_all(&user_nested_parent).unwrap();
+    let admin_user = repo.join(".git/worktrees/worktree2");
+    assert!(admin_user.is_dir());
+
+    let clock = MockClock::new(1_000_000);
+    let liveness = MockLiveness {
+        alive: BTreeSet::new(),
+    };
+
+    let report =
+        gc_orphaned_worktrees_and_backups(&repo, &journal_dir, 5_000, &clock, &liveness).unwrap();
+
+    assert_eq!(report.pruned_worktrees, vec!["worktree1"]);
+    assert!(
+        !admin_b.exists(),
+        "prunable legacy worktree1 must be pruned"
+    );
+    assert!(
+        admin_a.is_dir() && nested_wt_a.is_dir(),
+        "existing non-PID checkout must remain fail-closed untouched"
+    );
+    assert!(
+        report
+            .skipped_live_worktrees
+            .contains(&"worktree".to_owned()),
+        "existing checkout must be recorded in skipped_live_worktrees"
+    );
+    assert!(
+        admin_user.is_dir(),
+        "non-wingwalk worktree2 must NEVER be pruned"
+    );
+}
+
+#[test]
 fn hygiene_audit_catches_private_paths_rfc1918_secrets_legacy_port_vendor_app_and_ci() {
     let mut findings = Vec::new();
     // Construct test needles with `concat!` so clean-room scanners never trigger on this test file.
