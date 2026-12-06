@@ -40,7 +40,9 @@ use wingwalk_auth::{
 };
 use wingwalk_core::config::WebAuthnMode;
 use wingwalk_core::crypto::{SecretBytes, ct_eq, hkdf_sha256, hmac_sha256_hex, random_hex, to_hex};
-use wingwalk_protocol::{AuthChallengeInfo, PROTOCOL_VERSION, RiskTier, validate_loopback_origin};
+use wingwalk_protocol::{
+    AuthChallengeInfo, PROTOCOL_HEADER, PROTOCOL_VERSION, RiskTier, validate_loopback_origin,
+};
 
 const MAX_LONG_POLL_WAIT_MS: u64 = 15_000;
 const CHUNK_UPLOAD_MAX_PARTS: usize = 64;
@@ -518,6 +520,14 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
     };
 
     rt.api_requests_total.fetch_add(1, Ordering::Relaxed);
+
+    // Binary image / 204 endpoint for live surface viewport frames.
+    if head.path == "/api/surface/frame" {
+        handle_surface_frame(reader.get_mut(), &head, &rt, cors_origin.as_deref()).await;
+        let _ = reader.get_mut().shutdown().await;
+        return Ok(());
+    }
+
     let outcome = dispatch_api(&mut reader, &head, &rt).await;
     match outcome {
         Ok((status, reason, payload)) => {
@@ -557,6 +567,121 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
     }
     let _ = reader.get_mut().shutdown().await;
     Ok(())
+}
+
+async fn handle_surface_frame(
+    stream: &mut TcpStream,
+    head: &HttpRequestHead,
+    rt: &BridgeRuntime,
+    cors_origin: Option<&str>,
+) {
+    if head.method != "GET" {
+        let _ = write_json_response(
+            stream,
+            405,
+            "Method Not Allowed",
+            cors_origin,
+            &json!({ "error": "/api/surface/frame requires GET", "protocolVersion": PROTOCOL_VERSION }),
+        )
+        .await;
+        return;
+    }
+
+    let auth = match authenticate_request(rt, head, None, false) {
+        Ok(a) => a,
+        Err(e) => {
+            let (code, reason) = error_http_status(&e);
+            let mut body = json!({
+                "error": e.to_string(),
+                "protocolVersion": PROTOCOL_VERSION,
+            });
+            if code == 401 && rt.webauthn.policy().mode == WebAuthnMode::Strict {
+                body["webauthnRequired"] = json!(true);
+            }
+            let _ = write_json_response(stream, code, reason, cors_origin, &body).await;
+            return;
+        }
+    };
+
+    let ctx = RequestContext {
+        caller_origin: auth.caller_origin,
+        site: auth.site,
+        key_id: auth.key_id,
+        mutations_enabled: rt.cfg.allow_mutations,
+    };
+
+    match rt.service.latest_surface_frame(ctx).await {
+        Ok(Some(frame)) => {
+            let mut resp_head = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: {}\r\n\
+                 Content-Length: {}\r\n\
+                 {PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n\
+                 X-Wingwalk-Frame-Seq: {}\r\n\
+                 X-Wingwalk-Frame-Width: {}\r\n\
+                 X-Wingwalk-Frame-Height: {}\r\n\
+                 Cache-Control: no-store\r\n\
+                 X-Content-Type-Options: nosniff\r\n\
+                 Referrer-Policy: no-referrer\r\n\
+                 Vary: Origin\r\n\
+                 Connection: close\r\n",
+                frame.mime_type,
+                frame.bytes.len(),
+                frame.seq,
+                frame.width,
+                frame.height,
+            );
+            if let Some(origin) = cors_origin {
+                resp_head.push_str(&format!(
+                    "Access-Control-Allow-Origin: {origin}\r\n\
+                     Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: Authorization, Content-Type, {PROTOCOL_HEADER}, X-Wingwalk-Filename, X-Wingwalk-Site\r\n\
+                     Access-Control-Expose-Headers: {PROTOCOL_HEADER}, X-Wingwalk-Frame-Seq, X-Wingwalk-Frame-Width, X-Wingwalk-Frame-Height\r\n"
+                ));
+            }
+            resp_head.push_str("\r\n");
+            let _ = stream.write_all(resp_head.as_bytes()).await;
+            let _ = stream.write_all(&frame.bytes).await;
+            let _ = stream.flush().await;
+        }
+        Ok(None) => {
+            let mut resp_head = format!(
+                "HTTP/1.1 204 No Content\r\n\
+                 Content-Length: 0\r\n\
+                 {PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n\
+                 Cache-Control: no-store\r\n\
+                 X-Content-Type-Options: nosniff\r\n\
+                 Referrer-Policy: no-referrer\r\n\
+                 Vary: Origin\r\n\
+                 Connection: close\r\n"
+            );
+            if let Some(origin) = cors_origin {
+                resp_head.push_str(&format!(
+                    "Access-Control-Allow-Origin: {origin}\r\n\
+                     Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                     Access-Control-Allow-Headers: Authorization, Content-Type, {PROTOCOL_HEADER}, X-Wingwalk-Filename, X-Wingwalk-Site\r\n\
+                     Access-Control-Expose-Headers: {PROTOCOL_HEADER}, X-Wingwalk-Frame-Seq, X-Wingwalk-Frame-Width, X-Wingwalk-Frame-Height\r\n"
+                ));
+            }
+            resp_head.push_str("\r\n");
+            let _ = stream.write_all(resp_head.as_bytes()).await;
+            let _ = stream.flush().await;
+        }
+        Err(e) => {
+            let (code, reason) = error_http_status(&e);
+            if code >= 500 {
+                rt.errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = write_json_response(
+                stream,
+                code,
+                reason,
+                cors_origin,
+                &json!({ "error": e.to_string(), "protocolVersion": PROTOCOL_VERSION }),
+            )
+            .await;
+        }
+    }
 }
 
 async fn handle_sse_stream(
@@ -2008,6 +2133,116 @@ async fn dispatch_api(
                 event_name: "watch".into(),
                 data_json: val.to_string(),
             });
+            Ok((200, "OK", val))
+        }
+
+        "/api/surface/connect" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
+            let val = rt
+                .service
+                .connect_surface(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "surface".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
+        }
+
+        "/api/surface/disconnect" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
+            let val = rt
+                .service
+                .disconnect_surface(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "surface".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
+        }
+
+        "/api/surface/capture-region" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
+            let val = rt
+                .service
+                .capture_region(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            Ok((200, "OK", val))
+        }
+
+        "/api/voice/transcribe" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(
+                reader,
+                head,
+                AUTH_JSON_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
+            let val = rt
+                .service
+                .transcribe_voice(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
             Ok((200, "OK", val))
         }
 

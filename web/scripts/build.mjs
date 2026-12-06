@@ -47,7 +47,7 @@ const targets = [
   { name: 'app:auth-page', entry: 'apps/auth-page/src/index.ts', outfile: 'dist/auth-page/auth.js', format: 'esm', target: 'es2022', maxBytes: 16 * 1024 },
 
   // App 4: Privileged Live Studio UI SPA
-  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 96 * 1024 },
+  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 110 * 1024 },
 ];
 
 for (const t of targets) {

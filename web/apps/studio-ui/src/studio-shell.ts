@@ -38,12 +38,39 @@ export function nextWorkspaceTabForKey(
   return null;
 }
 
+export type StudioSurfaceKind = 'screen' | 'browser' | 'ssh_pty' | 'device';
+
+export interface StudioSurfaceConnectInput {
+  readonly kind: StudioSurfaceKind;
+  readonly target: string;
+}
+
+export interface StudioSurfaceStateView {
+  readonly connected: boolean;
+  readonly kind: StudioSurfaceKind;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+  readonly seq: number;
+  readonly fps: number;
+  readonly dropped: number;
+}
+
+export interface CapturedRegionAttachment {
+  readonly mediaId: string;
+  readonly width: number;
+  readonly height: number;
+  readonly sha256: string;
+  readonly region: { readonly x: number; readonly y: number; readonly w: number; readonly h: number };
+}
+
 export interface ExplainFormInput {
   readonly title: string;
   readonly description: string;
   readonly targetUrl?: string;
   readonly selector?: string;
   readonly deliberation: DeliberationMode;
+  readonly attachment?: CapturedRegionAttachment;
 }
 
 export interface StageRepairFormInput {
@@ -158,6 +185,10 @@ export interface StudioShellCallbacks {
   readonly onDeploy?: () => void;
   readonly onSwitchProfile?: (workspacePath: string, name?: string) => void;
   readonly onRefreshMetrics?: () => void;
+  readonly onConnectSurface?: (input: StudioSurfaceConnectInput) => void;
+  readonly onDisconnectSurface?: () => void;
+  readonly onCaptureRegion?: (region: { readonly x: number; readonly y: number; readonly w: number; readonly h: number }) => void;
+  readonly onClearAttachment?: () => void;
   readonly onSubmitAuthToken?: (token: string) => void;
   readonly onOpenAuthCeremony?: () => void;
 }
@@ -227,6 +258,18 @@ export class WingwalkStudioShell {
   private readonly explainSelectorInput: HTMLInputElement;
   private readonly explainModeSelect: HTMLSelectElement;
   private readonly explainSubmitBtn: HTMLButtonElement;
+  private readonly cropBadgeEl: HTMLDivElement;
+  private readonly cropBadgeText: HTMLSpanElement;
+  private attachedCrop: CapturedRegionAttachment | null = null;
+  private readonly surfaceKindSelect: HTMLSelectElement;
+  private readonly surfaceTargetInput: HTMLInputElement;
+  private readonly surfaceConnectBtn: HTMLButtonElement;
+  private readonly surfaceDisconnectBtn: HTMLButtonElement;
+  private readonly surfaceTelemetryEl: HTMLSpanElement;
+  private readonly viewportImgEl: HTMLImageElement;
+  private readonly marqueeBoxEl: HTMLDivElement;
+  private activeFrameBlobUrl: string | null = null;
+  private dragStart: { x: number; y: number } | null = null;
   private readonly watchStatusText: HTMLSpanElement;
   private readonly watchStartBtn: HTMLButtonElement;
   private readonly watchEventBtn: HTMLButtonElement;
@@ -249,6 +292,8 @@ export class WingwalkStudioShell {
   private readonly profilePathInput: HTMLInputElement;
   private readonly profileNameInput: HTMLInputElement;
   private readonly guardrailsKvGrid: HTMLDivElement;
+  private readonly detectedClisEl: HTMLDivElement;
+  private detectedClisCache: readonly string[] = [];
   private readonly metricsKvGrid: HTMLDivElement;
 
   constructor(doc: Document, callbacks: StudioShellCallbacks) {
@@ -497,8 +542,24 @@ export class WingwalkStudioShell {
     this.explainSubmitBtn.dataset['testid'] = 'explain-submit-btn';
     this.explainSubmitBtn.textContent = 'Explain / Diagnose';
 
+    this.cropBadgeEl = doc.createElement('div');
+    this.cropBadgeEl.className = 'ww-crop-badge';
+    this.cropBadgeEl.dataset['testid'] = 'explain-crop-badge';
+    this.cropBadgeEl.hidden = true;
+    this.cropBadgeText = doc.createElement('span');
+    this.cropBadgeText.className = 'ww-mono';
+    const clearCropBtn = doc.createElement('button');
+    clearCropBtn.type = 'button';
+    clearCropBtn.className = 'ww-btn ghost';
+    clearCropBtn.textContent = 'Clear';
+    clearCropBtn.addEventListener('click', () => {
+      this.setCapturedRegionAttachment(null);
+      callbacks.onClearAttachment?.();
+    });
+    this.cropBadgeEl.append(this.cropBadgeText, clearCropBtn);
+
     submitRow.append(modeLbl, this.explainModeSelect, this.explainSubmitBtn);
-    explainForm.append(titleLbl, descLbl, metaRow, submitRow);
+    explainForm.append(titleLbl, descLbl, metaRow, this.cropBadgeEl, submitRow);
     explainForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const t = this.explainTitleInput.value.trim();
@@ -512,6 +573,7 @@ export class WingwalkStudioShell {
         ...(targetUrl ? { targetUrl } : {}),
         ...(selector ? { selector } : {}),
         deliberation: this.explainModeSelect.value as DeliberationMode,
+        ...(this.attachedCrop ? { attachment: this.attachedCrop } : {}),
       });
     });
 
@@ -531,14 +593,14 @@ export class WingwalkStudioShell {
     const cockpitRight = doc.createElement('div');
     cockpitRight.className = 'ww-col';
 
-    // Select Area Simulator & Native GPU Viewport Slot
+    // Live Surface Bar + Native GPU Viewport Slot & Select Area Marquee
     const selectCard = doc.createElement('div');
     selectCard.className = 'ww-card';
     const selectHead = doc.createElement('div');
     selectHead.className = 'ww-card-head';
     const selectTitle = doc.createElement('h2');
     selectTitle.className = 'ww-card-title';
-    selectTitle.textContent = 'Viewport & Select Area';
+    selectTitle.textContent = 'Live Surface Viewport & Select Area';
     this.selectAreaBtn = doc.createElement('button');
     this.selectAreaBtn.type = 'button';
     this.selectAreaBtn.className = 'ww-btn';
@@ -547,28 +609,111 @@ export class WingwalkStudioShell {
     this.selectAreaBtn.addEventListener('click', () => this.toggleSelectArea());
     selectHead.append(selectTitle, this.selectAreaBtn);
 
+    const surfaceBar = doc.createElement('form');
+    surfaceBar.className = 'ww-surface-bar';
+    surfaceBar.dataset['testid'] = 'surface-bar';
+
+    this.surfaceKindSelect = doc.createElement('select');
+    this.surfaceKindSelect.className = 'ww-select ww-select-inline';
+    this.surfaceKindSelect.dataset['testid'] = 'surface-kind-select';
+    this.surfaceKindSelect.setAttribute('aria-label', 'Target surface type');
+    for (const [val, lbl] of [
+      ['screen', 'Local Screen'],
+      ['browser', 'Browser'],
+      ['ssh_pty', 'SSH Remote'],
+      ['device', 'Device'],
+    ] as const) {
+      const opt = doc.createElement('option');
+      opt.value = val;
+      opt.textContent = lbl;
+      this.surfaceKindSelect.appendChild(opt);
+    }
+
+    this.surfaceTargetInput = doc.createElement('input');
+    this.surfaceTargetInput.type = 'text';
+    this.surfaceTargetInput.className = 'ww-input ww-surface-target';
+    this.surfaceTargetInput.dataset['testid'] = 'surface-target-input';
+    this.surfaceTargetInput.placeholder = 'Optional URL, user@host:port, or label';
+    this.surfaceTargetInput.setAttribute('aria-label', 'Target surface address or label');
+
+    this.surfaceConnectBtn = doc.createElement('button');
+    this.surfaceConnectBtn.type = 'submit';
+    this.surfaceConnectBtn.className = 'ww-btn primary';
+    this.surfaceConnectBtn.dataset['testid'] = 'surface-connect-btn';
+    this.surfaceConnectBtn.textContent = 'Connect';
+
+    this.surfaceDisconnectBtn = doc.createElement('button');
+    this.surfaceDisconnectBtn.type = 'button';
+    this.surfaceDisconnectBtn.className = 'ww-btn ghost';
+    this.surfaceDisconnectBtn.dataset['testid'] = 'surface-disconnect-btn';
+    this.surfaceDisconnectBtn.textContent = 'Disconnect';
+    this.surfaceDisconnectBtn.disabled = true;
+    this.surfaceDisconnectBtn.addEventListener('click', () => callbacks.onDisconnectSurface?.());
+
+    this.surfaceTelemetryEl = doc.createElement('span');
+    this.surfaceTelemetryEl.className = 'ww-slot ww-mono';
+    this.surfaceTelemetryEl.dataset['testid'] = 'surface-telemetry';
+    this.surfaceTelemetryEl.textContent = 'Disconnected';
+
+    surfaceBar.addEventListener('submit', (e) => {
+      e.preventDefault();
+      callbacks.onConnectSurface?.({
+        kind: this.surfaceKindSelect.value as StudioSurfaceKind,
+        target: this.surfaceTargetInput.value.trim(),
+      });
+    });
+    surfaceBar.append(
+      this.surfaceKindSelect,
+      this.surfaceTargetInput,
+      this.surfaceConnectBtn,
+      this.surfaceDisconnectBtn,
+      this.surfaceTelemetryEl
+    );
+
     this.gpuViewportSlot = doc.createElement('div');
     this.gpuViewportSlot.className = 'ww-viewport-stage';
     this.gpuViewportSlot.dataset['wwNativeViewport'] = 'wingwalk-gpu';
     this.gpuViewportSlot.setAttribute('aria-label', 'Native hardware-accelerated viewport');
     this.gpuViewportSlot.tabIndex = 0;
 
+    this.viewportImgEl = doc.createElement('img');
+    this.viewportImgEl.className = 'ww-viewport-img';
+    this.viewportImgEl.alt = 'Live target surface frame';
+    this.viewportImgEl.hidden = true;
+
+    this.marqueeBoxEl = doc.createElement('div');
+    this.marqueeBoxEl.className = 'ww-marquee-box';
+    this.marqueeBoxEl.hidden = true;
+
     const stageHint = doc.createElement('div');
     stageHint.className = 'ww-muted';
     stageHint.textContent =
-      'Click "Select Area" then click inside this viewport to capture a target region and prefill Explain.';
+      'Connect a surface to stream frames, or click "Select Area" and drag inside the viewport to capture a region into Explain.';
 
     this.selectAreaReadout = doc.createElement('div');
     this.selectAreaReadout.className = 'ww-mono';
     this.selectAreaReadout.textContent = 'No region selected yet (Cmd/Ctrl+Shift+S)';
 
-    this.gpuViewportSlot.append(stageHint, this.selectAreaReadout);
-    const captureRegion = (x: number, y: number) => {
+    this.gpuViewportSlot.append(
+      surfaceBar,
+      this.viewportImgEl,
+      this.marqueeBoxEl,
+      stageHint,
+      this.selectAreaReadout
+    );
+
+    const finalizeCaptureRegion = (x: number, y: number, w: number, h: number) => {
       if (!this.selectAreaActive) return;
       this.selectAreaActive = false;
+      this.dragStart = null;
+      this.marqueeBoxEl.hidden = true;
       this.gpuViewportSlot.classList.remove('selecting');
       this.selectAreaBtn.textContent = 'Select Area';
-      const rectSummary = `region(${Math.round(x)}, ${Math.round(y)}, 320x180)`;
+      const rx = Math.max(0, Math.round(x));
+      const ry = Math.max(0, Math.round(y));
+      const rw = Math.max(24, Math.round(w));
+      const rh = Math.max(24, Math.round(h));
+      const rectSummary = `region(${rx}, ${ry}, ${rw}x${rh})`;
       this.selectAreaReadout.textContent = `Captured ${rectSummary}`;
       if (!this.explainSelectorInput.value.trim()) {
         this.explainSelectorInput.value = `[data-ww-capture="${rectSummary}"]`;
@@ -576,16 +721,64 @@ export class WingwalkStudioShell {
       if (!this.explainTitleInput.value.trim()) {
         this.explainTitleInput.value = `Inspect captured area ${rectSummary}`;
       }
-      this.showStatus(`Captured ${rectSummary} into Explain form.`, 'info');
+      callbacks.onCaptureRegion?.({ x: rx, y: ry, w: rw, h: rh });
     };
-    this.gpuViewportSlot.addEventListener('click', (e) => {
+
+    this.gpuViewportSlot.addEventListener('pointerdown', (e) => {
+      if (!this.selectAreaActive) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && typeof targetEl.closest === 'function' && targetEl.closest('form')) return;
       const rect = this.gpuViewportSlot.getBoundingClientRect();
-      captureRegion(Math.max(0, e.clientX - rect.left), Math.max(0, e.clientY - rect.top));
+      const sx = Math.max(0, e.clientX - rect.left);
+      const sy = Math.max(0, e.clientY - rect.top);
+      this.dragStart = { x: sx, y: sy };
+      this.marqueeBoxEl.hidden = false;
+      this.marqueeBoxEl.style.left = `${sx}px`;
+      this.marqueeBoxEl.style.top = `${sy}px`;
+      this.marqueeBoxEl.style.width = '0px';
+      this.marqueeBoxEl.style.height = '0px';
+    });
+    this.gpuViewportSlot.addEventListener('pointermove', (e) => {
+      if (!this.selectAreaActive || !this.dragStart) return;
+      const rect = this.gpuViewportSlot.getBoundingClientRect();
+      const cx = Math.max(0, e.clientX - rect.left);
+      const cy = Math.max(0, e.clientY - rect.top);
+      const lx = Math.min(this.dragStart.x, cx);
+      const ly = Math.min(this.dragStart.y, cy);
+      const lw = Math.abs(cx - this.dragStart.x);
+      const lh = Math.abs(cy - this.dragStart.y);
+      this.marqueeBoxEl.style.left = `${lx}px`;
+      this.marqueeBoxEl.style.top = `${ly}px`;
+      this.marqueeBoxEl.style.width = `${lw}px`;
+      this.marqueeBoxEl.style.height = `${lh}px`;
+    });
+    this.gpuViewportSlot.addEventListener('pointerup', (e) => {
+      if (!this.selectAreaActive || !this.dragStart) return;
+      const rect = this.gpuViewportSlot.getBoundingClientRect();
+      const cx = Math.max(0, e.clientX - rect.left);
+      const cy = Math.max(0, e.clientY - rect.top);
+      const lx = Math.min(this.dragStart.x, cx);
+      const ly = Math.min(this.dragStart.y, cy);
+      const lw = Math.abs(cx - this.dragStart.x);
+      const lh = Math.abs(cy - this.dragStart.y);
+      finalizeCaptureRegion(lx, ly, lw >= 8 ? lw : 320, lh >= 8 ? lh : 180);
+    });
+    this.gpuViewportSlot.addEventListener('click', (e) => {
+      if (!this.selectAreaActive || this.dragStart) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && typeof targetEl.closest === 'function' && targetEl.closest('form')) return;
+      const rect = this.gpuViewportSlot.getBoundingClientRect();
+      finalizeCaptureRegion(
+        Math.max(0, e.clientX - rect.left),
+        Math.max(0, e.clientY - rect.top),
+        320,
+        180
+      );
     });
     this.gpuViewportSlot.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        captureRegion(48, 36);
+        finalizeCaptureRegion(48, 36, 320, 180);
       } else if (e.key === 'Escape' && this.selectAreaActive) {
         this.toggleSelectArea(false);
       }
@@ -880,11 +1073,25 @@ export class WingwalkStudioShell {
     this.metricsKvGrid.className = 'ww-kv-grid';
     metricsCard.append(metricsHead, this.metricsKvGrid);
 
+    const cliCard = doc.createElement('div');
+    cliCard.className = 'ww-card';
+    const cliTitle = doc.createElement('h2');
+    cliTitle.className = 'ww-card-title';
+    cliTitle.textContent = 'Detected AI CLIs';
+    this.detectedClisEl = doc.createElement('div');
+    this.detectedClisEl.className = 'ww-cli-pills';
+    this.detectedClisEl.dataset['testid'] = 'detected-clis';
+    cliCard.append(cliTitle, this.detectedClisEl);
+
     const guardrailsLeft = doc.createElement('div');
     guardrailsLeft.className = 'ww-col';
     guardrailsLeft.append(profileCard, policyCard);
 
-    guardrailsGrid.append(guardrailsLeft, metricsCard);
+    const guardrailsRight = doc.createElement('div');
+    guardrailsRight.className = 'ww-col';
+    guardrailsRight.append(cliCard, metricsCard);
+
+    guardrailsGrid.append(guardrailsLeft, guardrailsRight);
     guardrailsPanel.append(guardrailsGrid);
 
     this.panels.set('cockpit', cockpitPanel);
@@ -900,6 +1107,7 @@ export class WingwalkStudioShell {
     this.setWorkspace('cockpit');
     this.renderWatchEvents([]);
     this.renderSessions([], null, callbacks);
+    this.updateDetectedClis([]);
   }
 
   get workspace(): StudioWorkspaceTab {
@@ -1028,6 +1236,83 @@ export class WingwalkStudioShell {
 
   get stageRepairHelperText(): string {
     return this.stageHelperEl.hidden ? '' : (this.stageHelperEl.textContent ?? '');
+  }
+
+  get surfaceTelemetryText(): string {
+    return this.surfaceTelemetryEl.textContent ?? '';
+  }
+
+  get isSurfaceDisconnectDisabled(): boolean {
+    return this.surfaceDisconnectBtn.disabled;
+  }
+
+  get capturedCropSummary(): string {
+    return this.cropBadgeEl.hidden ? '' : (this.cropBadgeText.textContent ?? '');
+  }
+
+  get detectedClisSummary(): string {
+    return this.detectedClisCache.length > 0
+      ? this.detectedClisCache.join(', ')
+      : 'None detected (Simulation fallback)';
+  }
+
+  setCapturedRegionAttachment(attachment: CapturedRegionAttachment | null): void {
+    this.attachedCrop = attachment;
+    if (!attachment) {
+      this.cropBadgeEl.hidden = true;
+      this.cropBadgeText.textContent = '';
+      return;
+    }
+    const shaShort = attachment.sha256 ? ` · sha256:${attachment.sha256.slice(0, 10)}` : '';
+    this.cropBadgeText.textContent = `Attached crop ${attachment.mediaId} (${attachment.width}x${attachment.height}${shaShort})`;
+    this.cropBadgeEl.hidden = false;
+  }
+
+  updateSurfaceState(state: StudioSurfaceStateView): void {
+    this.surfaceDisconnectBtn.disabled = !state.connected;
+    this.surfaceConnectBtn.textContent = state.connected ? 'Reconnect' : 'Connect';
+    if (!state.connected) {
+      this.surfaceTelemetryEl.textContent = 'Disconnected';
+      this.surfaceTelemetryEl.className = 'ww-slot ww-mono';
+      this.setSurfaceFrameUrl(null);
+      return;
+    }
+    const dims = state.width > 0 && state.height > 0 ? `${state.width}x${state.height}` : state.label || state.kind;
+    this.surfaceTelemetryEl.textContent = `${dims} · seq #${state.seq} · ${state.fps.toFixed(1)} fps · ${state.dropped} drop`;
+    this.surfaceTelemetryEl.className = 'ww-slot ww-mono ww-sensor-worktree';
+  }
+
+  setSurfaceFrameUrl(blobUrl: string | null): void {
+    const prev = this.activeFrameBlobUrl;
+    if (prev && prev !== blobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(prev);
+    }
+    this.activeFrameBlobUrl = blobUrl;
+    if (blobUrl) {
+      this.viewportImgEl.src = blobUrl;
+      this.viewportImgEl.hidden = false;
+    } else {
+      this.viewportImgEl.hidden = true;
+      this.viewportImgEl.removeAttribute?.('src');
+    }
+  }
+
+  updateDetectedClis(clis: readonly string[]): void {
+    this.detectedClisCache = [...clis];
+    this.detectedClisEl.replaceChildren();
+    if (clis.length === 0) {
+      const none = this.doc.createElement('span');
+      none.className = 'ww-slot ww-sensor-sim';
+      none.textContent = 'None detected (Simulation fallback)';
+      this.detectedClisEl.appendChild(none);
+      return;
+    }
+    for (const cli of clis) {
+      const pill = this.doc.createElement('span');
+      pill.className = 'ww-slot ww-sensor-worktree ww-mono';
+      pill.textContent = cli;
+      this.detectedClisEl.appendChild(pill);
+    }
   }
 
   renderSessions(

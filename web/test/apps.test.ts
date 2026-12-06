@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DurableSwSessionStore, type StorageAreaLike } from '@wingwalk/bridge-client';
+import {
+  DurableSwSessionStore,
+  LoopbackHttpTransport,
+  WingwalkBridgeClient,
+  type StorageAreaLike,
+} from '@wingwalk/bridge-client';
 import {
   ADMIN_ONLY_VERBS,
   assertAuthorizedSender,
@@ -20,6 +25,7 @@ import {
   STUDIO_GUARDRAIL_LABELS,
   STUDIO_WORKSPACES,
   WingwalkStudioShell,
+  buildSurfaceConnectRequest,
   formatWorkspacePathDisplay,
   nextWorkspaceTabForKey,
   normalizeApprovalViewModel,
@@ -473,4 +479,147 @@ test('studio-ui F-009 guardrail labels + path truncation and F-010 Stage Repair 
   );
   assert.equal(shell.isStageRepairDisabled, false);
   assert.equal(shell.stageRepairHelperText, '');
+
+  // Surface bar state, blob URL revocation, attached crop badge, and detected CLIs
+  assert.equal(shell.isSurfaceDisconnectDisabled, true);
+  assert.equal(shell.surfaceTelemetryText, 'Disconnected');
+  assert.equal(shell.capturedCropSummary, '');
+  assert.ok(shell.detectedClisSummary.includes('None detected'));
+
+  shell.updateSurfaceState({
+    connected: true,
+    kind: 'browser',
+    label: 'http://127.0.0.1:18765',
+    width: 1280,
+    height: 720,
+    seq: 7,
+    fps: 12.5,
+    dropped: 0,
+  });
+  assert.equal(shell.isSurfaceDisconnectDisabled, false);
+  assert.equal(shell.surfaceTelemetryText, '1280x720 · seq #7 · 12.5 fps · 0 drop');
+
+  shell.setCapturedRegionAttachment({
+    mediaId: 'med_crop_1',
+    width: 320,
+    height: 180,
+    sha256: '0123456789abcdef',
+    region: { x: 10, y: 20, w: 320, h: 180 },
+  });
+  assert.ok(shell.capturedCropSummary.includes('med_crop_1'));
+  assert.ok(shell.capturedCropSummary.includes('320x180'));
+  assert.ok(shell.capturedCropSummary.includes('0123456789'));
+
+  shell.updateDetectedClis(['claude', 'codex', 'gemini', 'agy']);
+  assert.ok(shell.detectedClisSummary.includes('claude'));
+  assert.ok(shell.detectedClisSummary.includes('agy'));
+});
+
+test('BridgeClient surface connect/disconnect/frame/capture-region/voice-transcribe and SSH target parser', async () => {
+  assert.deepEqual(buildSurfaceConnectRequest({ kind: 'browser', target: 'http://127.0.0.1:18765' }), {
+    kind: 'browser',
+    url: 'http://127.0.0.1:18765',
+    label: 'http://127.0.0.1:18765',
+  });
+  assert.deepEqual(buildSurfaceConnectRequest({ kind: 'ssh_pty', target: 'ops@devbox.local:2222' }), {
+    kind: 'ssh_pty',
+    host: 'devbox.local',
+    user: 'ops',
+    port: 2222,
+    label: 'ops@devbox.local:2222',
+  });
+
+  let frameCalls = 0;
+  const seenPaths: string[] = [];
+  const transport = new LoopbackHttpTransport('http://127.0.0.1:59001', async (url, init) => {
+    const pathname = new URL(String(url)).pathname;
+    seenPaths.push(`${init?.method ?? 'GET'} ${pathname}`);
+    if (pathname === '/api/surface/connect') {
+      return new Response(JSON.stringify({ connected: true, kind: 'screen', label: 'Primary' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (pathname === '/api/surface/frame') {
+      frameCalls += 1;
+      if (frameCalls === 1) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/png',
+          'X-Wingwalk-Frame-Seq': '42',
+          'X-Wingwalk-Frame-Width': '1440',
+          'X-Wingwalk-Frame-Height': '900',
+        },
+      });
+    }
+    if (pathname === '/api/surface/capture-region') {
+      return new Response(
+        JSON.stringify({
+          mediaId: 'med_42',
+          region: { x: 12, y: 34, w: 300, h: 200 },
+          width: 300,
+          height: 200,
+          sha256: 'deadbeefcafebabe',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (pathname === '/api/voice/transcribe') {
+      return new Response(JSON.stringify({ transcript: 'fix altitude units', ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (pathname === '/api/surface/disconnect') {
+      return new Response(JSON.stringify({ connected: false }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  });
+
+  const client = new WingwalkBridgeClient(transport, {
+    getSessionToken: async () => 'tok_test',
+    setSessionToken: async () => {},
+    openWebAuthnWindow: async () => ({}),
+    requestOobApprovalCode: async () => null,
+  });
+
+  const conn = await client.connectSurface({ kind: 'screen', label: 'Primary' });
+  assert.equal(conn['connected'], true);
+
+  const emptyFrame = await client.fetchSurfaceFrame();
+  assert.equal(emptyFrame.status, 204);
+
+  const liveFrame = await client.fetchSurfaceFrame();
+  assert.equal(liveFrame.status, 200);
+  if (liveFrame.status === 200) {
+    assert.equal(liveFrame.seq, 42);
+    assert.equal(liveFrame.width, 1440);
+    assert.equal(liveFrame.height, 900);
+    assert.equal(liveFrame.blob.size, 4);
+  }
+
+  const crop = await client.captureRegion({ x: 12, y: 34, w: 300, h: 200 });
+  assert.equal(crop.mediaId, 'med_42');
+  assert.equal(crop.sha256, 'deadbeefcafebabe');
+
+  const stt = await client.transcribeVoice('med_audio_1');
+  assert.equal(stt['transcript'], 'fix altitude units');
+
+  const disc = await client.disconnectSurface();
+  assert.equal(disc['connected'], false);
+
+  assert.deepEqual(seenPaths, [
+    'POST /api/surface/connect',
+    'GET /api/surface/frame',
+    'GET /api/surface/frame',
+    'POST /api/surface/capture-region',
+    'POST /api/voice/transcribe',
+    'POST /api/surface/disconnect',
+  ]);
 });

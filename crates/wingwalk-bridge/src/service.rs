@@ -33,6 +33,16 @@ pub struct MediaUploadResult {
     pub mime_type: String,
 }
 
+/// Encoded binary surface frame returned by [`BridgeService::latest_surface_frame`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceFrameResponse {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// WYSIWYS semantic context supplied by [`BridgeService`] when issuing a WebAuthn challenge so
 /// `/auth` renders exact files, risk flags, commands, workspace, and digest before signing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -200,6 +210,68 @@ pub trait BridgeService: Send + Sync + 'static {
         Box::pin(async {
             Err(crate::error::BridgeError::NotFound(
                 "watch panic-discard endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional live surface connect (`POST /api/surface/connect`).
+    fn connect_surface<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "surface connect endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional live surface disconnect (`POST /api/surface/disconnect`).
+    fn disconnect_surface<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "surface disconnect endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional latest encoded surface frame (`GET /api/surface/frame`).
+    ///
+    /// Returns `Ok(None)` when no frame has been captured yet (mapped to `204 No Content`).
+    fn latest_surface_frame<'a>(
+        &'a self,
+        _ctx: RequestContext,
+    ) -> BoxFuture<'a, Result<Option<SurfaceFrameResponse>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Optional interactive region capture (`POST /api/surface/capture-region`).
+    fn capture_region<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "surface capture-region endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional on-device voice transcription (`POST /api/voice/transcribe`).
+    fn transcribe_voice<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "voice transcribe endpoint not implemented by this backend".into(),
             ))
         })
     }

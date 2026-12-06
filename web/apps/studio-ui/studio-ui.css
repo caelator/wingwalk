@@ -527,6 +527,61 @@ body {
   color: var(--ww-accent-soft-fg);
 }
 
+.ww-surface-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ww-space-2, 8px);
+  min-width: 0;
+}
+
+.ww-surface-target {
+  flex: 1 1 160px;
+}
+
+.ww-viewport-img {
+  width: 100%;
+  max-width: 100%;
+  max-height: 320px;
+  object-fit: contain;
+  display: block;
+  border-radius: var(--ww-radius-sm, 6px);
+  border: 1px solid var(--ww-border-subtle);
+  background: var(--ww-bg-input);
+  user-select: none;
+  pointer-events: none;
+}
+
+.ww-marquee-box {
+  position: absolute;
+  border: 2px solid var(--ww-accent);
+  background: var(--ww-accent-soft);
+  opacity: 0.45;
+  border-radius: var(--ww-radius-xs, 4px);
+  pointer-events: none;
+}
+
+.ww-crop-badge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ww-space-2, 8px);
+  padding: 6px 10px;
+  border-radius: var(--ww-radius-md, 8px);
+  border: 1px solid var(--ww-accent);
+  background: var(--ww-accent-soft);
+  color: var(--ww-accent-soft-fg);
+  font-size: 12px;
+}
+
+.ww-cli-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ww-space-2, 8px);
+  min-width: 0;
+}
+
 .ww-scrubber {
   width: 100%;
   accent-color: var(--ww-accent);

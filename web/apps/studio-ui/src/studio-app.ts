@@ -20,6 +20,7 @@ import {
   randomHex,
   type FetchLike,
   type SseSubscription,
+  type SurfaceConnectRequest,
 } from '@wingwalk/bridge-client';
 import {
   WingwalkStudioShell,
@@ -28,6 +29,8 @@ import {
   type StudioGuardrailsView,
   type StudioMetricsView,
   type StudioSessionListItem,
+  type StudioSurfaceConnectInput,
+  type StudioSurfaceKind,
   type StudioTargetStatus,
   type StudioWatchItem,
 } from './studio-shell.ts';
@@ -500,6 +503,18 @@ export class StudioAppController {
   private workspacePath = '.';
   private gitBranch = 'main';
   private dirtyFiles = 0;
+  private detectedClis: string[] = [];
+  private surfaceConnected = false;
+  private surfaceKind: StudioSurfaceKind = 'screen';
+  private surfaceLabel = '';
+  private surfaceWidth = 0;
+  private surfaceHeight = 0;
+  private surfaceSeq = 0;
+  private surfaceFps = 0;
+  private surfaceDropped = 0;
+  private lastFrameTsMs = 0;
+  private framePollTimer: ReturnType<typeof setInterval> | null = null;
+  private frameFetchInFlight = false;
   private watchTimer: ReturnType<typeof setInterval> | null = null;
   private disposed = false;
 
@@ -548,6 +563,9 @@ export class StudioAppController {
       onDeploy: () => void this.handleDeploy(),
       onSwitchProfile: (workspacePath, name) => void this.handleSwitchProfile(workspacePath, name),
       onRefreshMetrics: () => void this.refreshMetrics(),
+      onConnectSurface: (input) => void this.handleConnectSurface(input),
+      onDisconnectSurface: () => void this.handleDisconnectSurface(),
+      onCaptureRegion: (region) => void this.handleCaptureRegion(region),
       onSubmitAuthToken: (tok) => void this.applyManualToken(tok),
       onOpenAuthCeremony: () => {
         const url = this.config?.authUrl || `${this.origin}/auth`;
@@ -618,6 +636,8 @@ export class StudioAppController {
 
   dispose(): void {
     this.disposed = true;
+    this.stopSurfacePolling();
+    this.shell.setSurfaceFrameUrl(null);
     this.sse?.close();
     this.sse = null;
     if (this.watchTimer) {
@@ -758,6 +778,37 @@ export class StudioAppController {
       if (typeof data['mutationsEnabled'] === 'boolean') {
         this.mutationsEnabled = data['mutationsEnabled'];
       }
+      const rawClis = data['detectedClis'] ?? data['detected_clis'];
+      if (Array.isArray(rawClis)) {
+        this.detectedClis = rawClis.filter((c): c is string => typeof c === 'string');
+        this.shell.updateDetectedClis(this.detectedClis);
+      }
+      const surf = asRec(data['activeSurface'] ?? data['active_surface']);
+      if (typeof surf['connected'] === 'boolean') {
+        this.surfaceConnected = surf['connected'];
+        const k = pickStr(surf, 'kind');
+        if (k === 'screen' || k === 'browser' || k === 'ssh_pty' || k === 'device') {
+          this.surfaceKind = k;
+        }
+        this.surfaceLabel = pickStr(surf, 'label') || this.surfaceKind;
+        const ft = asRec(surf['frameTelemetry'] ?? surf['frame_telemetry']);
+        this.surfaceDropped = pickNum(
+          ft,
+          this.surfaceDropped,
+          'framesDropped',
+          'frames_dropped',
+          'dropped_frames',
+          'droppedFrames'
+        );
+        const fpsX10 = pickNum(ft, -1, 'fpsX10', 'fps_x10');
+        if (fpsX10 >= 0) this.surfaceFps = fpsX10 / 10;
+        this.surfaceSeq = pickNum(ft, this.surfaceSeq, 'seq');
+        this.surfaceWidth = pickNum(ft, this.surfaceWidth, 'width');
+        this.surfaceHeight = pickNum(ft, this.surfaceHeight, 'height');
+        this.syncSurfaceUi();
+        if (this.surfaceConnected) this.startSurfacePolling();
+        else this.stopSurfacePolling();
+      }
       this.syncChrome();
       this.syncTargetStatus(this.sseConnected ? 'Connected · v2' : 'Connected · HTTP');
       this.syncGuardrails();
@@ -864,6 +915,13 @@ export class StudioAppController {
         selectedSeats: ['physicist', 'jurist', 'verifier'],
         ...(input.targetUrl ? { route: input.targetUrl } : {}),
         ...(input.selector ? { selector: input.selector } : {}),
+        ...(input.attachment
+          ? {
+              mediaRefId: input.attachment.mediaId,
+              mediaId: input.attachment.mediaId,
+              region: input.attachment.region,
+            }
+          : {}),
       };
       const res = await this.client.auth.callWithGateRetry('/api/explain', payload);
       if (!res.ok) {
@@ -1160,6 +1218,135 @@ export class StudioAppController {
     }
   }
 
+  private async handleConnectSurface(input: StudioSurfaceConnectInput): Promise<void> {
+    if (!this.client) return;
+    try {
+      const req = buildSurfaceConnectRequest(input);
+      const res = await this.client.connectSurface(req);
+      this.surfaceConnected = true;
+      this.surfaceKind = input.kind;
+      this.surfaceLabel = pickStr(res, 'label') || input.target || input.kind;
+      const ft = asRec(res['frameTelemetry'] ?? res['frame_telemetry']);
+      this.surfaceSeq = pickNum(ft, 0, 'seq');
+      this.surfaceWidth = pickNum(ft, 0, 'width');
+      this.surfaceHeight = pickNum(ft, 0, 'height');
+      this.surfaceDropped = pickNum(ft, 0, 'framesDropped', 'frames_dropped', 'dropped_frames');
+      const fpsX10 = pickNum(ft, 0, 'fpsX10', 'fps_x10');
+      this.surfaceFps = fpsX10 / 10;
+      this.syncSurfaceUi();
+      this.startSurfacePolling();
+      this.shell.showStatus(`Connected ${input.kind} surface (${this.surfaceLabel}).`, 'success');
+    } catch (err) {
+      this.shell.showStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async handleDisconnectSurface(): Promise<void> {
+    this.stopSurfacePolling();
+    this.surfaceConnected = false;
+    this.surfaceWidth = 0;
+    this.surfaceHeight = 0;
+    this.surfaceSeq = 0;
+    this.surfaceFps = 0;
+    this.syncSurfaceUi();
+    if (!this.client) return;
+    try {
+      await this.client.disconnectSurface();
+      this.shell.showStatus('Disconnected target surface.', 'info');
+    } catch (err) {
+      this.shell.showStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private async handleCaptureRegion(region: {
+    readonly x: number;
+    readonly y: number;
+    readonly w: number;
+    readonly h: number;
+  }): Promise<void> {
+    if (!this.client) {
+      this.shell.showStatus(
+        `Captured region(${region.x}, ${region.y}, ${region.w}x${region.h}) locally.`,
+        'info'
+      );
+      return;
+    }
+    try {
+      const res = await this.client.captureRegion(region);
+      this.shell.setCapturedRegionAttachment({
+        mediaId: res.mediaId,
+        width: res.width,
+        height: res.height,
+        sha256: res.sha256,
+        region: res.region,
+      });
+      this.shell.showStatus(
+        `Captured region ${res.mediaId} (${res.width}x${res.height}) attached to Explain.`,
+        'success'
+      );
+    } catch (err) {
+      this.shell.showStatus(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  private startSurfacePolling(): void {
+    if (this.disposed || this.framePollTimer) return;
+    void this.pollSurfaceFrameOnce();
+    this.framePollTimer = setInterval(() => {
+      void this.pollSurfaceFrameOnce();
+    }, 250);
+  }
+
+  private stopSurfacePolling(): void {
+    if (this.framePollTimer) {
+      clearInterval(this.framePollTimer);
+      this.framePollTimer = null;
+    }
+    this.frameFetchInFlight = false;
+  }
+
+  private async pollSurfaceFrameOnce(): Promise<void> {
+    if (this.disposed || !this.client || !this.surfaceConnected || this.frameFetchInFlight) return;
+    this.frameFetchInFlight = true;
+    try {
+      const frame = await this.client.fetchSurfaceFrame();
+      if (this.disposed || !this.surfaceConnected) return;
+      if (frame.status === 200) {
+        const now = Date.now();
+        if (this.lastFrameTsMs > 0 && frame.seq > this.surfaceSeq) {
+          const dt = Math.max(1, now - this.lastFrameTsMs);
+          this.surfaceFps = 1000 / dt;
+        }
+        this.lastFrameTsMs = now;
+        this.surfaceSeq = frame.seq;
+        this.surfaceWidth = frame.width;
+        this.surfaceHeight = frame.height;
+        if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          const url = URL.createObjectURL(frame.blob);
+          this.shell.setSurfaceFrameUrl(url);
+        }
+        this.syncSurfaceUi();
+      }
+    } catch {
+      // Transient frame poll errors are silent to avoid spamming status banner
+    } finally {
+      this.frameFetchInFlight = false;
+    }
+  }
+
+  private syncSurfaceUi(): void {
+    this.shell.updateSurfaceState({
+      connected: this.surfaceConnected,
+      kind: this.surfaceKind,
+      label: this.surfaceLabel,
+      width: this.surfaceWidth,
+      height: this.surfaceHeight,
+      seq: this.surfaceSeq,
+      fps: this.surfaceFps,
+      dropped: this.surfaceDropped,
+    });
+  }
+
   private syncChrome(): void {
     const mode = this.watchLive
       ? this.micLive
@@ -1214,6 +1401,40 @@ export class StudioAppController {
     };
     this.shell.updateGuardrails(view);
   }
+}
+
+export function buildSurfaceConnectRequest(input: StudioSurfaceConnectInput): SurfaceConnectRequest {
+  const t = input.target.trim();
+  if (input.kind === 'browser') {
+    return { kind: 'browser', ...(t ? { url: t, label: t } : {}) };
+  }
+  if (input.kind === 'ssh_pty') {
+    let user = '';
+    let hostPort = t;
+    const atIdx = t.indexOf('@');
+    if (atIdx > 0) {
+      user = t.slice(0, atIdx);
+      hostPort = t.slice(atIdx + 1);
+    }
+    let host = hostPort;
+    let port: number | undefined;
+    const colonIdx = hostPort.lastIndexOf(':');
+    if (colonIdx > 0) {
+      const maybePort = Number(hostPort.slice(colonIdx + 1));
+      if (Number.isInteger(maybePort) && maybePort > 0 && maybePort <= 65535) {
+        host = hostPort.slice(0, colonIdx);
+        port = maybePort;
+      }
+    }
+    return {
+      kind: 'ssh_pty',
+      ...(host ? { host } : {}),
+      ...(user ? { user } : {}),
+      ...(port ? { port } : {}),
+      ...(t ? { label: t } : {}),
+    };
+  }
+  return { kind: input.kind, ...(t ? { label: t } : {}) };
 }
 
 export function mountStudioApp(opts: MountStudioOptions): StudioAppController {

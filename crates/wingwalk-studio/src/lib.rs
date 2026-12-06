@@ -6,6 +6,7 @@
 
 pub mod actor;
 pub mod error;
+pub mod png_encode;
 pub mod shell_host;
 pub mod state;
 

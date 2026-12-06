@@ -674,3 +674,344 @@ async fn f013_rejected_repair_never_leaks_staging_worktrees() {
 
     srv.shutdown();
 }
+
+async fn http_req_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_host {
+        req.push_str(&format!("Host: 127.0.0.1:{}\r\n", addr.port()));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    s.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        s.write_all(body).await.unwrap();
+    }
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf).await;
+    let split_pos = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let hdr = String::from_utf8_lossy(&buf[..split_pos]).into_owned();
+    let body_bytes = if split_pos + 4 <= buf.len() {
+        buf[split_pos + 4..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let code = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    (code, hdr, body_bytes)
+}
+
+#[tokio::test]
+async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
+    let tmp = TempDir::new("step2-surface");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let profile = ProjectProfile::local("step2", "Step2 Studio", &ws, tmp.path().join("j"));
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let tok = "step2-surface-token";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            bridge_token: SecretBytes::new(tok.as_bytes().to_vec()),
+            allow_mutations: true,
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let auth = format!("Bearer {tok}");
+
+    // 1. `GET /api/studio/state` includes `detectedClis` array and `activeSurface` object.
+    let (st_state, _, body_state) = http_req(
+        srv.addr(),
+        "GET",
+        "/api/studio/state",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_state, 200);
+    let state_json: Value = serde_json::from_str(&body_state).unwrap();
+    assert!(state_json["detectedClis"].is_array());
+    assert_eq!(state_json["activeSurface"]["connected"], false);
+    assert_eq!(state_json["activeSurface"]["kind"], "none");
+
+    // 2. `GET /api/surface/frame` returns 204 No Content when FrameSlot is empty.
+    let (st_idle, hdr_idle, bytes_idle) = http_req_bytes(
+        srv.addr(),
+        "GET",
+        "/api/surface/frame",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_idle, 204, "idle frame must return 204: {hdr_idle}");
+    assert!(bytes_idle.is_empty());
+
+    // 3. Headless `POST /api/surface/capture-region` before any frame -> 200 with `hasLiveFrame: false`.
+    let (st_cap0, _, body_cap0) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/capture-region",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"x":10,"y":20,"w":100,"h":50}"#,
+    )
+    .await;
+    assert_eq!(st_cap0, 200, "headless capture failed: {body_cap0}");
+    let cap0_json: Value = serde_json::from_str(&body_cap0).unwrap();
+    assert_eq!(cap0_json["hasLiveFrame"], false);
+    assert!(cap0_json["mediaId"].as_str().unwrap().starts_with("media-"));
+    let captured_png_media_id = cap0_json["mediaId"].as_str().unwrap().to_owned();
+
+    // 4. `POST /api/surface/connect`: screen, ssh_pty, device, invalid kind (400), SSRF metadata (403).
+    let (st_scr, _, body_scr) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/connect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"kind":"screen","label":"Main Display"}"#,
+    )
+    .await;
+    assert_eq!(st_scr, 200, "screen connect failed: {body_scr}");
+    let scr_json: Value = serde_json::from_str(&body_scr).unwrap();
+    assert_eq!(scr_json["connected"], true);
+    assert_eq!(scr_json["kind"], "screen");
+    assert_eq!(scr_json["label"], "Main Display");
+
+    let (st_ssh, _, body_ssh) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/connect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"kind":"ssh_pty","host":"192.0.2.10","user":"dev","port":2222}"#,
+    )
+    .await;
+    assert_eq!(st_ssh, 200, "ssh_pty connect failed: {body_ssh}");
+    let ssh_json: Value = serde_json::from_str(&body_ssh).unwrap();
+    assert_eq!(ssh_json["connected"], true);
+    assert_eq!(ssh_json["kind"], "ssh_pty");
+    assert_eq!(ssh_json["target"], "dev@192.0.2.10:2222");
+
+    let (st_dev, _, body_dev) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/connect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"kind":"device","url":"http://127.0.0.1:18765/frame","label":"Test Device"}"#,
+    )
+    .await;
+    assert_eq!(st_dev, 200, "device connect failed: {body_dev}");
+    let dev_json: Value = serde_json::from_str(&body_dev).unwrap();
+    assert_eq!(dev_json["connected"], true);
+    assert_eq!(dev_json["kind"], "device");
+
+    let (st_bad_kind, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/connect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"kind":"telepathy"}"#,
+    )
+    .await;
+    assert_eq!(st_bad_kind, 400);
+
+    let (st_ssrf, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/connect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"kind":"device","url":"http://169.254.169.254/latest/meta-data"}"#,
+    )
+    .await;
+    assert_eq!(st_ssrf, 403);
+
+    // 5. Push a real 16x12 RGBA frame into `FrameSlot` -> `GET /api/surface/frame` returns 200 image/png!
+    let rgba = [56u8, 189, 248, 255].repeat(16 * 12);
+    let frame = Arc::new(
+        wingwalk_media::FrameHandle::new_rgba(
+            9,
+            120,
+            16,
+            12,
+            wingwalk_media::AlphaMode::Opaque,
+            rgba,
+        )
+        .unwrap(),
+    );
+    handle.frame_slot().push(frame);
+
+    let (st_frame, hdr_frame, png_bytes) = http_req_bytes(
+        srv.addr(),
+        "GET",
+        "/api/surface/frame",
+        &[
+            ("Authorization", &auth),
+            ("Origin", &format!("http://127.0.0.1:{}", srv.addr().port())),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st_frame, 200, "expected 200 PNG frame: {hdr_frame}");
+    assert!(hdr_frame.contains("Content-Type: image/png"));
+    assert!(hdr_frame.contains("X-Wingwalk-Frame-Seq: 9"));
+    assert!(hdr_frame.contains("X-Wingwalk-Frame-Width: 16"));
+    assert!(hdr_frame.contains("X-Wingwalk-Frame-Height: 12"));
+    assert!(hdr_frame.contains("X-Wingwalk-Frame-Seq, X-Wingwalk-Frame-Width"));
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(
+        u32::from_be_bytes(png_bytes[16..20].try_into().unwrap()),
+        16
+    );
+    assert_eq!(
+        u32::from_be_bytes(png_bytes[20..24].try_into().unwrap()),
+        12
+    );
+
+    // 6. `POST /api/surface/capture-region` crops the live 16x12 frame to exact 8x6 PNG!
+    let (st_cap1, _, body_cap1) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/capture-region",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"x":2,"y":2,"w":8,"h":6,"canonicalId":"session:step2-crop"}"#,
+    )
+    .await;
+    assert_eq!(st_cap1, 200, "live capture-region failed: {body_cap1}");
+    let cap1_json: Value = serde_json::from_str(&body_cap1).unwrap();
+    assert_eq!(cap1_json["hasLiveFrame"], true);
+    assert_eq!(cap1_json["width"], 8);
+    assert_eq!(cap1_json["height"], 6);
+    assert_eq!(cap1_json["sha256"].as_str().unwrap().len(), 64);
+
+    // Invalid region bounds -> 400.
+    let (st_bad_reg, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/capture-region",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"x":0,"y":0,"w":0,"h":10}"#,
+    )
+    .await;
+    assert_eq!(st_bad_reg, 400);
+
+    // 7. `POST /api/surface/disconnect` tears down surface cleanly.
+    let (st_disc, _, body_disc) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/surface/disconnect",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_disc, 200, "disconnect failed: {body_disc}");
+    let disc_json: Value = serde_json::from_str(&body_disc).unwrap();
+    assert_eq!(disc_json["connected"], false);
+    assert_eq!(disc_json["kind"], "none");
+
+    // 8. `POST /api/voice/transcribe` fails closed on missing/unknown/non-WAV mediaId.
+    let (st_v_missing, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_v_missing, 400);
+
+    let (st_v_unknown, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"mediaId":"media-does-not-exist"}"#,
+    )
+    .await;
+    assert_eq!(st_v_unknown, 400);
+
+    let bad_mime_body = serde_json::json!({ "mediaId": captured_png_media_id }).to_string();
+    let (st_v_png, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        bad_mime_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(st_v_png, 400);
+
+    srv.shutdown();
+}

@@ -29,6 +29,13 @@ export interface SseSubscription {
   close(): void;
 }
 
+export interface BinaryTransportResult {
+  readonly status: number;
+  readonly ok: boolean;
+  readonly blob: Blob | null;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 export interface BridgeTransport {
   readonly kind: 'native_messaging' | 'loopback_http';
   requestJson(
@@ -36,6 +43,10 @@ export interface BridgeTransport {
     body?: Record<string, unknown>,
     opts?: { readonly method?: 'GET' | 'POST'; readonly token?: string; readonly signal?: AbortSignal }
   ): Promise<TransportResult>;
+  requestBinary?(
+    path: string,
+    opts?: { readonly method?: 'GET'; readonly token?: string; readonly signal?: AbortSignal }
+  ): Promise<BinaryTransportResult>;
   uploadBinary(
     bytes: Uint8Array,
     mimeType: string,
@@ -303,6 +314,32 @@ export class LoopbackHttpTransport implements BridgeTransport {
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, init);
     const data = await res.json().catch(() => ({}));
     return { status: res.status, ok: res.ok, data };
+  }
+
+  async requestBinary(
+    path: string,
+    opts?: { readonly method?: 'GET'; readonly token?: string; readonly signal?: AbortSignal }
+  ): Promise<BinaryTransportResult> {
+    const headers: Record<string, string> = {
+      [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
+    };
+    if (opts?.token) {
+      headers['Authorization'] = `Bearer ${opts.token}`;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: opts?.method ?? 'GET',
+      headers,
+      ...(opts?.signal ? { signal: opts.signal } : {}),
+    });
+    const outHeaders: Record<string, string> = {};
+    res.headers.forEach((v, k) => {
+      outHeaders[k.toLowerCase()] = v;
+    });
+    if (res.status === 204 || !res.ok) {
+      return { status: res.status, ok: res.ok, blob: null, headers: outHeaders };
+    }
+    const blob = await res.blob();
+    return { status: res.status, ok: true, blob, headers: outHeaders };
   }
 
   /**

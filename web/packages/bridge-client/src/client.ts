@@ -3,6 +3,42 @@ import { validateHealthResponse } from '@wingwalk/protocol';
 import { AuthGateMachine, type AuthHooks } from './auth-machine.ts';
 import { assertProtocolVersion, type BridgeTransport, type SseSubscription } from './transport.ts';
 
+export type SurfaceConnectKind = 'screen' | 'browser' | 'ssh_pty' | 'device';
+
+export interface SurfaceConnectRequest {
+  readonly kind: SurfaceConnectKind;
+  readonly url?: string;
+  readonly host?: string;
+  readonly user?: string;
+  readonly port?: number;
+  readonly label?: string;
+}
+
+export type SurfaceFrameResult =
+  | { readonly status: 204 }
+  | {
+      readonly status: 200;
+      readonly blob: Blob;
+      readonly seq: number;
+      readonly width: number;
+      readonly height: number;
+    };
+
+export interface CaptureRegionRequest {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+export interface CaptureRegionResult {
+  readonly mediaId: string;
+  readonly region: CaptureRegionRequest;
+  readonly width: number;
+  readonly height: number;
+  readonly sha256: string;
+}
+
 export class WingwalkBridgeClient {
   readonly transport: BridgeTransport;
   readonly auth: AuthGateMachine;
@@ -206,6 +242,75 @@ export class WingwalkBridgeClient {
     });
     if (!fallback.ok) throw new Error(`Metrics failed (HTTP ${fallback.status})`);
     return (fallback.data ?? {}) as Record<string, unknown>;
+  }
+
+  async connectSurface(req: SurfaceConnectRequest): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/surface/connect',
+      req as unknown as Record<string, unknown>,
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Surface connect failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async disconnectSurface(): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson('/api/surface/disconnect', {}, { method: 'POST', token });
+    if (!res.ok) throw new Error(`Surface disconnect failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async fetchSurfaceFrame(signal?: AbortSignal): Promise<SurfaceFrameResult> {
+    const token = await this.hooks.getSessionToken();
+    if (!this.transport.requestBinary) {
+      return { status: 204 };
+    }
+    const res = await this.transport.requestBinary('/api/surface/frame', {
+      method: 'GET',
+      token,
+      ...(signal ? { signal } : {}),
+    });
+    if (res.status === 204) {
+      return { status: 204 };
+    }
+    if (!res.ok || !res.blob) {
+      throw new Error(`Surface frame fetch failed (HTTP ${res.status})`);
+    }
+    const seq = Number(res.headers['x-wingwalk-frame-seq'] ?? '0') || 0;
+    const width = Number(res.headers['x-wingwalk-frame-width'] ?? '0') || 0;
+    const height = Number(res.headers['x-wingwalk-frame-height'] ?? '0') || 0;
+    return { status: 200, blob: res.blob, seq, width, height };
+  }
+
+  async captureRegion(region: CaptureRegionRequest): Promise<CaptureRegionResult> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/surface/capture-region',
+      region as unknown as Record<string, unknown>,
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Capture region failed (HTTP ${res.status})`);
+    const d = (res.data ?? {}) as Record<string, unknown>;
+    return {
+      mediaId: typeof d['mediaId'] === 'string' ? d['mediaId'] : String(d['media_id'] ?? ''),
+      region: (d['region'] as CaptureRegionRequest | undefined) ?? region,
+      width: typeof d['width'] === 'number' ? d['width'] : region.w,
+      height: typeof d['height'] === 'number' ? d['height'] : region.h,
+      sha256: typeof d['sha256'] === 'string' ? d['sha256'] : '',
+    };
+  }
+
+  async transcribeVoice(mediaId: string): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/voice/transcribe',
+      { mediaId },
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Voice transcribe failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
   }
 
   async subscribe(
