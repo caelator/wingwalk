@@ -1,0 +1,38 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-020"
+
+[[rules]]
+id = "WW-SEC-020"
+title = "No inline <style> or inline <script> blocks in Wingwalk web HTML pages"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["html"]
+pattern = '<style\b|<script(?:\s+(?:type|defer|async|nomodule|nonce|crossorigin|id|class)(?:\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27))?)*\s*>'
+skip_tests = false
+summary = "Inline <style> or <script> blocks violate Wingwalk's strict Content-Security-Policy (default-src 'self'; script-src 'self'; style-src 'self') and widen XSS attack surface."
+remediation = "Load all scripts via external <script type=\"module\" src=\"...\"> and styles via external <link rel=\"stylesheet\" href=\"...\">."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/apps/studio-ui/index.html"
+code = "<style>body { color: red; }</style>"
+
+[[rules.tests.positive]]
+filename = "web/apps/auth-page/index.html"
+code = '<script type="module">console.log("inline");</script>'
+
+[[rules.tests.positive]]
+filename = "web/apps/studio-ui/index.html"
+code = "<script>alert(1)</script>"
+
+[[rules.tests.negative]]
+filename = "web/apps/studio-ui/index.html"
+code = '<script type="module" src="studio-ui.js"></script>'
+
+[[rules.tests.negative]]
+filename = "web/apps/auth-page/index.html"
+code = '<link rel="stylesheet" href="/auth.css" />'

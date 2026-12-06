@@ -1,0 +1,34 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-015"
+
+[[rules]]
+id = "WW-SEC-015"
+title = "No Tokio rt.enter() / runtime.enter() on GUI/Studio threads"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '^[ \t]*(?:[A-Za-z_][A-Za-z0-9_.\s:=()&*]*)?\b(?:rt|runtime)\.enter\(\)'
+skip_tests = true
+summary = "Calling rt.enter() or runtime.enter() on a GUI or launcher main thread causes nested Tokio runtime panics when downstream code creates or blocks on a runtime."
+remediation = "Pass explicit runtime handles or spawn work onto the single dedicated Tokio runtime without calling rt.enter() on the calling thread."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "let _guard = rt.enter();"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "let _entered = self.runtime.enter();"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "rt.block_on(async { run_studio().await })"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "// NEVER call rt.enter() on the main GUI thread"

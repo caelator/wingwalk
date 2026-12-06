@@ -1,0 +1,48 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-016"
+
+[[rules]]
+id = "WW-SEC-016"
+title = "No raw timeout-less read_request_head() or read_bounded_body() in bridge server handlers"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\b(?:read_request_head|read_bounded_body)\s*\('
+require_file_matches = 'BridgeServer|BridgeRuntime|serve_connection'
+suppress_if_window_matches = 'tokio::time::timeout|fn read_request_head|fn read_bounded_body'
+skip_tests = true
+summary = "Calling read_request_head() or read_bounded_body() directly in bridge server handlers without a per-request timeout allows slowloris clients to hold api_permits indefinitely (F-007)."
+remediation = "Always call read_request_head_with_timeout() and read_bounded_body_with_timeout() so stalled connections fail closed with 408 Request Timeout and release permits."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+struct BridgeServer;
+async fn serve_connection() {
+    let _ = read_request_head(&mut reader).await;
+}
+"""
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+struct BridgeRuntime;
+async fn handle_req() {
+    let _ = read_bounded_body(&mut reader, &head, 16384).await;
+}
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+struct BridgeServer;
+async fn serve_connection() {
+    let _ = read_request_head_with_timeout(&mut reader, cfg.request_head_timeout).await;
+    let _ = read_bounded_body_with_timeout(&mut reader, &head, 16384, cfg.request_body_timeout).await;
+}
+"""

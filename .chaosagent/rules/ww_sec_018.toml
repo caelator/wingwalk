@@ -1,0 +1,30 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-018"
+
+[[rules]]
+id = "WW-SEC-018"
+title = "No unscoped git worktree prune in Rust crates"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '"worktree"[^;]{0,80}"prune"'
+skip_tests = true
+summary = "Running unscoped `git worktree prune` mutates or removes unrelated user git worktrees outside Wingwalk's ownership (F-001)."
+remediation = "Inspect `.git/worktrees/*` admin entries directly and prune ONLY unlocked Wingwalk-owned (`wingwalk-*` / `wingwalk-wt-*`) dead-PID or missing worktrees."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-repair/src/gc.rs"
+code = 'let _ = Command::new("git").args(["worktree", "prune"]).status();'
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-repair/src/gc.rs"
+code = 'Command::new("git").arg("worktree").arg("prune")'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-repair/src/gc.rs"
+code = 'Command::new("git").args(["worktree", "remove", "--force", &wt_path])'

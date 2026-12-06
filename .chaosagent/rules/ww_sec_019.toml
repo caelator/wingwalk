@@ -1,0 +1,34 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-019"
+
+[[rules]]
+id = "WW-SEC-019"
+title = "No macOS APFS case-collision Contents/MacOS/wingwalk binary path"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["sh"]
+pattern = 'Contents/MacOS/wingwalk(?:["\x27\s;]|$)'
+skip_tests = false
+summary = "On case-insensitive macOS APFS volumes, installing a CLI at Contents/MacOS/wingwalk collides with and overwrites Contents/MacOS/Wingwalk (the app bundle executable)."
+remediation = "Install the bundled CLI binary at Contents/MacOS/wingwalk-cli alongside Contents/MacOS/Wingwalk, Contents/MacOS/wingwalk-helper, and Contents/MacOS/wingwalk-nmh."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "scripts/install-macos-app.sh"
+code = 'CLI_DST="${STAGE_APP}/Contents/MacOS/wingwalk"'
+
+[[rules.tests.positive]]
+filename = "scripts/install-macos-app.sh"
+code = 'cp target/release/wingwalk "${APP}/Contents/MacOS/wingwalk" && chmod +x'
+
+[[rules.tests.negative]]
+filename = "scripts/install-macos-app.sh"
+code = 'CLI_DST="${STAGE_APP}/Contents/MacOS/wingwalk-cli"'
+
+[[rules.tests.negative]]
+filename = "scripts/install-macos-app.sh"
+code = 'APP_BIN="${STAGE_APP}/Contents/MacOS/Wingwalk"'

@@ -1,0 +1,38 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-017"
+
+[[rules]]
+id = "WW-SEC-017"
+title = "No WORKDAY_SESSION_CAP_SECS TTL inflation or discarded session-validation calls"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.max\(\s*WORKDAY_SESSION_CAP_SECS\s*\)|let\s+_\s*=\s*[^\n;]*\.(?:validate_session|is_session_active)\s*\('
+skip_tests = true
+summary = "Using .max(WORKDAY_SESSION_CAP_SECS) inflates session TTL above the 8-hour workday ceiling, and discarding validate_session()/is_session_active() results silently bypasses session revocation and expiry checks."
+remediation = "Clamp session TTL with .clamp(60, WORKDAY_SESSION_CAP_SECS) and always branch on the returned Option/bool from validate_session() and is_session_active()."
+created_utc = "2026-12-06T19:40:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-auth/src/session.rs"
+code = "let ttl = self.session_ttl_secs.max(WORKDAY_SESSION_CAP_SECS);"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "let _ = rt.webauthn.validate_session(token, &caller_origin, site);"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "let _ = rt.webauthn.is_session_active(token, &caller_origin, site);"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-auth/src/session.rs"
+code = "let ttl = self.session_ttl_secs.clamp(60, WORKDAY_SESSION_CAP_SECS);"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "if let Some(snap) = rt.webauthn.validate_session(token, &caller_origin, site) { return Ok(snap); }"
