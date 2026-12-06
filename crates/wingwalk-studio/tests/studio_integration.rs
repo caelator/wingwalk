@@ -14,8 +14,8 @@ use wingwalk_core::config::WebAuthnMode;
 use wingwalk_core::crypto::{SecretBytes, random_hex};
 use wingwalk_protocol::WatchEventKind;
 use wingwalk_studio::{
-    ProjectProfile, STUDIO_STRICT_CSP, StudioActor, StudioActorHandle, StudioShellConfig,
-    StudioShellHost, StudioTab,
+    ProjectProfile, STUDIO_STRICT_CSP, StudioActor, StudioActorHandle, StudioRuntimeConfig,
+    StudioShellConfig, StudioShellHost, StudioTab,
 };
 
 struct TempDir(PathBuf);
@@ -170,7 +170,7 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
     .unwrap();
     let auth = format!("Bearer {tok}");
 
-    // 1. /api/explain
+    // 1. /api/explain runs REAL 3-seat DeliberationEngine returning seatNotes + diagnosis!
     let (st_exp, _, body_exp) = http_req(
         srv.addr(),
         "POST",
@@ -183,6 +183,76 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
     )
     .await;
     assert_eq!(st_exp, 200, "explain failed: {body_exp}");
+    let exp_json: Value = serde_json::from_str(&body_exp).unwrap();
+    assert_eq!(exp_json["status"], "diagnosed");
+    assert_eq!(exp_json["mode"], "sim");
+    assert_eq!(exp_json["seatNotes"].as_array().unwrap().len(), 3);
+    assert!(exp_json["diagnosis"].is_object());
+
+    // 1b. /api/studio/state, /api/watch/*, and /api/metrics round-trip!
+    let (st_state, _, body_state) = http_req(
+        srv.addr(),
+        "GET",
+        "/api/studio/state",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_state, 200, "studio state failed: {body_state}");
+    let state_json: Value = serde_json::from_str(&body_state).unwrap();
+    assert_eq!(state_json["activeProfileName"], "Demo App");
+
+    let (st_ws, _, body_ws) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/start",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"enableMic":true}"#,
+    )
+    .await;
+    assert_eq!(st_ws, 200, "watch start failed: {body_ws}");
+
+    let (st_we, _, body_we) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/event",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br##"{"kind":"click","x":120,"y":80,"target":"#btn"}"##,
+    )
+    .await;
+    assert_eq!(st_we, 200, "watch event failed: {body_we}");
+
+    let (st_wstop, _, body_wstop) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/stop",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_wstop, 200, "watch stop failed: {body_wstop}");
+
+    let (st_met, _, body_met) = http_req(
+        srv.addr(),
+        "GET",
+        "/api/metrics",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_met, 200, "metrics failed: {body_met}");
+    let met_json: Value = serde_json::from_str(&body_met).unwrap();
+    assert!(met_json["api_requests_total"].as_u64().unwrap() >= 5);
+    assert_eq!(met_json["active_profile"], "Demo App");
 
     // 2. /api/repair (stage Myers diff in isolated staging dir)
     let (st_rep, _, body_rep) = http_req(
@@ -269,16 +339,36 @@ async fn studio_shell_host_enforces_strict_csp_loopback_and_blocks_traversal() {
         .is_err()
     );
 
-    let host = StudioShellHost::start(
+    let host = StudioShellHost::start_with_runtime_config(
         StudioShellConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             studio_ui_root: ui_dir,
             auth_page_root: Some(auth_dir),
         },
+        Some(StudioRuntimeConfig {
+            bridge_url: "http://127.0.0.1:49152".into(),
+            auth_url: "http://127.0.0.1:49153/auth".into(),
+            mode: "sim".into(),
+            webauthn_mode: "strict".into(),
+            dev_token: None,
+            workspace: "/tmp/ws".into(),
+            allow_mutations: false,
+            protocol_version: 2,
+        }),
         slot,
     )
     .await
     .unwrap();
+
+    // 0. /studio-config.json exposes runtime discovery payload with strict CSP!
+    let (st_cfg, hdr_cfg, body_cfg) =
+        http_req(host.addr(), "GET", "/studio-config.json", &[], b"").await;
+    assert_eq!(st_cfg, 200);
+    assert!(hdr_cfg.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    let cfg_json: Value = serde_json::from_str(&body_cfg).unwrap();
+    assert_eq!(cfg_json["bridgeUrl"], "http://127.0.0.1:49152");
+    assert_eq!(cfg_json["protocolVersion"], 2);
+    assert!(cfg_json.get("devToken").is_none());
 
     // 1. Studio index serves with strict CSP + nosniff + DENY!
     let (st_idx, hdr_idx, body_idx) = http_req(host.addr(), "GET", "/", &[], b"").await;

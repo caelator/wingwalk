@@ -7,9 +7,10 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
+use wingwalk_app::{AppLaunchArgs, LauncherError, run_app};
 use wingwalk_auth::{WebAuthnManager, WebAuthnPolicy, load_keys, verify_git_signed_head};
 use wingwalk_bridge::{BridgeServer, BridgeServerConfig};
 use wingwalk_core::SystemClock;
@@ -38,6 +39,9 @@ pub enum CliError {
 
     #[error("security audit failed: {0}")]
     AuditFailed(String),
+
+    #[error("launcher error: {0}")]
+    Launcher(#[from] LauncherError),
 
     #[error("core error: {0}")]
     Core(#[from] wingwalk_core::CoreError),
@@ -96,10 +100,7 @@ pub enum NmhBrowserTarget {
 /// Complete typed command set for `wingwalk` (explicitly excluding legacy `hud`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CliCommand {
-    App {
-        config: Option<PathBuf>,
-        port: u16,
-    },
+    App(AppLaunchArgs),
     Init {
         workspace: PathBuf,
         output: Option<PathBuf>,
@@ -189,23 +190,11 @@ fn next_val<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
 }
 
 fn parse_app(args: &[String]) -> Result<CliCommand> {
-    let mut config = None;
-    let mut port = 0_u16;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" => config = Some(PathBuf::from(next_val(args, &mut i, "--config")?)),
-            "--port" => {
-                let raw = next_val(args, &mut i, "--port")?;
-                port = raw
-                    .parse::<u16>()
-                    .map_err(|_| CliError::Usage(format!("invalid --port `{raw}`")))?;
-            }
-            other => return Err(CliError::Usage(format!("unknown `app` flag `{other}`"))),
-        }
-        i += 1;
-    }
-    Ok(CliCommand::App { config, port })
+    let parsed = AppLaunchArgs::parse(args).map_err(|e| match e {
+        LauncherError::Usage(msg) => CliError::Usage(msg),
+        other => CliError::Launcher(other),
+    })?;
+    Ok(CliCommand::App(parsed))
 }
 
 fn parse_init(args: &[String]) -> Result<CliCommand> {
@@ -583,7 +572,11 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
                 report.skipped_active_backups.len()
             ))
         }
-        CliCommand::App { .. } | CliCommand::Serve { .. } => Err(CliError::Usage(
+        CliCommand::App(app_args) => {
+            run_app(app_args.clone())?;
+            Ok("wingwalk-app exited cleanly".to_owned())
+        }
+        CliCommand::Serve { .. } => Err(CliError::Usage(
             "async command must be executed via `execute_async_command`".into(),
         )),
     }
@@ -629,15 +622,9 @@ pub async fn execute_async_command(cmd: CliCommand) -> Result<String> {
             srv.shutdown();
             Ok(format!("stopped bridge {url}"))
         }
-        CliCommand::App { config, port } => {
-            let cfg_path = config
-                .as_deref()
-                .map(Path::display)
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "default".to_owned());
-            Ok(format!(
-                "launch `wingwalk-app` for Studio UI (config={cfg_path}, port={port})"
-            ))
+        CliCommand::App(app_args) => {
+            run_app(app_args)?;
+            Ok("wingwalk-app exited cleanly".to_owned())
         }
         other => execute_sync_command(&other),
     }
@@ -659,11 +646,12 @@ mod tests {
         ));
 
         assert_eq!(
-            parse_cli_args(["app", "--port", "49152"]).unwrap(),
-            CliCommand::App {
-                config: None,
-                port: 49152,
-            }
+            parse_cli_args(["app", "--port", "49152", "--headless", "--sim"]).unwrap(),
+            CliCommand::App(AppLaunchArgs {
+                bridge_port: 49152,
+                headless: true,
+                ..Default::default()
+            })
         );
         assert_eq!(
             parse_cli_args(["init", "--workspace", "/tmp/ws", "--force"]).unwrap(),

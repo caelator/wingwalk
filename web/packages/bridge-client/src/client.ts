@@ -104,6 +104,19 @@ export class WingwalkBridgeClient {
     return res.data;
   }
 
+  async rejectDiff(payload: {
+    readonly canonicalId: string;
+    readonly reason?: string;
+    readonly pageOrigin?: string;
+  }): Promise<unknown> {
+    const res = await this.auth.callWithGateRetry(
+      '/api/repair/reject',
+      payload as Record<string, unknown>
+    );
+    if (!res.ok) throw new Error(`Reject diff failed (HTTP ${res.status})`);
+    return res.data;
+  }
+
   async revert(payload: { readonly canonicalId: string; readonly pageOrigin?: string }): Promise<unknown> {
     const res = await this.auth.callWithGateRetry('/api/revert', payload as Record<string, unknown>);
     if (!res.ok) throw new Error(`Revert failed (HTTP ${res.status})`);
@@ -114,6 +127,85 @@ export class WingwalkBridgeClient {
     const res = await this.auth.callWithGateRetry('/api/deploy', payload as Record<string, unknown>);
     if (!res.ok) throw new Error(`Deploy failed (HTTP ${res.status})`);
     return res.data;
+  }
+
+  async getStudioState(): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson('/api/studio/state', undefined, {
+      method: 'GET',
+      token,
+    });
+    if (!res.ok) throw new Error(`Studio state failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async switchStudioProfile(payload: {
+    readonly workspacePath: string;
+    readonly name?: string;
+    readonly id?: string;
+  }): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/studio/profile',
+      { workspace: payload.workspacePath, ...payload } as Record<string, unknown>,
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Switch profile failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async startWatch(payload?: { readonly enableMic?: boolean }): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/watch/start',
+      (payload ?? {}) as Record<string, unknown>,
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Watch start failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async recordWatchEvent(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson('/api/watch/event', payload, {
+      method: 'POST',
+      token,
+    });
+    if (!res.ok) throw new Error(`Watch event failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async stopWatch(): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson('/api/watch/stop', {}, { method: 'POST', token });
+    if (!res.ok) throw new Error(`Watch stop failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async panicDiscardWatch(): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson(
+      '/api/watch/panic-discard',
+      {},
+      { method: 'POST', token }
+    );
+    if (!res.ok) throw new Error(`Panic discard failed (HTTP ${res.status})`);
+    return (res.data ?? {}) as Record<string, unknown>;
+  }
+
+  async getMetrics(): Promise<Record<string, unknown>> {
+    const token = await this.hooks.getSessionToken();
+    const res = await this.transport.requestJson('/api/metrics', undefined, {
+      method: 'GET',
+      token,
+    });
+    if (res.ok) return (res.data ?? {}) as Record<string, unknown>;
+    const fallback = await this.transport.requestJson('/metrics', undefined, {
+      method: 'GET',
+      token,
+    });
+    if (!fallback.ok) throw new Error(`Metrics failed (HTTP ${fallback.status})`);
+    return (fallback.data ?? {}) as Record<string, unknown>;
   }
 
   async subscribe(

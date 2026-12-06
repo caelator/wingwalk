@@ -357,17 +357,17 @@ export class LoopbackHttpTransport implements BridgeTransport {
       try {
         const headers: Record<string, string> = {
           [PROTOCOL_HEADER]: String(PROTOCOL_VERSION),
-          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
         };
         if (opts.token) headers['Authorization'] = `Bearer ${opts.token}`;
-        const res = await this.fetchImpl(`${this.baseUrl}/api/events`, {
-          method: 'POST',
+        const params = new URLSearchParams();
+        if (canonicalId) params.set('id', canonicalId);
+        if (opts.site) params.set('site', opts.site);
+        const qs = params.toString();
+        const url = qs ? `${this.baseUrl}/api/events?${qs}` : `${this.baseUrl}/api/events`;
+        const res = await this.fetchImpl(url, {
+          method: 'GET',
           headers,
-          body: JSON.stringify({
-            id: canonicalId,
-            ...(opts.pageOrigin ? { pageOrigin: opts.pageOrigin } : {}),
-            ...(opts.site ? { site: opts.site } : {}),
-          }),
           signal: ctrl.signal,
         });
         if (res.status === 401) {
@@ -390,10 +390,21 @@ export class LoopbackHttpTransport implements BridgeTransport {
           while ((idx = buf.indexOf('\n\n')) !== -1) {
             const frame = buf.slice(0, idx);
             buf = buf.slice(idx + 2);
+            let eventName = 'message';
             for (const line of frame.split('\n')) {
-              if (!line.startsWith('data: ')) continue;
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+                continue;
+              }
+              if (!line.startsWith('data:')) continue;
+              const rawData = line.slice(5).trim();
+              if (eventName === 'unauthorized') {
+                ctrl.abort();
+                opts.onUnauthorized();
+                return;
+              }
               try {
-                const parsed = JSON.parse(line.slice(6)) as CouncilResponse;
+                const parsed = JSON.parse(rawData) as CouncilResponse;
                 opts.onUpdate(parsed);
               } catch {
                 // Ignore malformed SSE comment/chunk

@@ -12,6 +12,7 @@ func printUsage() {
       wingwalk-helper tray --ipc-socket <0o600-uds-path> [--parent-pid <pid>]
       wingwalk-helper stream [--fps <1..30>] [--max-width <320..3840>] [--ipc-socket <path>] [--parent-pid <pid>]
       wingwalk-helper browser --url <http(s)://...> [--width 1280] [--height 800] [--fps 6] [--visible] [--allow-private-net] [--deny-loopback] [--parent-pid <pid>]
+      wingwalk-helper studio-window --url <http://127.0.0.1:PORT> [--title "Wingwalk Studio"] [--parent-pid <pid>]
       wingwalk-helper video-mirror --url <http(s)://...> [--max-width 960] [--fps 15] [--start-ms 0] [--rate 1.0] [--paused] [--seekable] [--parent-pid <pid>]
       wingwalk-helper stt --wav <path> [--locale en-US] [--timeout-secs 18] [--parent-pid <pid>]
       wingwalk-helper exec-pgroup [--grace-ms 250] [--parent-pid <pid>] -- <program> [args...]
@@ -86,6 +87,8 @@ case "stream":
     exit(runStream(args: subArgs, parentPid: resolvedParentPid))
 case "browser":
     exit(MainActor.assumeIsolated { runBrowser(args: subArgs) })
+case "studio-window":
+    exit(MainActor.assumeIsolated { runStudioWindow(args: subArgs) })
 case "video-mirror":
     exit(runVideoMirror(args: subArgs))
 case "stt":

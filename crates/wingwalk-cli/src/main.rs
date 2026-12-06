@@ -14,7 +14,7 @@ fn main() -> ExitCode {
     };
 
     let result = match cmd {
-        CliCommand::Serve { .. } | CliCommand::App { .. } => {
+        CliCommand::Serve { .. } => {
             match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()

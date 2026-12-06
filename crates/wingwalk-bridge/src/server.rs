@@ -27,8 +27,9 @@ use crate::service::{BridgeEvent, BridgeService, RequestContext};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast};
@@ -101,6 +102,27 @@ struct BridgeRuntime {
     auth_notify: Arc<Notify>,
     challenge_infos: Mutex<HashMap<String, AuthChallengeInfo>>,
     chunk_uploads: Mutex<HashMap<String, ChunkUploadBuffer>>,
+    started_at: Instant,
+    api_requests_total: AtomicU64,
+    errors_total: AtomicU64,
+    sse_clients_active: AtomicUsize,
+}
+
+struct SseClientGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> SseClientGuard<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for SseClientGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Running handle to a bound Protocol v2 [`BridgeServer`].
@@ -148,6 +170,10 @@ impl BridgeServer {
             auth_notify: Arc::new(Notify::new()),
             challenge_infos: Mutex::new(HashMap::new()),
             chunk_uploads: Mutex::new(HashMap::new()),
+            started_at: Instant::now(),
+            api_requests_total: AtomicU64::new(0),
+            errors_total: AtomicU64::new(0),
+            sse_clients_active: AtomicUsize::new(0),
         });
 
         let accept_rt = runtime.clone();
@@ -472,9 +498,13 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
         return Ok(());
     };
 
+    rt.api_requests_total.fetch_add(1, Ordering::Relaxed);
     let outcome = dispatch_api(&mut reader, &head, &rt).await;
     match outcome {
         Ok((status, reason, payload)) => {
+            if status >= 500 {
+                rt.errors_total.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = write_json_response(
                 reader.get_mut(),
                 status,
@@ -486,6 +516,9 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
         }
         Err(e) => {
             let (code, reason) = e.http_status();
+            if code >= 500 {
+                rt.errors_total.fetch_add(1, Ordering::Relaxed);
+            }
             let mut body = json!({
                 "error": e.to_string(),
                 "protocolVersion": PROTOCOL_VERSION,
@@ -545,6 +578,7 @@ async fn handle_sse_stream(
 
     let mut event_rx = rt.event_tx.subscribe();
     let mut revoke_rx = rt.revocation_tx.subscribe();
+    let _sse_guard = SseClientGuard::acquire(&rt.sse_clients_active);
     let check_period = Duration::from_millis(rt.cfg.sse_liveness_check_ms.clamp(50, 500));
     let mut liveness_tick = tokio::time::interval(check_period);
     liveness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1469,6 +1503,15 @@ async fn dispatch_api(
                     body,
                 )
                 .await?;
+            let cid = val
+                .get("canonicalId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: cid,
+                event_name: "session".into(),
+                data_json: val.to_string(),
+            });
             Ok((200, "OK", val))
         }
 
@@ -1489,6 +1532,15 @@ async fn dispatch_api(
                     body,
                 )
                 .await?;
+            let cid = val
+                .get("canonicalId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: cid,
+                event_name: "repair".into(),
+                data_json: val.to_string(),
+            });
             Ok((200, "OK", val))
         }
 
@@ -1626,6 +1678,179 @@ async fn dispatch_api(
                 }
                 Err(gate_payload) => Ok((202, "Accepted", gate_payload)),
             }
+        }
+
+        "/metrics" | "/api/metrics" => {
+            if head.method != "GET" {
+                return Err(BridgeError::MethodNotAllowed(format!(
+                    "{} requires GET",
+                    head.path
+                )));
+            }
+            let auth = authenticate_request(rt, head, None, false)?;
+            let mut val = rt
+                .service
+                .metrics(RequestContext {
+                    caller_origin: auth.caller_origin,
+                    site: auth.site,
+                    key_id: auth.key_id,
+                    mutations_enabled: rt.cfg.allow_mutations,
+                })
+                .await?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "uptime_secs".into(),
+                    json!(rt.started_at.elapsed().as_secs()),
+                );
+                obj.insert(
+                    "sse_clients".into(),
+                    json!(rt.sse_clients_active.load(Ordering::Relaxed)),
+                );
+                obj.insert(
+                    "api_requests_total".into(),
+                    json!(rt.api_requests_total.load(Ordering::Relaxed)),
+                );
+                obj.insert(
+                    "errors_total".into(),
+                    json!(rt.errors_total.load(Ordering::Relaxed)),
+                );
+                obj.insert("protocolVersion".into(), json!(PROTOCOL_VERSION));
+            }
+            Ok((200, "OK", val))
+        }
+
+        "/api/studio/state" => {
+            if head.method != "GET" {
+                return Err(BridgeError::MethodNotAllowed(
+                    "/api/studio/state requires GET".into(),
+                ));
+            }
+            let auth = authenticate_request(rt, head, None, true)?;
+            let val = rt
+                .service
+                .studio_state(RequestContext {
+                    caller_origin: auth.caller_origin,
+                    site: auth.site,
+                    key_id: auth.key_id,
+                    mutations_enabled: rt.cfg.allow_mutations,
+                })
+                .await?;
+            Ok((200, "OK", val))
+        }
+
+        "/api/studio/profile" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let val = rt
+                .service
+                .switch_studio_profile(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "studio_profile".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
+        }
+
+        "/api/watch/start" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let val = rt
+                .service
+                .watch_start(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "watch".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
+        }
+
+        "/api/watch/event" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let val = rt
+                .service
+                .watch_event(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            Ok((200, "OK", val))
+        }
+
+        "/api/watch/stop" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let val = rt
+                .service
+                .watch_stop(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "watch".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
+        }
+
+        "/api/watch/panic-discard" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, true)?;
+            let body = read_json_body(reader, head, AUTH_JSON_MAX_BODY_BYTES).await?;
+            let val = rt
+                .service
+                .watch_panic_discard(
+                    RequestContext {
+                        caller_origin: auth.caller_origin,
+                        site: auth.site,
+                        key_id: auth.key_id,
+                        mutations_enabled: rt.cfg.allow_mutations,
+                    },
+                    body,
+                )
+                .await?;
+            let _ = rt.event_tx.send(BridgeEvent {
+                canonical_id: None,
+                event_name: "watch".into(),
+                data_json: val.to_string(),
+            });
+            Ok((200, "OK", val))
         }
 
         other => Err(BridgeError::NotFound(format!("unknown route `{other}`"))),

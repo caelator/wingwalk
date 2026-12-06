@@ -46,8 +46,8 @@ const targets = [
   // App 3: WYSIWYS Auth Ceremony Page
   { name: 'app:auth-page', entry: 'apps/auth-page/src/index.ts', outfile: 'dist/auth-page/auth.js', format: 'esm', target: 'es2022', maxBytes: 16 * 1024 },
 
-  // App 4: Tauri v2 Privileged Studio UI
-  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 48 * 1024 },
+  // App 4: Privileged Live Studio UI SPA
+  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 96 * 1024 },
 ];
 
 for (const t of targets) {
@@ -87,6 +87,7 @@ const copies = [
   ['apps/auth-page/index.html', 'dist/auth-page/index.html'],
   [tokensCss, 'dist/auth-page/tokens.css'],
   ['apps/studio-ui/index.html', 'dist/studio-ui/index.html'],
+  ['apps/studio-ui/studio-ui.css', 'dist/studio-ui/studio-ui.css'],
   [tokensCss, 'dist/studio-ui/tokens.css'],
 ];
 
@@ -96,7 +97,7 @@ for (const [src, dst] of copies) {
   fs.mkdirSync(path.dirname(absDst), { recursive: true });
   fs.copyFileSync(absSrc, absDst);
 }
-// Verify unpacked MV3 extension completeness
+// Verify unpacked MV3 extension and Studio UI completeness
 const builtManifest = JSON.parse(
   fs.readFileSync(path.join(distRoot, 'extension/manifest.json'), 'utf8')
 );
@@ -106,4 +107,10 @@ for (const iconPath of Object.values(builtManifest.icons || {})) {
     throw new Error(`Missing unpacked extension icon: ${absIcon}`);
   }
 }
-console.log(`Copied ${copies.length} static app assets into web/dist/ (MV3 unpacked verified)`);
+for (const studioAsset of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css']) {
+  const absStudio = path.join(distRoot, 'studio-ui', studioAsset);
+  if (!fs.existsSync(absStudio)) {
+    throw new Error(`Missing Studio UI dist asset: ${absStudio}`);
+  }
+}
+console.log(`Copied ${copies.length} static app assets into web/dist/ (MV3 & Studio UI verified)`);

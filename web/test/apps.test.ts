@@ -16,7 +16,15 @@ import {
   parseFrameMessage,
 } from '../apps/widget/src/index.ts';
 import { formatWysiwysSummaryFields, generatePkcePair } from '../apps/auth-page/src/index.ts';
-import { STUDIO_WORKSPACES, nextWorkspaceTabForKey } from '../apps/studio-ui/src/index.ts';
+import {
+  STUDIO_WORKSPACES,
+  nextWorkspaceTabForKey,
+  normalizeApprovalViewModel,
+  normalizeExplainDiagnosis,
+  normalizeMetrics,
+  normalizeSessionRecord,
+  normalizeStudioConfig,
+} from '../apps/studio-ui/src/index.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(__dirname, '..');
@@ -244,8 +252,28 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   const studioHtml = fs.readFileSync(path.join(webRoot, 'apps/studio-ui/index.html'), 'utf8');
   assert.ok(studioHtml.includes("default-src 'self'"));
   assert.ok(studioHtml.includes("script-src 'self'"));
+  assert.ok(studioHtml.includes("style-src 'self'"));
+  assert.ok(studioHtml.includes("connect-src 'self' http://127.0.0.1:* http://localhost:*"));
   assert.ok(studioHtml.includes("object-src 'none'"));
-  assert.ok(studioHtml.includes("frame-ancestors 'none'"));
+  assert.ok(!studioHtml.includes('frame-ancestors'), 'frame-ancestors must be HTTP header only to avoid meta CSP console errors');
+  assert.ok(!studioHtml.includes('<style'), 'studio-ui HTML must not contain inline <style> tags');
+  assert.ok(studioHtml.includes('id="wingwalk-studio-root"'));
+  assert.ok(studioHtml.includes('href="tokens.css"'));
+  assert.ok(studioHtml.includes('href="studio-ui.css"'));
+  assert.ok(!studioHtml.includes('41900'));
+
+  const studioCss = fs.readFileSync(path.join(webRoot, 'apps/studio-ui/studio-ui.css'), 'utf8');
+  assert.ok(studioCss.includes('@media (max-width: 640px)'), 'studio-ui.css must define mobile responsive rules');
+  assert.ok(studioCss.includes('min-height: 44px'), 'mobile touch targets must be >= 44px');
+  assert.ok(studioCss.includes('overflow-x: hidden'), 'must prevent horizontal overflow');
+
+  const distStudioDir = path.join(webRoot, 'dist/studio-ui');
+  if (fs.existsSync(distStudioDir)) {
+    for (const f of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css']) {
+      assert.equal(fs.existsSync(path.join(distStudioDir, f)), true, `missing dist/studio-ui/${f}`);
+    }
+  }
+
   assert.deepEqual(
     STUDIO_WORKSPACES.map((w) => w.id),
     ['cockpit', 'threads_diff', 'project_guardrails']
@@ -254,4 +282,90 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   assert.equal(nextWorkspaceTabForKey('cockpit', 'ArrowLeft'), 'project_guardrails');
   assert.equal(nextWorkspaceTabForKey('threads_diff', 'Home'), 'cockpit');
   assert.equal(nextWorkspaceTabForKey('cockpit', 'End'), 'project_guardrails');
+});
+
+test('studio-ui normalizers validate loopback studio-config.json and decode snake_case + camelCase bridge payloads', () => {
+  const cfg = normalizeStudioConfig({
+    bridgeUrl: 'http://127.0.0.1:54321/',
+    authUrl: 'http://127.0.0.1:54322/auth',
+    mode: 'sim',
+    workspace: '/tmp/sample-repo',
+    protocolVersion: 2,
+  });
+  assert.equal(cfg.bridgeUrl, 'http://127.0.0.1:54321');
+  assert.equal(cfg.mode, 'sim');
+  assert.equal(cfg.protocolVersion, 2);
+  assert.throws(
+    () => normalizeStudioConfig({ bridgeUrl: 'https://evil.example:443' }),
+    /localhost|127\.0\.0\.1/i
+  );
+
+  const diag = normalizeExplainDiagnosis({
+    diagnosis: {
+      headline: 'Unit mismatch',
+      what_happened: 'Feet multiplied twice',
+      seat_notes: [{ office: 'Physicist', seat_id: 's1', summary: 'Found factor 3.28', elapsed_ms: 12 }],
+      murderboard_blocked: true,
+      murderboard_objections: [
+        {
+          office: 'Jurist',
+          seat_id: 's2',
+          severity: 'blocker',
+          verdict: 'kill',
+          summary: 'Missing unit test',
+          counterexample: 'altitude=-500',
+        },
+      ],
+      questions_for_user: ['Keep SI internally?'],
+    },
+  });
+  assert.ok(diag);
+  assert.equal(diag.headline, 'Unit mismatch');
+  assert.equal(diag.seatNotes.length, 1);
+  assert.equal(diag.murderboardBlocked, true);
+  assert.equal(diag.murderboardObjections[0]?.counterexample, 'altitude=-500');
+  assert.equal(diag.questionForUser, 'Keep SI internally?');
+
+  const vm = normalizeApprovalViewModel({
+    protocol_version: 2,
+    session_id: 'studio:1',
+    canonical_id: 'studio:1',
+    required_gate: 'live_promote',
+    risk_tier: 't2_high_impact',
+    auth_tier: 'hardware_key_strict',
+    patch_sha256: 'abc123',
+    headline: 'Fix unit conversion',
+    workspace_path: '/tmp/sample-repo',
+    files: [{ path: 'src/alt.rs', added_lines: 1, removed_lines: 1, touches_sensitive_surface: false }],
+    risk_flags: [{ kind: 'test_modification', severity: 'warn', summary: 'Modifies test' }],
+    diff_text: '--- a/src/alt.rs\n+++ b/src/alt.rs\n@@ -1 +1 @@\n-bad\n+good',
+  });
+  assert.ok(vm);
+  assert.equal(vm.riskTier, 't2_high_impact');
+  assert.equal(vm.files[0]?.addedLines, 1);
+
+  const rec = normalizeSessionRecord({
+    session_id: 'studio:1',
+    explain: { Diagnosed: { headline: 'Fix unit conversion', summary: 'Double scaling' } },
+    repair: { AwaitingApproval: { approval_vm: vm, staged: { patch_sha256: 'abc123' } } },
+  });
+  assert.ok(rec);
+  assert.equal(rec.canonicalId, 'studio:1');
+  assert.equal(rec.repair?.phase, 'AWAITING_DIFF_APPROVAL');
+  assert.equal(rec.listItem.riskTier, 't2_high_impact');
+
+  const metrics = normalizeMetrics({
+    uptime_secs: 42,
+    active_sessions: 2,
+    sse_clients: 1,
+    api_requests_total: 17,
+    errors_total: 0,
+    active_profile: 'demo',
+    watch_live: true,
+    mic_live: false,
+    frame_telemetry: { frames_published: 120, dropped_frames: 0 },
+  });
+  assert.equal(metrics.uptimeSecs, 42);
+  assert.equal(metrics.apiRequestsTotal, 17);
+  assert.equal(metrics.frameTelemetry, '120 frames (0 dropped)');
 });

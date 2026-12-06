@@ -19,6 +19,7 @@ wgpu = "24"
 wingwalk-auth = { path = "../wingwalk-auth" }
 wingwalk-bridge = { path = "../wingwalk-bridge" }
 wingwalk-core = { path = "../wingwalk-core" }
+wingwalk-council = { path = "../wingwalk-council" }
 wingwalk-egui = { path = "../wingwalk-egui" }
 wingwalk-gpu = { path = "../wingwalk-gpu" }
 wingwalk-media = { path = "../wingwalk-media" }

@@ -3399,9 +3399,15 @@ dependencies = [
 name = "wingwalk-app"
 version = "0.2.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "wingwalk-auth",
+ "wingwalk-bridge",
  "wingwalk-core",
+ "wingwalk-platform",
+ "wingwalk-protocol",
  "wingwalk-repair",
  "wingwalk-sandbox",
  "wingwalk-studio",
@@ -3450,6 +3456,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "wingwalk-app",
  "wingwalk-auth",
  "wingwalk-bridge",
  "wingwalk-core",
@@ -3593,6 +3600,7 @@ dependencies = [
  "wingwalk-auth",
  "wingwalk-bridge",
  "wingwalk-core",
+ "wingwalk-council",
  "wingwalk-egui",
  "wingwalk-gpu",
  "wingwalk-media",

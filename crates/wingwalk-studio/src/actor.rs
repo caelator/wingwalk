@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Single-owner async [`StudioActor`], non-blocking [`StudioActorHandle`], and
+//! Single-owner async [`StudioActor`], non-blocking [`StudioActorHandle`],
+//! live [`wingwalk_council::DeliberationEngine`] integration (`--sim` / `--live`), and
 //! [`StudioBridgeService`] implementing [`wingwalk_bridge::BridgeService`].
 
 use crate::error::{Result, StudioError};
 use crate::state::{ProjectProfile, StudioSnapshot, StudioTab};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -18,19 +20,105 @@ use wingwalk_bridge::{
 };
 use wingwalk_core::crypto::{random_hex, sha256_hex};
 use wingwalk_core::{Clock, SessionClock};
-use wingwalk_egui::{SafetyChromeState, WatchSensorState};
+use wingwalk_council::{
+    CalloutSubjectInput, CliAdapter, CliDiscovery, CliModelBackend, DeliberationControl,
+    DeliberationEngine, DeliberationOutput, Diagnosis, ExplainRequest, MockModelBackend, SeatSpec,
+};
+use wingwalk_egui::{ExecutionMode, SafetyChromeState, WatchSensorState};
 use wingwalk_media::FrameSlot;
 use wingwalk_platform::SupervisedChild;
 use wingwalk_protocol::{
-    ApprovalGateKind, ApprovalViewModel, AuthTier, CanonicalProblemId, RiskTier, WatchEventKind,
+    ApprovalGateKind, ApprovalViewModel, AuthTier, CanonicalProblemId, DeliberationMode, RiskTier,
+    RoutingMode, WatchEventKind,
 };
 use wingwalk_repair::{
     BackupManifest, FinalizeStagingInput, PatchDiffBundle, RepairPolicy, RepairState,
     RunGeneration, SessionSnapshot, StagingLease, UndoOutcome, WorkspaceActor,
 };
+use wingwalk_sandbox::SandboxContext;
 use wingwalk_tokens::ThemeKind;
 use wingwalk_transports::{HostKeyPolicy, ReconnectPolicy, SshMuxConfig, SshMuxTransport};
-use wingwalk_watch::{HybridProblemCanonicalizer, ProblemInput, WatchCausalGraph};
+use wingwalk_watch::{
+    HybridProblemCanonicalizer, ProblemInput, WatchCausalGraph, detect_causal_anomalies,
+};
+
+/// Council execution mode selected by `--sim` or `--live`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilRunMode {
+    #[default]
+    Sim,
+    Live,
+}
+
+impl CouncilRunMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sim => "sim",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// Live or simulated council engine executed asynchronously outside the [`StudioActor`] loop.
+enum StudioCouncilEngine {
+    Sim(DeliberationEngine<MockModelBackend>),
+    Live(DeliberationEngine<CliModelBackend>),
+}
+
+impl StudioCouncilEngine {
+    fn new(mode: CouncilRunMode, clock: Arc<dyn Clock>) -> (Self, CouncilRunMode) {
+        if mode == CouncilRunMode::Live {
+            let real_home = wingwalk_sandbox::home_dir();
+            let discovery = CliDiscovery::detect(real_home.as_deref());
+            let seats = default_live_seats(&discovery);
+            if !seats.is_empty() {
+                let sandbox_ctx = SandboxContext::new().with_real_home(real_home);
+                let backend = Arc::new(CliModelBackend::new(discovery, seats, sandbox_ctx));
+                let engine = DeliberationEngine::new(backend).with_clock(clock);
+                return (Self::Live(engine), CouncilRunMode::Live);
+            }
+        }
+        let backend = Arc::new(MockModelBackend::default());
+        let engine = DeliberationEngine::new(backend).with_clock(clock);
+        (Self::Sim(engine), CouncilRunMode::Sim)
+    }
+
+    async fn explain(
+        &self,
+        req: ExplainRequest,
+        ctrl: DeliberationControl,
+    ) -> wingwalk_council::Result<DeliberationOutput> {
+        match self {
+            Self::Sim(e) => e.explain(req, ctrl).await,
+            Self::Live(e) => e.explain(req, ctrl).await,
+        }
+    }
+}
+
+fn default_live_seats(discovery: &CliDiscovery) -> Vec<SeatSpec> {
+    let candidates = [
+        ("claude", "anthropic", CliAdapter::Claude),
+        ("codex", "openai", CliAdapter::Codex),
+        ("gemini", "google", CliAdapter::Gemini),
+        ("agy", "antigravity", CliAdapter::Agy),
+    ];
+    candidates
+        .into_iter()
+        .filter(|(_, _, adapter)| discovery.binary_for(adapter).is_some())
+        .map(|(id, vendor, adapter)| SeatSpec {
+            id: id.to_owned(),
+            vendor: vendor.to_owned(),
+            adapter,
+            model: None,
+            detected_model: None,
+            effort: None,
+            timeout_secs: 90,
+            enabled: true,
+        })
+        .collect()
+}
 
 /// Stored binary media blob accepted via `/api/media/upload`.
 #[derive(Clone, Debug)]
@@ -38,6 +126,16 @@ pub struct StoredMediaItem {
     pub meta: MediaUploadResult,
     pub filename: Option<String>,
     pub bytes: Vec<u8>,
+}
+
+/// Prepared deliberation context returned by `BeginExplain` so `DeliberationEngine::explain`
+/// executes concurrently without blocking the single-owner [`StudioActor`] loop.
+struct PreparedExplain {
+    cid: CanonicalProblemId,
+    generation: RunGeneration,
+    cancel_rx: watch::Receiver<bool>,
+    workspace_root: PathBuf,
+    request: ExplainRequest,
 }
 
 /// Single-owner Studio state machine owning the active project's [`WorkspaceActor`],
@@ -48,25 +146,40 @@ pub struct StudioActor {
     workspace: WorkspaceActor,
     canonicalizer: HybridProblemCanonicalizer,
     clock: Arc<dyn Clock>,
+    council_mode: CouncilRunMode,
     active_tab: StudioTab,
     theme: ThemeKind,
     safety: SafetyChromeState,
     watch_sensors: WatchSensorState,
     watch_graph: Option<WatchCausalGraph>,
+    last_watch_anomalies: Vec<Value>,
     frame_slot: Arc<FrameSlot>,
     helper_browser: Option<SupervisedChild>,
     ssh_transport: Option<SshMuxTransport>,
     media_store: BTreeMap<String, StoredMediaItem>,
+    diagnoses: BTreeMap<String, Diagnosis>,
     deleted_sessions: BTreeMap<String, bool>,
     profile_switch_count: u64,
 }
 
 impl StudioActor {
-    /// Initializes a [`StudioActor`] for `initial_profile` with an injected [`Clock`].
+    /// Initializes a [`StudioActor`] in [`CouncilRunMode::Sim`] for `initial_profile`.
     pub fn new(initial_profile: ProjectProfile, clock: Arc<dyn Clock>) -> Result<Self> {
+        Self::with_council_mode(initial_profile, clock, CouncilRunMode::Sim)
+    }
+
+    /// Initializes a [`StudioActor`] with an explicit [`CouncilRunMode`].
+    pub fn with_council_mode(
+        initial_profile: ProjectProfile,
+        clock: Arc<dyn Clock>,
+        council_mode: CouncilRunMode,
+    ) -> Result<Self> {
         let policy = repair_policy_from_profile(&initial_profile);
         let workspace = WorkspaceActor::new(policy, &initial_profile.journal_dir, clock.clone())?;
-        let safety = initial_profile.safety_chrome();
+        let mut safety = initial_profile.safety_chrome();
+        if council_mode == CouncilRunMode::Sim {
+            safety.execution_mode = ExecutionMode::Sim;
+        }
         let ssh_transport = build_ssh_transport_for_profile(&initial_profile);
         let frame_slot = Arc::new(FrameSlot::new(format!("studio:{}", initial_profile.id)));
 
@@ -75,15 +188,18 @@ impl StudioActor {
             workspace,
             canonicalizer: HybridProblemCanonicalizer::new(),
             clock,
+            council_mode,
             active_tab: StudioTab::Cockpit,
             theme: ThemeKind::Dark,
             safety,
             watch_sensors: WatchSensorState::default(),
             watch_graph: None,
+            last_watch_anomalies: Vec::new(),
             frame_slot,
             helper_browser: None,
             ssh_transport,
             media_store: BTreeMap::new(),
+            diagnoses: BTreeMap::new(),
             deleted_sessions: BTreeMap::new(),
             profile_switch_count: 0,
         })
@@ -124,7 +240,6 @@ impl StudioActor {
             graph.finalize();
         }
         self.watch_sensors = WatchSensorState::default();
-        // Dropping `SupervisedChild` cleanly terminates & reaps the helper process.
         self.helper_browser = None;
     }
 
@@ -136,7 +251,10 @@ impl StudioActor {
 
         let policy = repair_policy_from_profile(&next);
         let next_workspace = WorkspaceActor::new(policy, &next.journal_dir, self.clock.clone())?;
-        let next_safety = next.safety_chrome();
+        let mut next_safety = next.safety_chrome();
+        if self.council_mode == CouncilRunMode::Sim {
+            next_safety.execution_mode = ExecutionMode::Sim;
+        }
         let next_ssh = build_ssh_transport_for_profile(&next);
 
         self.profile = next;
@@ -144,7 +262,9 @@ impl StudioActor {
         self.safety = next_safety;
         self.ssh_transport = next_ssh;
         self.media_store.clear();
+        self.diagnoses.clear();
         self.deleted_sessions.clear();
+        self.last_watch_anomalies.clear();
         self.profile_switch_count = self.profile_switch_count.saturating_add(1);
         Ok(self.snapshot())
     }
@@ -160,6 +280,7 @@ impl StudioActor {
             sc,
         )?;
         self.watch_graph = Some(graph);
+        self.last_watch_anomalies.clear();
         self.watch_sensors.watch_live = true;
         self.watch_sensors.mic_live = enable_mic;
         self.watch_sensors.mic_muted = false;
@@ -185,7 +306,6 @@ impl StudioActor {
     /// Launches an out-of-process `wingwalk-helper browser` child supervised by [`SupervisedChild`]
     /// so untrusted target web sites never load inside the privileged Studio shell.
     pub fn spawn_helper_browser(&mut self, command: Command) -> Result<()> {
-        // Reap any previously running helper browser first.
         self.helper_browser = None;
         let child = SupervisedChild::spawn(command)?;
         self.helper_browser = Some(child);
@@ -217,7 +337,11 @@ impl StudioActor {
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or("Studio Problem");
-        let prompt = body.get("userPrompt").and_then(Value::as_str).unwrap_or("");
+        let prompt = body
+            .get("userPrompt")
+            .or_else(|| body.get("description"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let input = ProblemInput {
             surface: self.safety.surface_kind,
             element_id: body
@@ -233,7 +357,11 @@ impl StudioActor {
                 .to_owned(),
             current_value: String::new(),
             ui_hint: prompt.to_owned(),
-            route_or_url: body.get("route").and_then(Value::as_str).map(str::to_owned),
+            route_or_url: body
+                .get("route")
+                .or_else(|| body.get("targetUrl"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             target_selector: body
                 .get("selector")
                 .and_then(Value::as_str)
@@ -248,6 +376,45 @@ impl StudioActor {
             is_warning_or_error: true,
         };
         Ok(self.canonicalizer.canonicalize(&input, &[]).canonical_id)
+    }
+
+    fn studio_state_json(&self, mutations_enabled: bool) -> Value {
+        let snap = self.snapshot();
+        let policy = self.workspace.policy();
+        json!({
+            "activeProfileId": snap.active_profile_id,
+            "activeProfileName": snap.active_profile_name,
+            "workspaceRoot": self.profile.workspace_root.display().to_string(),
+            "activeTab": snap.active_tab,
+            "theme": format!("{:?}", snap.theme).to_ascii_lowercase(),
+            "mode": self.council_mode.as_str(),
+            "safety": {
+                "targetLabel": snap.safety.target_label,
+                "surfaceKind": snap.safety.surface_kind.as_str(),
+                "executionMode": snap.safety.execution_mode.badge_label(),
+                "remoteHost": snap.safety.remote_host,
+            },
+            "watchSensors": {
+                "micLive": snap.watch_sensors.mic_live,
+                "micMuted": snap.watch_sensors.mic_muted,
+                "watchLive": snap.watch_sensors.watch_live,
+                "elapsedSecs": snap.watch_sensors.elapsed_secs,
+                "framesCaptured": snap.watch_sensors.frames_captured,
+            },
+            "watchAnomalies": self.last_watch_anomalies,
+            "guardrails": {
+                "autoTestInWorktree": policy.auto_test_in_worktree,
+                "isolatedWorktree": policy.isolated_worktree,
+                "requireDiffApproval": policy.require_diff_approval,
+                "requireSignedHead": policy.require_signed_head,
+                "allowedExtensions": policy.allowed_extensions,
+                "mutationsEnabled": mutations_enabled,
+            },
+            "repoIdentity": snap.repo_identity,
+            "sessionsCount": snap.sessions.len(),
+            "profileSwitchCount": snap.profile_switch_count,
+            "helperBrowserRunning": snap.helper_browser_running,
+        })
     }
 }
 
@@ -329,6 +496,32 @@ enum StudioCmd {
         ctx: RequestContext,
         reply: oneshot::Sender<Value>,
     },
+    BridgeMetrics {
+        reply: oneshot::Sender<Value>,
+    },
+    BridgeStudioState {
+        mutations_enabled: bool,
+        reply: oneshot::Sender<Value>,
+    },
+    BridgeSwitchProfile {
+        body: Value,
+        mutations_enabled: bool,
+        reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+    },
+    BridgeWatchStart {
+        body: Value,
+        reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+    },
+    BridgeWatchEvent {
+        body: Value,
+        reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+    },
+    BridgeWatchStop {
+        reply: oneshot::Sender<Value>,
+    },
+    BridgeWatchPanicDiscard {
+        reply: oneshot::Sender<Value>,
+    },
     BridgeListSessions {
         reply: oneshot::Sender<Value>,
     },
@@ -340,9 +533,22 @@ enum StudioCmd {
         canonical_id: String,
         reply: oneshot::Sender<Value>,
     },
-    BridgeExplain {
+    BridgeBeginExplain {
         body: Value,
-        reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+        reply: oneshot::Sender<std::result::Result<PreparedExplain, BridgeError>>,
+    },
+    BridgeFinishExplain {
+        cid: CanonicalProblemId,
+        generation: RunGeneration,
+        diagnosis: Box<Diagnosis>,
+        trace_id: String,
+        reply: oneshot::Sender<Value>,
+    },
+    BridgeFailExplain {
+        cid: CanonicalProblemId,
+        generation: RunGeneration,
+        error: String,
+        reply: oneshot::Sender<()>,
     },
     BridgeStageRepair {
         body: Value,
@@ -387,12 +593,22 @@ pub struct StudioActorHandle {
     tx: mpsc::Sender<StudioCmd>,
     snapshot_rx: watch::Receiver<StudioSnapshot>,
     frame_slot: Arc<FrameSlot>,
+    council: Arc<StudioCouncilEngine>,
+    effective_mode: CouncilRunMode,
 }
 
 impl StudioActorHandle {
     /// Spawns `actor` onto `handle` without touching or entering the caller's thread runtime.
     #[must_use]
     pub fn spawn(mut actor: StudioActor, handle: &tokio::runtime::Handle) -> Self {
+        let (council_engine, effective_mode) =
+            StudioCouncilEngine::new(actor.council_mode, actor.clock.clone());
+        actor.council_mode = effective_mode;
+        if effective_mode == CouncilRunMode::Sim {
+            actor.safety.execution_mode = ExecutionMode::Sim;
+        }
+        let council = Arc::new(council_engine);
+
         let initial_snap = actor.snapshot();
         let frame_slot = actor.frame_slot();
         let (snapshot_tx, snapshot_rx) = watch::channel(initial_snap);
@@ -474,10 +690,84 @@ impl StudioActorHandle {
                             "profile": snap.active_profile_name,
                             "site": ctx.site.unwrap_or_else(|| snap.active_profile_id.clone()),
                             "siteAllowed": true,
+                            "mode": actor.council_mode.as_str(),
                             "mutationsEnabled": ctx.mutations_enabled,
                             "repo": snap.repo_identity,
                             "watchLive": snap.watch_sensors.watch_live,
                             "micLive": snap.watch_sensors.mic_live,
+                        }));
+                    }
+                    StudioCmd::BridgeMetrics { reply } => {
+                        let snap = actor.snapshot();
+                        let _ = reply.send(json!({
+                            "active_sessions": snap.sessions.len(),
+                            "active_profile": snap.active_profile_name,
+                            "workspace": actor.profile.workspace_root.display().to_string(),
+                            "mode": actor.council_mode.as_str(),
+                            "watch_live": snap.watch_sensors.watch_live,
+                            "mic_live": snap.watch_sensors.mic_live,
+                            "profile_switch_count": snap.profile_switch_count,
+                            "frame_telemetry": {
+                                "width": snap.frame_telemetry.width,
+                                "height": snap.frame_telemetry.height,
+                                "seq": snap.frame_telemetry.seq,
+                                "frames_received": snap.frame_telemetry.frames_received,
+                                "frames_dropped": snap.frame_telemetry.frames_dropped,
+                            },
+                        }));
+                    }
+                    StudioCmd::BridgeStudioState {
+                        mutations_enabled,
+                        reply,
+                    } => {
+                        let _ = reply.send(actor.studio_state_json(mutations_enabled));
+                    }
+                    StudioCmd::BridgeSwitchProfile {
+                        body,
+                        mutations_enabled,
+                        reply,
+                    } => {
+                        let res =
+                            handle_bridge_switch_profile(&mut actor, &body, mutations_enabled);
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(res);
+                    }
+                    StudioCmd::BridgeWatchStart { body, reply } => {
+                        let enable_mic = body
+                            .get("enableMic")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let res = actor
+                            .start_watch(enable_mic)
+                            .map(|watch_id| {
+                                json!({
+                                    "watchId": watch_id,
+                                    "watchLive": actor.watch_sensors.watch_live,
+                                    "micLive": actor.watch_sensors.mic_live,
+                                })
+                            })
+                            .map_err(|e| BridgeError::Internal(e.to_string()));
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(res);
+                    }
+                    StudioCmd::BridgeWatchEvent { body, reply } => {
+                        let res = handle_bridge_watch_event(&mut actor, &body);
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(res);
+                    }
+                    StudioCmd::BridgeWatchStop { reply } => {
+                        let val = handle_bridge_watch_stop(&mut actor);
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(val);
+                    }
+                    StudioCmd::BridgeWatchPanicDiscard { reply } => {
+                        actor.stop_all_sensors();
+                        actor.last_watch_anomalies.clear();
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(json!({
+                            "discarded": true,
+                            "watchLive": false,
+                            "micLive": false,
                         }));
                     }
                     StudioCmd::BridgeListSessions { reply } => {
@@ -486,7 +776,15 @@ impl StudioActorHandle {
                             .all_sessions()
                             .into_iter()
                             .filter(|s| !actor.deleted_sessions.contains_key(s.session_id.as_str()))
-                            .filter_map(|s| serde_json::to_value(s).ok())
+                            .filter_map(|s| {
+                                let mut v = serde_json::to_value(&s).ok()?;
+                                if let Some(diag) = actor.diagnoses.get(s.session_id.as_str())
+                                    && let Some(obj) = v.as_object_mut()
+                                {
+                                    obj.insert("diagnosis".into(), json!(diag));
+                                }
+                                Some(v)
+                            })
                             .collect();
                         let _ = reply.send(json!({ "sessions": sessions }));
                     }
@@ -497,9 +795,11 @@ impl StudioActorHandle {
                         let snap = CanonicalProblemId::parse(&canonical_id)
                             .ok()
                             .and_then(|cid| actor.workspace.session_snapshot(&cid));
+                        let diag = actor.diagnoses.get(&canonical_id).cloned();
                         let _ = reply.send(json!({
                             "canonicalId": canonical_id,
                             "session": snap,
+                            "diagnosis": diag,
                         }));
                     }
                     StudioCmd::BridgeDeleteSession {
@@ -507,43 +807,70 @@ impl StudioActorHandle {
                         reply,
                     } => {
                         actor.deleted_sessions.insert(canonical_id.clone(), true);
+                        actor.diagnoses.remove(&canonical_id);
                         let _ = reply.send(json!({
                             "deleted": true,
                             "canonicalId": canonical_id,
                         }));
                     }
-                    StudioCmd::BridgeExplain { body, reply } => {
-                        let res = match actor.canonicalize_explain_body(&body) {
-                            Ok(cid) => {
-                                let (gen_tok, _rx) = actor.workspace.start_explain(&cid);
-                                let headline = body
-                                    .get("title")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Diagnosis")
-                                    .to_owned();
-                                let summary = body
-                                    .get("userPrompt")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Diagnosed by StudioActor")
-                                    .to_owned();
-                                let _ = actor.workspace.complete_explain(
-                                    &cid,
-                                    gen_tok,
-                                    headline,
-                                    summary,
-                                    false,
-                                    Vec::new(),
-                                );
-                                let _ = snapshot_tx.send(actor.snapshot());
-                                Ok(json!({
-                                    "canonicalId": cid.as_str(),
-                                    "generation": gen_tok.0,
-                                    "status": "diagnosed",
-                                }))
-                            }
-                            Err(e) => Err(BridgeError::BadRequest(e.to_string())),
-                        };
+                    StudioCmd::BridgeBeginExplain { body, reply } => {
+                        let res = prepare_bridge_explain(&mut actor, &body);
+                        let _ = snapshot_tx.send(actor.snapshot());
                         let _ = reply.send(res);
+                    }
+                    StudioCmd::BridgeFinishExplain {
+                        cid,
+                        generation,
+                        diagnosis,
+                        trace_id,
+                        reply,
+                    } => {
+                        let questions: Vec<String> =
+                            if !diagnosis.question_for_user.trim().is_empty() {
+                                vec![diagnosis.question_for_user.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                        let _ = actor.workspace.complete_explain(
+                            &cid,
+                            generation,
+                            diagnosis.headline.clone(),
+                            diagnosis.what_happened.clone(),
+                            diagnosis.murderboard_blocked,
+                            diagnosis.murderboard_objections.clone(),
+                        );
+                        actor
+                            .diagnoses
+                            .insert(cid.as_str().to_owned(), (*diagnosis).clone());
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(json!({
+                            "canonicalId": cid.as_str(),
+                            "generation": generation.0,
+                            "status": "diagnosed",
+                            "mode": actor.council_mode.as_str(),
+                            "traceId": trace_id,
+                            "headline": diagnosis.headline,
+                            "whatHappened": diagnosis.what_happened,
+                            "canFix": diagnosis.can_fix,
+                            "fixTitle": diagnosis.fix_title,
+                            "fixPlan": diagnosis.fix_plan,
+                            "seatNotes": diagnosis.seat_notes,
+                            "murderboardBlocked": diagnosis.murderboard_blocked,
+                            "murderboardObjections": diagnosis.murderboard_objections,
+                            "questionsForUser": questions,
+                            "modelsUsed": diagnosis.models_used,
+                            "diagnosis": diagnosis,
+                        }));
+                    }
+                    StudioCmd::BridgeFailExplain {
+                        cid,
+                        generation,
+                        error,
+                        reply,
+                    } => {
+                        let _ = actor.workspace.fail_explain(&cid, generation, error);
+                        let _ = snapshot_tx.send(actor.snapshot());
+                        let _ = reply.send(());
                     }
                     StudioCmd::BridgeStageRepair { body, reply } => {
                         let res = handle_bridge_stage_repair(&mut actor, &body);
@@ -620,7 +947,15 @@ impl StudioActorHandle {
             tx,
             snapshot_rx,
             frame_slot,
+            council,
+            effective_mode,
         }
+    }
+
+    /// Returns the effective council mode (`Sim` or `Live`).
+    #[must_use]
+    pub const fn council_mode(&self) -> CouncilRunMode {
+        self.effective_mode
     }
 
     /// Reads the latest [`StudioSnapshot`] in O(1) with ZERO blocking on the UI thread!
@@ -759,7 +1094,8 @@ impl StudioActorHandle {
     }
 }
 
-/// [`wingwalk_bridge::BridgeService`] implementation delegating cleanly to [`StudioActorHandle`].
+/// [`wingwalk_bridge::BridgeService`] implementation delegating cleanly to [`StudioActorHandle`]
+/// and executing real multi-seat deliberations through `wingwalk-council::DeliberationEngine`.
 #[derive(Clone)]
 pub struct StudioBridgeService {
     actor: StudioActorHandle,
@@ -775,6 +1111,130 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeHealth { ctx, reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
+    fn metrics<'a>(
+        &'a self,
+        _ctx: RequestContext,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeMetrics { reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
+    fn studio_state<'a>(
+        &'a self,
+        ctx: RequestContext,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeStudioState {
+                    mutations_enabled: ctx.mutations_enabled,
+                    reply,
+                })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
+    fn switch_studio_profile<'a>(
+        &'a self,
+        ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeSwitchProfile {
+                    body,
+                    mutations_enabled: ctx.mutations_enabled,
+                    reply,
+                })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
+        })
+    }
+
+    fn watch_start<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeWatchStart { body, reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
+        })
+    }
+
+    fn watch_event<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeWatchEvent { body, reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
+        })
+    }
+
+    fn watch_stop<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeWatchStop { reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
+    fn watch_panic_discard<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeWatchPanicDiscard { reply })
                 .await
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
             rx.await
@@ -844,14 +1304,59 @@ impl BridgeService for StudioBridgeService {
         body: Value,
     ) -> BoxFuture<'a, std::result::Result<Value, BridgeError>> {
         Box::pin(async move {
+            // Stage 1: Fast actor state prep (canonical ID + generation fence).
             let (reply, rx) = oneshot::channel();
             self.actor
                 .tx
-                .send(StudioCmd::BridgeExplain { body, reply })
+                .send(StudioCmd::BridgeBeginExplain { body, reply })
                 .await
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
-            rx.await
-                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
+            let prep = rx
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))??;
+
+            // Stage 2: Execute real multi-seat DeliberationEngine off-actor!
+            let ctrl = DeliberationControl {
+                cancel_rx: prep.cancel_rx,
+                workspace_root: Some(prep.workspace_root),
+                ..Default::default()
+            };
+            match self.actor.council.explain(prep.request, ctrl).await {
+                Ok(output) => {
+                    let (f_reply, f_rx) = oneshot::channel();
+                    self.actor
+                        .tx
+                        .send(StudioCmd::BridgeFinishExplain {
+                            cid: prep.cid,
+                            generation: prep.generation,
+                            diagnosis: Box::new(output.diagnosis),
+                            trace_id: output.trace.trace_id,
+                            reply: f_reply,
+                        })
+                        .await
+                        .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+                    f_rx.await
+                        .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+                }
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    let (f_reply, f_rx) = oneshot::channel();
+                    let _ = self
+                        .actor
+                        .tx
+                        .send(StudioCmd::BridgeFailExplain {
+                            cid: prep.cid,
+                            generation: prep.generation,
+                            error: err_msg.clone(),
+                            reply: f_reply,
+                        })
+                        .await;
+                    let _ = f_rx.await;
+                    Err(BridgeError::Internal(format!(
+                        "council deliberation failed: {err_msg}"
+                    )))
+                }
+            }
         })
     }
 
@@ -1002,6 +1507,267 @@ impl BridgeService for StudioBridgeService {
     }
 }
 
+fn prepare_bridge_explain(
+    actor: &mut StudioActor,
+    body: &Value,
+) -> std::result::Result<PreparedExplain, BridgeError> {
+    let cid = actor
+        .canonicalize_explain_body(body)
+        .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
+    let (generation, cancel_rx) = actor.workspace.start_explain(&cid);
+
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("Studio Problem")
+        .to_owned();
+    let user_prompt = body
+        .get("userPrompt")
+        .or_else(|| body.get("description"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let is_warn = body
+        .get("isWarningOrError")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let deliberation = match body
+        .get("deliberation")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("parallel") => DeliberationMode::Parallel,
+        Some("collaborate") => DeliberationMode::Collaborate,
+        _ => DeliberationMode::Murderboard,
+    };
+
+    let subject = CalloutSubjectInput {
+        element_id: body
+            .get("elementId")
+            .or_else(|| body.get("selector"))
+            .and_then(Value::as_str)
+            .unwrap_or("studio:cockpit")
+            .to_owned(),
+        title,
+        category: body
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("Studio")
+            .to_owned(),
+        current_value: body
+            .get("currentValue")
+            .or_else(|| body.get("targetUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        ui_hint: user_prompt.clone().unwrap_or_default(),
+        is_warning_or_error: is_warn,
+        visual: None,
+        watch: None,
+    };
+
+    let request = ExplainRequest {
+        subject,
+        routing: RoutingMode::CouncilAll,
+        deliberation,
+        user_prompt,
+        prior_turns: Vec::new(),
+        app_context: body.get("appContext").cloned().unwrap_or_else(
+            || json!({ "workspace": actor.profile.workspace_root.display().to_string() }),
+        ),
+        exclude_seat_id: None,
+        selected_seats: Vec::new(),
+        seat_count: None,
+        seat_models: BTreeMap::new(),
+        seat_efforts: BTreeMap::new(),
+        recent_events: Vec::new(),
+    };
+
+    Ok(PreparedExplain {
+        cid,
+        generation,
+        cancel_rx,
+        workspace_root: actor.profile.workspace_root.clone(),
+        request,
+    })
+}
+
+fn handle_bridge_switch_profile(
+    actor: &mut StudioActor,
+    body: &Value,
+    mutations_enabled: bool,
+) -> std::result::Result<Value, BridgeError> {
+    let raw_ws = body
+        .get("workspace")
+        .or_else(|| body.get("workspaceRoot"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| BridgeError::BadRequest("missing workspace path".into()))?;
+    let ws_path = PathBuf::from(raw_ws);
+    if !ws_path.is_dir() {
+        return Err(BridgeError::BadRequest(format!(
+            "workspace path is not an existing directory: {raw_ws}"
+        )));
+    }
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            ws_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Workspace")
+                .to_owned()
+        });
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            name.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        });
+
+    let next_journal = actor
+        .profile
+        .journal_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("journal-{id}"));
+    let next = ProjectProfile::local(id, name, ws_path, next_journal);
+    actor
+        .switch_profile(next)
+        .map_err(|e| BridgeError::Internal(e.to_string()))?;
+    Ok(actor.studio_state_json(mutations_enabled))
+}
+
+fn handle_bridge_watch_event(
+    actor: &mut StudioActor,
+    body: &Value,
+) -> std::result::Result<Value, BridgeError> {
+    if actor.watch_graph.is_none() {
+        actor
+            .start_watch(false)
+            .map_err(|e| BridgeError::Internal(e.to_string()))?;
+    }
+    let kind: WatchEventKind = if let Ok(parsed) = serde_json::from_value(body.clone()) {
+        parsed
+    } else {
+        match body.get("kind").and_then(Value::as_str).unwrap_or("scroll") {
+            "click" | "pointer_click" => WatchEventKind::PointerClick {
+                x: body.get("x").and_then(Value::as_f64).unwrap_or(100.0) as f32,
+                y: body.get("y").and_then(Value::as_f64).unwrap_or(100.0) as f32,
+                button: body
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .unwrap_or("left")
+                    .to_owned(),
+                target: body
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+            "console" | "console_log" => WatchEventKind::ConsoleLog {
+                level: body
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error")
+                    .to_owned(),
+                message: body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("console event")
+                    .to_owned(),
+            },
+            "network" | "network_request" => WatchEventKind::NetworkRequest {
+                method: body
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_owned(),
+                url: body
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/api/health")
+                    .to_owned(),
+                status: body.get("status").and_then(Value::as_u64).map(|v| v as u16),
+                duration_ms: body.get("durationMs").and_then(Value::as_u64),
+            },
+            "layout_shift" => WatchEventKind::LayoutShift {
+                score: body.get("score").and_then(Value::as_f64).unwrap_or(0.05) as f32,
+                selector: body
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            },
+            _ => WatchEventKind::Scroll {
+                dx: body.get("dx").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                dy: body.get("dy").and_then(Value::as_f64).unwrap_or(40.0) as f32,
+            },
+        }
+    };
+
+    let seq = actor.record_watch_event(kind).unwrap_or(0);
+    let anomalies: Vec<Value> = actor
+        .watch_graph
+        .as_ref()
+        .map(|g| {
+            detect_causal_anomalies(g)
+                .into_iter()
+                .filter_map(|a| serde_json::to_value(a.to_protocol()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    actor.last_watch_anomalies = anomalies.clone();
+
+    Ok(json!({
+        "seq": seq,
+        "framesCaptured": actor.watch_sensors.frames_captured,
+        "anomalies": anomalies,
+    }))
+}
+
+fn handle_bridge_watch_stop(actor: &mut StudioActor) -> Value {
+    let (anomalies, digest, events_count) = if let Some(mut graph) = actor.watch_graph.take() {
+        graph.finalize();
+        let raw_anomalies = detect_causal_anomalies(&graph);
+        let proto: Vec<Value> = raw_anomalies
+            .iter()
+            .filter_map(|a| serde_json::to_value(a.to_protocol()).ok())
+            .collect();
+        let digest = graph.render_salient_digest(&raw_anomalies, 4096);
+        let count = graph.nodes().len();
+        (proto, digest, count)
+    } else {
+        (Vec::new(), String::new(), 0)
+    };
+    actor.watch_sensors = WatchSensorState::default();
+    actor.last_watch_anomalies = anomalies.clone();
+
+    json!({
+        "stopped": true,
+        "watchLive": false,
+        "micLive": false,
+        "eventsCount": events_count,
+        "anomalies": anomalies,
+        "digest": digest,
+    })
+}
+
 fn parse_cid_from_body(body: &Value) -> std::result::Result<CanonicalProblemId, BridgeError> {
     let raw = body
         .get("canonicalId")
@@ -1021,7 +1787,7 @@ fn handle_bridge_stage_repair(
         .prepare_staging(&cid)
         .map_err(|e| BridgeError::Internal(e.to_string()))?;
 
-    // Optional inline file edits (used by bridge tests / deterministic scripted repairs).
+    // Optional inline file edits (used by Studio UI, burn-in harness, or deterministic scripted repairs).
     if let Some(edits) = body.get("edits").and_then(Value::as_object) {
         for (rel_path, content_val) in edits {
             let rel = std::path::Path::new(rel_path);
@@ -1040,7 +1806,20 @@ fn handle_bridge_stage_repair(
         }
     }
 
-    let (vm, _bundle) = actor
+    let cached_diag = actor.diagnoses.get(cid.as_str()).cloned();
+    let (murderboard_blocked, murderboard_objections, questions_for_user) = match cached_diag {
+        Some(ref d) => {
+            let qs = if !d.question_for_user.trim().is_empty() {
+                vec![d.question_for_user.clone()]
+            } else {
+                Vec::new()
+            };
+            (d.murderboard_blocked, d.murderboard_objections.clone(), qs)
+        }
+        None => (false, Vec::new(), Vec::new()),
+    };
+
+    let (vm, bundle) = actor
         .workspace
         .finalize_staging(
             &cid,
@@ -1049,15 +1828,21 @@ fn handle_bridge_stage_repair(
                 headline: body
                     .get("headline")
                     .and_then(Value::as_str)
-                    .unwrap_or("Staged repair patch")
-                    .to_owned(),
+                    .map(str::to_owned)
+                    .or_else(|| cached_diag.as_ref().map(|d| d.fix_title.clone()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Staged repair patch".to_owned()),
                 summary: body
                     .get("summary")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
+                    .map(str::to_owned)
+                    .or_else(|| cached_diag.as_ref().map(|d| d.fix_plan.clone()))
+                    .unwrap_or_default(),
                 auth_tier: AuthTier::HardwareKeyStrict,
                 gate_kind: ApprovalGateKind::LivePromote,
+                murderboard_blocked,
+                murderboard_objections,
+                questions_for_user,
                 ..Default::default()
             },
         )
@@ -1069,6 +1854,7 @@ fn handle_bridge_stage_repair(
         "generation": lease.generation.0,
         "patchSha256": vm.patch_sha256,
         "riskTier": vm.risk_tier,
+        "diffText": bundle.preview_diff,
         "approval": vm,
     }))
 }

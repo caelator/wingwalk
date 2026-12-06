@@ -124,4 +124,83 @@ pub trait BridgeService: Send + Sync + 'static {
         intent: ActionIntent,
         canonical_id: Option<String>,
     ) -> BoxFuture<'a, Result<ChallengeWysiwysContext>>;
+
+    /// Optional domain-level telemetry merged into `GET /api/metrics` and `GET /metrics`.
+    fn metrics<'a>(&'a self, _ctx: RequestContext) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async { Ok(serde_json::json!({})) })
+    }
+
+    /// Optional live Studio state snapshot (`GET /api/studio/state`).
+    fn studio_state<'a>(&'a self, _ctx: RequestContext) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "studio state endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional Studio profile switch (`POST /api/studio/profile`).
+    fn switch_studio_profile<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "studio profile endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional Watch Me session start (`POST /api/watch/start`).
+    fn watch_start<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "watch start endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional Watch Me event ingest (`POST /api/watch/event`).
+    fn watch_event<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "watch event endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional Watch Me session stop & anomaly review (`POST /api/watch/stop`).
+    fn watch_stop<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "watch stop endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
+
+    /// Optional Watch Me & microphone panic discard (`POST /api/watch/panic-discard`).
+    fn watch_panic_discard<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::error::BridgeError::NotFound(
+                "watch panic-discard endpoint not implemented by this backend".into(),
+            ))
+        })
+    }
 }

@@ -9,7 +9,11 @@ pub mod error;
 pub mod shell_host;
 pub mod state;
 
-pub use actor::{StoredMediaItem, StudioActor, StudioActorHandle, StudioBridgeService};
+pub use actor::{
+    CouncilRunMode, StoredMediaItem, StudioActor, StudioActorHandle, StudioBridgeService,
+};
 pub use error::{Result, StudioError};
-pub use shell_host::{STUDIO_STRICT_CSP, StudioShellConfig, StudioShellHost, ViewportBindingSpec};
+pub use shell_host::{
+    STUDIO_STRICT_CSP, StudioRuntimeConfig, StudioShellConfig, StudioShellHost, ViewportBindingSpec,
+};
 pub use state::{ProjectProfile, StudioSnapshot, StudioTab};

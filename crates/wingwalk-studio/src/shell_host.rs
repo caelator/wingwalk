@@ -12,6 +12,7 @@
 //! - Exposes [`ViewportBindingSpec`] connecting `wingwalk-media::FrameSlot` with `wingwalk-gpu`.
 
 use crate::error::{Result, StudioError};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use wingwalk_gpu::{GpuContext, NV12_COMPOSITOR_WGSL, RGBA_COMPOSITOR_WGSL};
 use wingwalk_media::{FrameSlot, SurfaceTelemetry};
+use wingwalk_protocol::PROTOCOL_VERSION;
 
 /// Strict CSP header enforced on every privileged Studio shell / auth-page response.
 pub const STUDIO_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
@@ -79,6 +81,36 @@ impl ViewportBindingSpec {
     }
 }
 
+/// Runtime discovery payload served at `GET /studio-config.json` by [`StudioShellHost`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StudioRuntimeConfig {
+    pub bridge_url: String,
+    pub auth_url: String,
+    pub mode: String,
+    pub webauthn_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_token: Option<String>,
+    pub workspace: String,
+    pub allow_mutations: bool,
+    pub protocol_version: u32,
+}
+
+impl Default for StudioRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            bridge_url: String::new(),
+            auth_url: String::new(),
+            mode: "sim".into(),
+            webauthn_mode: "strict".into(),
+            dev_token: None,
+            workspace: ".".into(),
+            allow_mutations: false,
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+}
+
 /// Configuration for [`StudioShellHost`].
 #[derive(Clone, Debug)]
 pub struct StudioShellConfig {
@@ -100,10 +132,36 @@ pub struct StudioShellHost {
 impl StudioShellHost {
     /// Starts the privileged Studio shell static asset host on a loopback address.
     pub async fn start(cfg: StudioShellConfig, frame_slot: Arc<FrameSlot>) -> Result<Self> {
+        Self::start_with_runtime_config(cfg, None, frame_slot).await
+    }
+
+    /// Starts the privileged Studio shell static asset host with an optional `/studio-config.json` payload.
+    pub async fn start_with_runtime_config(
+        cfg: StudioShellConfig,
+        runtime_config: Option<StudioRuntimeConfig>,
+        frame_slot: Arc<FrameSlot>,
+    ) -> Result<Self> {
         if !cfg.bind_addr.ip().is_loopback() {
             return Err(StudioError::Forbidden(format!(
                 "refusing non-loopback StudioShellHost bind address {}",
                 cfg.bind_addr
+            )));
+        }
+        let listener = TcpListener::bind(cfg.bind_addr).await?;
+        Self::start_with_listener(listener, cfg, runtime_config, frame_slot).await
+    }
+
+    /// Starts the privileged Studio shell static asset host on a pre-bound loopback [`TcpListener`].
+    pub async fn start_with_listener(
+        listener: TcpListener,
+        cfg: StudioShellConfig,
+        runtime_config: Option<StudioRuntimeConfig>,
+        frame_slot: Arc<FrameSlot>,
+    ) -> Result<Self> {
+        let addr = listener.local_addr()?;
+        if !addr.ip().is_loopback() {
+            return Err(StudioError::Forbidden(format!(
+                "refusing non-loopback StudioShellHost bind address {addr}"
             )));
         }
         let canon_studio = fs::canonicalize(&cfg.studio_ui_root)?;
@@ -117,13 +175,14 @@ impl StudioShellHost {
             Some(ref p) if p.is_dir() => Some(fs::canonicalize(p)?),
             _ => None,
         };
+        let config_json = runtime_config
+            .and_then(|c| serde_json::to_vec(&c).ok())
+            .map(Arc::new);
 
-        let listener = TcpListener::bind(cfg.bind_addr).await?;
-        let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = broadcast::channel(4);
         let viewport = ViewportBindingSpec::initialize(frame_slot);
 
-        let roots = Arc::new((canon_studio, canon_auth));
+        let roots = Arc::new((canon_studio, canon_auth, config_json));
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -133,7 +192,13 @@ impl StudioShellHost {
                             Ok((stream, _peer)) => {
                                 let roots_c = Arc::clone(&roots);
                                 tokio::spawn(async move {
-                                    let _ = serve_asset_connection(stream, &roots_c.0, roots_c.1.as_deref()).await;
+                                    let _ = serve_asset_connection(
+                                        stream,
+                                        &roots_c.0,
+                                        roots_c.1.as_deref(),
+                                        roots_c.2.as_deref(),
+                                    )
+                                    .await;
                                 });
                             }
                             Err(_) => break,
@@ -186,6 +251,7 @@ async fn serve_asset_connection(
     mut stream: TcpStream,
     studio_root: &Path,
     auth_root: Option<&Path>,
+    runtime_config_json: Option<&Vec<u8>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(&mut stream);
     let mut line_buf = Vec::new();
@@ -244,6 +310,28 @@ async fn serve_asset_connection(
     }
 
     let path_only = raw_target.split('?').next().unwrap_or("/");
+    if path_only == "/studio-config.json" {
+        return match runtime_config_json {
+            Some(bytes) => {
+                let body = if method == "HEAD" {
+                    &[][..]
+                } else {
+                    &bytes[..]
+                };
+                write_shell_response(out, 200, "OK", "application/json; charset=utf-8", body).await
+            }
+            None => {
+                write_shell_response(
+                    out,
+                    404,
+                    "Not Found",
+                    "application/json; charset=utf-8",
+                    br#"{"error":"studio-config not configured"}"#,
+                )
+                .await
+            }
+        };
+    }
     if path_only.contains("..")
         || path_only.contains('\\')
         || path_only.contains("%2e")
