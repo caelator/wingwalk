@@ -2,7 +2,7 @@
 
 //! Typed CLI parser & command executor for `wingwalk` (`L4`).
 //!
-//! Supported subcommands: `app`, `init`, `serve`, `key`, `security`, `nmh-install`, `migrate`, `clean`.
+//! Supported subcommands: `app`, `init`, `serve`, `key`, `security`, `nmh-install`, `migrate`, `clean`, `reconcile-deploy`.
 //! Legacy `hud` subcommand is explicitly retired and rejected.
 
 use std::fs;
@@ -136,6 +136,13 @@ pub enum CliCommand {
         workspace: Option<PathBuf>,
         dry_run: bool,
     },
+    ReconcileDeploy {
+        workspace: PathBuf,
+        journal_dir: PathBuf,
+        operation_id: String,
+        evidence: PathBuf,
+        artifact: PathBuf,
+    },
     Clean {
         workspace: PathBuf,
         journal_dir: PathBuf,
@@ -167,6 +174,7 @@ where
         "nmh-install" => parse_nmh_install(rest),
         "migrate" => parse_migrate(rest),
         "clean" => parse_clean(rest),
+        "reconcile-deploy" => parse_reconcile_deploy(rest),
         other => Err(CliError::Usage(format!(
             "unknown subcommand `{other}`\n\n{}",
             usage_text()
@@ -184,6 +192,7 @@ fn usage_text() -> String {
        security     Run clean-room audit (`audit`) or signed-HEAD check (`verify-head`)\n\
        nmh-install  Generate/install pinned Chrome Native Messaging Host manifests\n\
        migrate      Migrate legacy v1 config/keys or workspace `wingwalk.toml` to v2 (`--workspace`, `--config-dir`, `--dry-run`)\n\
+       reconcile-deploy  Retire one unresolved offline command with local evidence\n\
        clean        Garbage-collect dead-PID wingwalk worktrees and expired backups"
         .to_owned()
 }
@@ -446,6 +455,41 @@ fn parse_migrate(args: &[String]) -> Result<CliCommand> {
         config_dir_explicit,
         workspace,
         dry_run,
+    })
+}
+
+fn parse_reconcile_deploy(args: &[String]) -> Result<CliCommand> {
+    const USAGE: &str = "Usage: wingwalk reconcile-deploy --workspace <dir> --operation-id <id> --evidence <review.json> --artifact <file> [--journal-dir <dir>]\nPermanently retires an unresolved offline operation. See docs/reconcile-deploy.md.";
+    let mut flags = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "-h" | "--help" => return Err(CliError::Help(USAGE.into())),
+            "--workspace" | "--journal-dir" | "--operation-id" | "--evidence" | "--artifact" => {}
+            _ => return Err(CliError::Usage(USAGE.into())),
+        }
+        let value = next_val(args, &mut i, flag)?;
+        if value.is_empty() || value.starts_with("--") || flags.insert(flag, value).is_some() {
+            return Err(CliError::Usage(USAGE.into()));
+        }
+        i += 1;
+    }
+    let required = |name: &str| {
+        flags
+            .get(name)
+            .copied()
+            .ok_or_else(|| CliError::Usage(USAGE.into()))
+    };
+    Ok(CliCommand::ReconcileDeploy {
+        workspace: PathBuf::from(required("--workspace")?),
+        journal_dir: flags
+            .get("--journal-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_config_dir().join("journal")),
+        operation_id: required("--operation-id")?.to_owned(),
+        evidence: PathBuf::from(required("--evidence")?),
+        artifact: PathBuf::from(required("--artifact")?),
     })
 }
 
@@ -730,6 +774,19 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
             }
             Ok(sections.join("\n"))
         }
+        CliCommand::ReconcileDeploy {
+            workspace,
+            journal_dir,
+            operation_id,
+            evidence,
+            artifact,
+        } => Ok(wingwalk_studio::reconcile_deployment(
+            journal_dir,
+            workspace,
+            operation_id,
+            evidence,
+            artifact,
+        )?),
         CliCommand::Clean {
             workspace,
             journal_dir,
@@ -914,6 +971,7 @@ mod tests {
             "security",
             "nmh-install",
             "migrate",
+            "reconcile-deploy",
             "clean",
         ] {
             let err = parse_cli_args([sub, "--help"]).unwrap_err();
@@ -922,6 +980,28 @@ mod tests {
                 "`{sub} --help` must return CliError::Help (stdout, exit 0), got {err:?}"
             );
         }
+        let review = [
+            "reconcile-deploy",
+            "--workspace",
+            "/tmp/ws",
+            "--operation-id",
+            "operation-unknown",
+            "--evidence",
+            "review.json",
+            "--artifact",
+            "log",
+        ];
+        assert!(parse_cli_args(&review[..7]).is_err());
+        assert_eq!(
+            parse_cli_args(review).unwrap(),
+            CliCommand::ReconcileDeploy {
+                workspace: PathBuf::from("/tmp/ws"),
+                journal_dir: default_config_dir().join("journal"),
+                operation_id: "operation-unknown".into(),
+                evidence: "review.json".into(),
+                artifact: "log".into(),
+            }
+        );
         assert_eq!(
             parse_cli_args(["clean", "--workspace", "/tmp/ws", "--ttl-hours", "24"]).unwrap(),
             CliCommand::Clean {

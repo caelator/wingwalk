@@ -134,8 +134,7 @@ pub fn build_cli_args_stdin_first(
     let clean_model = model.and_then(sanitize_model_override);
     let model = clean_model.as_deref();
     let clamped_effort = clamp_effort_for_capabilities(effort, &caps);
-    let existing_images: Vec<&PathBuf> = staged_images.iter().filter(|p| p.is_file()).collect();
-    let image_dirs: BTreeSet<PathBuf> = existing_images
+    let image_dirs: BTreeSet<PathBuf> = staged_images
         .iter()
         .filter_map(|p| {
             p.parent()
@@ -177,7 +176,7 @@ pub fn build_cli_args_stdin_first(
                         .into_iter()
                         .map(OsString::from),
                     );
-                } else if !existing_images.is_empty() {
+                } else if !staged_images.is_empty() {
                     args.extend(
                         [
                             "--tools",
@@ -241,7 +240,7 @@ pub fn build_cli_args_stdin_first(
                 .into_iter()
                 .map(OsString::from),
             );
-            for img in &existing_images {
+            for img in staged_images {
                 args.push(OsString::from("-i"));
                 args.push(img.as_os_str().to_owned());
             }
@@ -266,6 +265,10 @@ pub fn build_cli_args_stdin_first(
                 .into_iter()
                 .map(OsString::from),
             );
+            for dir in &image_dirs {
+                args.push(OsString::from("--include-directories"));
+                args.push(dir.as_os_str().to_owned());
+            }
             if let Some(m) = model {
                 args.push(OsString::from("-m"));
                 args.push(OsString::from(m));
@@ -307,7 +310,7 @@ pub fn build_cli_args_stdin_first(
                 args.push(OsString::from("--workspace"));
                 args.push(ws.as_os_str().to_owned());
             }
-            for img in &existing_images {
+            for img in staged_images {
                 args.push(OsString::from("--image"));
                 args.push(img.as_os_str().to_owned());
             }
@@ -335,7 +338,7 @@ pub fn build_cli_args_stdin_first(
                 args.push(OsString::from("--cwd"));
                 args.push(ws.as_os_str().to_owned());
             }
-            for img in &existing_images {
+            for img in staged_images {
                 args.push(OsString::from("--attach"));
                 args.push(img.as_os_str().to_owned());
             }
@@ -455,6 +458,14 @@ impl ModelBackend for CliModelBackend {
                 )));
             }
             let caps = adapter_capabilities(&req.seat.adapter);
+            if !caps.supports_images(req.staged_images.len())
+                || req.staged_images.iter().any(|path| !path.is_file())
+            {
+                return Err(CouncilError::PolicyViolation(format!(
+                    "seat `{}` cannot receive all visual evidence",
+                    req.seat.id
+                )));
+            }
             if caps.auth_requirement == AuthRequirement::RequiresKeychainOptIn
                 && !self.allow_keychain_opt_in
             {

@@ -1781,3 +1781,221 @@ async fn approved_verification_is_mandatory_bound_to_the_lease_and_fails_closed(
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn undo_preserves_path_modes_for_deleted_identical_files_after_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    use wingwalk_repair::BackupState;
+    for interrupted in [false, true] {
+        let tmp = TempDir::new("restore-modes");
+        let root = tmp.path().join("journal");
+        let ws = tmp.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let inputs = [("secret.rs", 0o600), ("script.rs", 0o755)];
+        for (filename, mode) in inputs {
+            fs::write(ws.join(filename), b"identical\n").unwrap();
+            fs::set_permissions(ws.join(filename), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let clock = Arc::new(MockClock::new(1_000));
+        let open = || WorkspaceActor::new(RepairPolicy::new(&ws), &root, clock.clone()).unwrap();
+        let mut actor = open();
+        let sid = CanonicalProblemId::parse("prob:modes").unwrap();
+        let (lease, _cancel) = actor.prepare_staging(&sid).unwrap();
+        for (filename, _) in inputs {
+            fs::remove_file(lease.patch_root.join(filename)).unwrap();
+        }
+        let (vm, _) = actor
+            .finalize_staging(&sid, lease.generation, FinalizeStagingInput::default())
+            .unwrap();
+        let mut manifest = actor
+            .approve_and_promote(&sid, lease.generation, &vm.patch_sha256)
+            .unwrap();
+        assert_eq!(manifest.files[0].backup_blob, manifest.files[1].backup_blob);
+        assert!(inputs.iter().all(|(name, _)| !ws.join(name).exists()));
+        if interrupted {
+            manifest.state = BackupState::Reverting;
+            fs::write(
+                actor
+                    .journal()
+                    .backups_dir()
+                    .join(&manifest.backup_id)
+                    .join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        drop(actor);
+        let mut restarted = open();
+        if !interrupted {
+            assert!(matches!(
+                restarted.undo_repair(&sid, None, false).unwrap(),
+                UndoOutcome::Restored { .. }
+            ));
+        }
+        for (filename, mode) in inputs {
+            let path = ws.join(filename);
+            assert_eq!(fs::read(&path).unwrap(), b"identical\n");
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_checks_permission_edits_refuses_unsafe_metadata_and_restores_legacy_privately() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("mode-checks");
+    let ws = tmp.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let file = ws.join("app.rs");
+    fs::write(&file, "original").unwrap();
+    let journal =
+        JournalStore::open(tmp.path().join("journal"), Arc::new(MockClock::new(1_000))).unwrap();
+    let id = journal
+        .create_streaming_backup("prob:conflict", 2, &ws, &["app.rs".into()], "digest")
+        .unwrap()
+        .backup_id;
+    fs::write(&file, "edited").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    journal.record_applied_state(&id).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        journal.undo_backup(&id, false).unwrap(),
+        UndoOutcome::Conflict { .. }
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "edited");
+
+    fs::remove_file(&file).unwrap();
+    let mut manifest = journal.record_applied_state(&id).unwrap();
+    let path = journal.backups_dir().join(&id).join("manifest.json");
+    manifest.files[0].before_mode = Some(0o4755);
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(journal.undo_backup(&id, false).is_err());
+    assert!(!file.exists());
+    manifest.files[0].before_mode = None;
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(journal.undo_backup(&id, false).is_err());
+    assert!(!file.exists());
+    manifest.schema_version = 3;
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    journal.undo_backup(&id, false).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+}
+
+#[test]
+fn wal_replays_only_the_exact_pending_append_once_across_restart() {
+    let tmp = TempDir::new("wal-pending");
+    let root = tmp.path().join("journal");
+    let clock = Arc::new(MockClock::new(1_000));
+    let open = || JournalStore::open(&root, clock.clone());
+    let writer = open().unwrap();
+    let reject = WalEventKind::Rejected {
+        reason: "declined".into(),
+    };
+    writer.append_wal("prob:first", 1, reject.clone()).unwrap();
+    let wal = writer.wal_path();
+    let original = fs::read(&wal).unwrap();
+    writer.append_wal("prob:second", 2, reject).unwrap();
+    let committed = fs::read(&wal).unwrap();
+    let pending = &committed[original.len()..];
+    let intent = root.join(".wal.pending");
+    for cut in [0, 1, 9, pending.len() - 1, pending.len()] {
+        fs::write(&wal, &committed[..original.len() + cut]).unwrap();
+        fs::write(&intent, pending).unwrap();
+        let entries = open().unwrap().read_wal().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].session_id, "prob:second");
+        assert_eq!(fs::read(&wal).unwrap(), committed);
+        assert!(!intent.exists());
+        assert_eq!(open().unwrap().read_wal().unwrap().len(), 2);
+    }
+    fs::write(&intent, pending).unwrap();
+    let mismatch = [original.as_slice(), br#"{"seq":4,"#].concat();
+    fs::write(&wal, &mismatch).unwrap();
+    assert!(open().is_err());
+    assert_eq!(fs::read(&wal).unwrap(), mismatch);
+    assert_eq!(fs::read(&intent).unwrap(), pending);
+}
+
+#[test]
+fn wal_preserves_torn_legacy_evidence_and_recovers_each_workspace_under_lock() {
+    use wingwalk_repair::BackupState;
+    let tmp = TempDir::new("wal-legacy-tail");
+    let root = tmp.path().join("journal");
+    let ws = tmp.path().join("ws");
+    let other = tmp.path().join("other");
+    fs::create_dir(&ws).unwrap();
+    fs::create_dir(&other).unwrap();
+    let clock = Arc::new(MockClock::new(1_000));
+    let open = |path: &Path| WorkspaceActor::new(RepairPolicy::new(path), &root, clock.clone());
+    let actor = open(&ws).unwrap();
+    let file = ws.join("lib.rs");
+    fs::write(&file, "before").unwrap();
+    let journal = actor.journal();
+    let id = journal
+        .create_streaming_backup("prob:recovery", 7, &ws, &["lib.rs".into()], "digest")
+        .unwrap()
+        .backup_id;
+    fs::write(&file, "after").unwrap();
+    let mut manifest = journal.record_applied_state(&id).unwrap();
+    manifest.state = BackupState::Applying;
+    fs::write(
+        journal.backups_dir().join(&id).join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let path = journal.wal_path();
+    let prefix = fs::read(&path).unwrap();
+    let torn = [prefix.as_slice(), br#"{"seq":2,"#].concat();
+    fs::write(&path, &torn).unwrap();
+    drop(actor);
+
+    let outsider = open(&other).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), prefix);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after");
+    let evidence = root.join("wal.torn.ndjson");
+    assert_eq!(fs::read(&evidence).unwrap(), torn);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&evidence).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let restarted = open(&ws).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before");
+    assert_eq!(
+        restarted.journal().load_backup(&id).unwrap().state,
+        BackupState::Reverted
+    );
+    assert_eq!(
+        outsider
+            .journal()
+            .append_wal(
+                "prob:other",
+                1,
+                WalEventKind::Rejected {
+                    reason: "cancelled".into()
+                }
+            )
+            .unwrap()
+            .seq,
+        3
+    );
+    assert_eq!(fs::read(&evidence).unwrap(), torn);
+
+    let interior = [prefix.as_slice(), b"{\"seq\":2,\n{\"seq\":3,"].concat();
+    fs::write(&path, &interior).unwrap();
+    assert!(open(&ws).is_err());
+    assert_eq!(fs::read(path).unwrap(), interior);
+    assert_eq!(fs::read(evidence).unwrap(), torn);
+}

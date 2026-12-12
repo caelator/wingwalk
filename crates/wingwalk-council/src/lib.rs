@@ -44,6 +44,8 @@ pub use router::{
 
 #[cfg(test)]
 mod tests {
+    mod review_and_routing;
+
     use super::*;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;

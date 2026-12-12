@@ -30,11 +30,16 @@ impl Drop for ActiveDeployment {
     }
 }
 
-/// A create-new claim is the cross-process linearization point. A crash between
+/// A claim under the receipts lock serializes competing processes. A crash between
 /// claim and completion leaves an uncertain outcome and must not re-run the command.
 pub(crate) struct Operation {
     path: std::path::PathBuf,
     binding: String,
+}
+
+pub(crate) enum Outcome {
+    Validated,
+    NotStarted,
 }
 
 fn deployment_io(e: impl std::fmt::Display) -> BridgeError {
@@ -69,24 +74,33 @@ impl Operation {
         }
     }
 
-    pub(crate) fn confirmed(journal: &Path, key: &str, binding: &str) -> bool {
+    pub(crate) fn outcome(journal: &Path, key: &str, binding: &str) -> Option<Outcome> {
         if !digest(key) || !digest(binding) {
-            return false;
+            return None;
         }
         let dir = journal.join("deployments");
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
-            return false;
+            return None;
         }
         let operation = Self {
             path: dir.join(key),
             binding: binding.to_owned(),
         };
-        matches!(operation.completed(), Ok(true))
+        let _guard = lock(&dir.join(".receipts.lock"), false).ok()??;
+        let records = operation.load().ok()?;
+        if records.get(key) == Some(&format!("not-started-{binding}")) {
+            return Some(Outcome::NotStarted);
+        }
+        operation
+            .check(&records)
+            .ok()?
+            .then_some(Outcome::Validated)
     }
 
     // Completed IDs must remain spent even after the human-readable job history
-    // expires. Keep just two digests per operation in a bounded set of shards.
-    fn key(&self) -> &str {
+    // expires. Old bare action digests still mean success. A tagged digest is
+    // a permanent refusal, never evidence of success.
+    pub(crate) fn key(&self) -> &str {
         self.path.file_name().unwrap().to_str().unwrap()
     }
 
@@ -106,10 +120,14 @@ impl Operation {
         let records: BTreeMap<String, String> =
             serde_json::from_slice(&bytes).map_err(deployment_io)?;
         if records.is_empty()
-            || records.len() > 1024
+            // Older versions could overbook one command in a full shard
+            // when no loose claims existed. Allow its retirement only.
+            || records.len() > 1024 && !(records.len() == 1025
+                && records.values().any(|v| v.starts_with("reviewed-")))
             || records
                 .iter()
-                .any(|(id, b)| !id.starts_with(&self.key()[..2]) || !digest(id) || !digest(b))
+                .any(|(id, b)| !id.starts_with(&self.key()[..2]) || !digest(id)
+                    || !digest(b.strip_prefix("reviewed-").or_else(|| b.strip_prefix("not-started-")).unwrap_or(b)))
             || serde_json::to_vec(&records).map_err(deployment_io)? != bytes
         {
             return Err(deployment_io("invalid receipt archive"));
@@ -119,6 +137,9 @@ impl Operation {
 
     fn check(&self, records: &BTreeMap<String, String>) -> Result<bool, BridgeError> {
         if let Some(binding) = records.get(self.key()) {
+            if binding.starts_with("reviewed-") || binding.starts_with("not-started-") {
+                return Err(BridgeError::RetiredOperation);
+            }
             if binding == &self.binding {
                 return Ok(true);
             }
@@ -143,7 +164,10 @@ impl Operation {
         self.check(&self.load()?)
     }
 
-    pub(crate) fn claim(&self) -> Result<(), BridgeError> {
+    pub(crate) fn claim(
+        &self,
+        checkpoint: impl FnOnce() -> Result<(), BridgeError>,
+    ) -> Result<(), BridgeError> {
         let _guard = lock(&self.dir().join(".receipts.lock"), false)?;
         let records = self.load()?;
         if self.check(&records)? {
@@ -151,10 +175,17 @@ impl Operation {
                 "deployment already completed".into(),
             ));
         }
+        self.require_capacity(records.len())?;
+        // Caller already holds the job index lock. Persist proof only after
+        // admission, then publish the claim atomically before allowing spawn.
+        checkpoint()?;
+        replace(&self.path, self.binding.as_bytes())
+    }
+
+    fn require_capacity(&self, mut reserved: usize) -> Result<(), BridgeError> {
         // Never discard unknown outcomes to make room for new commands. Include
         // in-flight reservations when checking available space before execution.
         let mut pending = 0;
-        let mut reserved = records.len();
         for entry in std::fs::read_dir(self.dir())? {
             let name = entry?.file_name();
             let Some(key) = name.to_str().filter(|key| digest(key)) else {
@@ -165,32 +196,69 @@ impl Operation {
                 reserved += 1;
             }
             if pending >= 1024 || reserved >= 1024 {
-                return Err(BridgeError::ServiceUnavailable(
-                    "deployment receipt capacity reached. Review outstanding claims".into(),
-                ));
+                break;
             }
         }
-        write_private_file(&self.path, self.binding.as_bytes()).map_err(deployment_io)?;
-        self.sync()
+        if pending >= 1024 || reserved >= 1024 {
+            return Err(BridgeError::ServiceUnavailable(
+                "deployment receipt capacity reached. Review outstanding claims".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn complete(&self) -> Result<(), BridgeError> {
+        self.archive(self.binding.clone(), false)
+    }
+
+    pub(crate) fn not_started(&self) -> Result<(), BridgeError> {
+        self.archive(format!("not-started-{}", self.binding), false)
+    }
+
+    pub(crate) fn review(&self, evidence_digest: &str) -> Result<(), BridgeError> {
+        if !digest(evidence_digest) {
+            return Err(deployment_io("invalid deployment evidence digest"));
+        }
+        self.archive(format!("reviewed-{evidence_digest}"), true)
+    }
+
+    fn archive(&self, value: String, review: bool) -> Result<(), BridgeError> {
         let _guard = lock(&self.dir().join(".receipts.lock"), false)?;
         let mut records = self.load()?;
-        if read_file(&self.path, 128)?.as_deref() != Some(self.binding.as_bytes())
-            || records.len() >= 1024
-            || records.contains_key(self.key())
-        {
-            return Err(deployment_io("missing or changed deployment claim"));
+        let claim = read_file(&self.path, 128)?;
+        // A legacy crash between checkpoint and claim can leave only the
+        // job proof. Only explicit operator review can close that gap.
+        if let Some(receipt) = &claim {
+            if receipt != self.binding.as_bytes() && !(review && receipt.is_empty()) {
+                return Err(deployment_io("changed deployment claim"));
+            }
+        } else if !review {
+            return Err(deployment_io("missing deployment claim"));
         }
-        records.insert(self.key().to_owned(), self.binding.clone());
-        // A crash between these writes leaves both copies. The archive is
-        // authoritative and a repeated request still cannot run the command.
-        replace(
-            &self.shard(),
-            &serde_json::to_vec(&records).map_err(deployment_io)?,
-        )?;
-        std::fs::remove_file(&self.path)?;
+        if let Some(existing) = records.get(self.key()) {
+            // Permit a retry after the archive was durable but the job update
+            // failed. Never replace a successful or conflicting receipt.
+            if !review || existing != &value {
+                return Err(deployment_io("conflicting deployment receipt"));
+            }
+        } else {
+            if claim.is_none() {
+                self.require_capacity(records.len())?;
+            }
+            if records.len() >= 1024 && !(review && records.len() == 1024 && claim.is_some()) {
+                return Err(deployment_io("deployment receipt archive full"));
+            }
+            records.insert(self.key().to_owned(), value);
+            // A crash between these writes leaves both copies. The archive is
+            // authoritative and a repeated request still cannot run the command.
+            replace(
+                &self.shard(),
+                &serde_json::to_vec(&records).map_err(deployment_io)?,
+            )?;
+        }
+        if claim.is_some() {
+            std::fs::remove_file(&self.path)?;
+        }
         self.sync()
     }
 
@@ -327,18 +395,70 @@ mod tests {
         };
         let first = open("original");
         assert!(!first.completed().unwrap());
-        first.claim().unwrap();
-        assert!(open("original").claim().is_err());
+        first.claim(|| Ok(())).unwrap();
+        assert!(open("original").claim(|| Ok(())).is_err());
         assert!(open("original").completed().is_err());
         first.complete().unwrap();
         assert!(open("original").completed().unwrap());
         assert!(open("changed").completed().is_err());
         assert!(!first.path.exists());
-        assert!(first.claim().is_err());
+        assert!(first.claim(|| Ok(())).is_err());
         // A partial replacement or damaged archive must never authorize a rerun.
         std::fs::write(first.shard(), b"{").unwrap();
-        assert!(first.claim().is_err());
+        assert!(first.claim(|| Ok(())).is_err());
         assert!(!first.path.exists());
+    }
+
+    #[test]
+    fn full_shard_without_loose_claims_refuses_before_checkpoint_and_keeps_old_receipts() {
+        let temp = wingwalk_sandbox::EphemeralSandbox::new("deploy-capacity").unwrap();
+        let op = Operation::new(
+            temp.path(),
+            temp.path(),
+            "operation-capacity",
+            &"a".repeat(64),
+        )
+        .unwrap();
+        let prefix = &op.key()[..2];
+        let records: BTreeMap<_, _> = (0..1024)
+            .map(|n| (format!("{prefix}{n:062x}"), "b".repeat(64)))
+            .collect();
+        let bytes = serde_json::to_vec(&records).unwrap();
+        replace(&op.shard(), &bytes).unwrap();
+        assert!(matches!(
+            op.claim(|| panic!("full shard checkpointed")),
+            Err(BridgeError::ServiceUnavailable(_))
+        ));
+        assert!(!op.path.exists());
+        assert_eq!(std::fs::read(op.shard()).unwrap(), bytes);
+        // A legacy command may already have claimed this full shard. Close
+        // it once without dropping any of the earlier successful receipts.
+        write_private_file(&op.path, op.binding.as_bytes()).unwrap();
+        op.review(&"c".repeat(64)).unwrap();
+        let retired = op.load().unwrap();
+        assert!(records.iter().all(|(k, v)| retired.get(k) == Some(v)));
+        assert!(matches!(op.completed(), Err(BridgeError::RetiredOperation)));
+    }
+
+    #[test]
+    fn operator_review_cannot_override_success_or_a_different_claim() {
+        let temp = wingwalk_sandbox::EphemeralSandbox::new("deploy-history").unwrap();
+        let op = Operation::new(
+            temp.path(),
+            temp.path(),
+            "operation-history",
+            &"b".repeat(64),
+        )
+        .unwrap();
+        for receipt in [format!("completed {}", op.binding), "c".repeat(64)] {
+            replace(&op.path, receipt.as_bytes()).unwrap();
+            assert!(op.review(&"d".repeat(64)).is_err());
+            assert_eq!(std::fs::read(&op.path).unwrap(), receipt.as_bytes());
+        }
+        replace(&op.path, op.binding.as_bytes()).unwrap();
+        op.complete().unwrap();
+        assert!(op.review(&"d".repeat(64)).is_err());
+        assert!(op.completed().unwrap());
     }
 
     #[tokio::test]

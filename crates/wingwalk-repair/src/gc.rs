@@ -419,7 +419,7 @@ pub fn gc_orphaned_worktrees_and_backups(
             match parsed_manifest {
                 Some(manifest) => {
                     if !name.starts_with("bk-")
-                        || !(2..=3).contains(&manifest.schema_version)
+                        || !manifest.has_valid_modes()
                         || manifest.owner_pid == 0
                         || manifest.created_at_ms > now_ms
                         || canon_ws.as_ref() != Some(&manifest.workspace_root)

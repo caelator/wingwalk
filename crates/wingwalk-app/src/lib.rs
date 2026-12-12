@@ -354,7 +354,7 @@ impl RunningStudioStack {
 /// using `rt.handle().clone()`.
 pub fn bootstrap_app(cfg: &AppLauncherConfig, clock: Arc<dyn Clock>) -> Result<BootstrappedApp> {
     let profile = ProjectProfile::try_local(
-        "default",
+        ProjectProfile::LOCAL_SITE,
         &cfg.profile_name,
         &cfg.workspace_root,
         &cfg.journal_dir,
@@ -637,7 +637,7 @@ pub fn start_studio_stack(
     // Load & strictly validate workspace `wingwalk.toml` so WebAuthn policy, extension_ids, and
     // `[bridge].allow_origins` (NEVER `[[sites]].origins`!) are enforced identically on boot.
     let loaded_profile = ProjectProfile::try_local(
-        "default",
+        ProjectProfile::LOCAL_SITE,
         &cfg.profile_name,
         &cfg.workspace_root,
         &cfg.journal_dir,

@@ -1,5 +1,6 @@
 //! Private status records, independent of the HTTP connection. A slot lock proves
 //! that a worker still exists. A timestamp or a PID alone cannot prove that.
+use crate::deploy::{Operation, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -132,7 +133,14 @@ enum State {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Proof {
     Backup(String),
-    Deployment { key: String, binding: String },
+    Deployment {
+        key: String,
+        binding: String,
+    },
+    Reviewed {
+        outcome: String,
+        evidence_sha256: String,
+    },
 }
 
 impl Proof {
@@ -145,10 +153,11 @@ impl Proof {
                     _ => None,
                 }
             }
-            Self::Deployment { key, binding }
-                if crate::deploy::Operation::confirmed(journal.root_dir(), key, binding) =>
-            {
-                Some(State::Succeeded)
+            Self::Deployment { key, binding } => {
+                match Operation::outcome(journal.root_dir(), key, binding)? {
+                    Outcome::Validated => Some(State::Succeeded),
+                    Outcome::NotStarted => Some(State::Failed),
+                }
             }
             _ => None,
         }
@@ -178,8 +187,22 @@ impl Record {
         self.state == State::Running && !self.irreversible() && self.phase != "finalizing"
     }
     fn view(&self, local: bool) -> Value {
-        json!({"operationId":self.id,"kind":self.kind,"state":self.state,"phase":self.phase,
-            "updatedAtMs":self.updated,"cancellable":local && self.cancellable()})
+        let mut view = json!({"operationId":self.id,"kind":self.kind,"state":self.state,"phase":self.phase,
+            "updatedAtMs":self.updated,"cancellable":local && self.cancellable()});
+        if self.state == State::Uncertain
+            && let Some(Proof::Deployment { binding, .. }) = &self.proof
+        {
+            view["actionSha256"] = json!(binding);
+        }
+        if let Some(Proof::Reviewed {
+            outcome,
+            evidence_sha256,
+        }) = &self.proof
+        {
+            view["operatorOutcome"] = json!(outcome);
+            view["evidenceSha256"] = json!(evidence_sha256);
+        }
+        view
     }
 }
 
@@ -234,6 +257,8 @@ impl Book {
                         | "checking"
                         | "applying"
                         | "deploying"
+                        | "not-started"
+                        | "reviewed"
                         | "finalizing"
                 )
             {
@@ -271,7 +296,9 @@ impl Book {
         for r in &mut self.rows {
             if let Some(slot) = r.slot {
                 if lock(&dir.join(format!("slot-{slot}")), true)?.is_some() {
-                    r.state = if r.irreversible() {
+                    r.state = if r.phase == "not-started" {
+                        State::Failed
+                    } else if r.irreversible() {
                         State::Uncertain
                     } else {
                         State::Interrupted
@@ -341,6 +368,94 @@ pub fn preserve_job_backups(journal: &Path) -> crate::Result<Vec<File>> {
     Ok(leases)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DeploymentReview {
+    workspace: PathBuf,
+    operation_id: String,
+    action_sha256: String,
+    artifact_sha256: String,
+    outcome: String,
+    verification: String,
+}
+
+/// Retire one unresolved offline command after independent operator review.
+/// This never runs a command, creates a successful receipt, or grants consent.
+pub fn reconcile_deployment(
+    journal: &Path,
+    workspace: &Path,
+    operation_id: &str,
+    evidence: &Path,
+    artifact: &Path,
+) -> Result<String> {
+    let invalid = || BridgeError::BadRequest("deployment review evidence does not match".into());
+    let workspace = workspace.canonicalize()?;
+    let bytes = read_file(evidence, 16 * 1024)?.ok_or_else(invalid)?;
+    let review: DeploymentReview = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !valid_id(operation_id)
+        || review.operation_id != operation_id
+        || !workspace.is_dir()
+        || review.workspace != workspace
+        || !matches!(review.outcome.as_str(), "executed" | "not-executed")
+        || review.verification.trim().is_empty()
+    {
+        return Err(invalid());
+    }
+    let artifact = read_file(artifact, 4 * 1024 * 1024)?.ok_or_else(invalid)?;
+    if artifact.iter().all(u8::is_ascii_whitespace)
+        || review.artifact_sha256 != sha256_hex(&artifact)
+    {
+        return Err(invalid());
+    }
+    let dir = journal.join("jobs-v1");
+    let deployments = journal.join("deployments");
+    for path in [journal, &dir, &deployments] {
+        if !fs::symlink_metadata(path)?.is_dir() {
+            return Err(storage("unsafe journal directory"));
+        }
+    }
+    let mut book = Book::open(&dir)?;
+    let row = book.find_mut(operation_id)?;
+    let Some(Proof::Deployment { key, binding }) = &row.proof else {
+        return Err(invalid());
+    };
+    if row.kind != Kind::Deploy
+        || row.phase != "deploying"
+        || !matches!(row.state, State::Uncertain | State::Running)
+        || binding != &review.action_sha256
+    {
+        return Err(invalid());
+    }
+    // A still-active worker holds the slot across all stages, independent
+    // of the HTTP connection or how long ago the checkpoint was written.
+    let _abandoned_slot = match row.slot {
+        Some(slot) => Some(
+            lock(&dir.join(format!("slot-{slot}")), true)?
+                .ok_or_else(|| BridgeError::BadRequest("deployment is still active".into()))?,
+        ),
+        None => None,
+    };
+    let operation = Operation::new(journal, &workspace, operation_id, binding)?;
+    if operation.key() != key {
+        return Err(invalid());
+    }
+    let digest = sha256_hex(&bytes);
+    operation.review(&digest)?;
+    row.phase = "reviewed".into();
+    row.state = State::Interrupted;
+    row.updated = now_ms();
+    row.slot = None;
+    row.proof = Some(Proof::Reviewed {
+        outcome: review.outcome.clone(),
+        evidence_sha256: digest.clone(),
+    });
+    book.save()?;
+    Ok(format!(
+        "Retired offline operation {operation_id} after operator review ({}). Evidence SHA-256 {digest}",
+        review.outcome
+    ))
+}
+
 impl Registry {
     pub fn busy(&self) -> bool {
         self.live.values().any(|j| j.strong_count() != 0)
@@ -362,6 +477,9 @@ impl Registry {
                 && let Some(outcome) = row.proof.as_ref().and_then(|p| p.outcome(journal))
             {
                 row.state = outcome;
+                if outcome == State::Failed {
+                    row.phase = "not-started".into();
+                }
                 row.proof = None;
                 row.updated = now_ms();
                 changed = true;
@@ -398,7 +516,8 @@ impl Registry {
                 ));
             }
             // Preserve the original terminal outcome while checking its independent receipt.
-            replay_only = matches!(old.state, State::Succeeded | State::Uncertain);
+            replay_only = matches!(old.state, State::Succeeded | State::Uncertain)
+                || matches!(old.phase.as_str(), "reviewed" | "not-started");
         }
         if !replay_only
             && matches!(kind, Kind::Deploy | Kind::Approve)
@@ -556,11 +675,66 @@ impl Job {
         }
         r.phase = match (&proof, r.kind) {
             (Proof::Backup(_), Kind::Approve) => "applying",
-            (Proof::Deployment { .. }, Kind::Deploy) => "deploying",
             _ => return Err(storage("unexpected checkpoint")),
         }
         .into();
         r.proof = Some(proof);
+        r.updated = now_ms();
+        book.save()
+    }
+
+    pub fn reserve_deployment(&self, operation: &Operation) -> Result<()> {
+        if self.replay_only {
+            return Err(storage("receipt required for recorded operation"));
+        }
+        // Always acquire the job index before the receipt lock, matching
+        // recovery. Cancellation cannot cross this point while we reserve.
+        let mut book = Book::open(&self.dir)?;
+        let r = book.find_mut(&self.id)?;
+        if r.kind != Kind::Deploy || !r.cancellable() {
+            return Err(stopped());
+        }
+        let mut checkpointed = false;
+        let claim = operation.claim(|| {
+            let r = book.find_mut(&self.id)?;
+            r.phase = "deploying".into();
+            r.proof = Some(operation.proof());
+            r.updated = now_ms();
+            checkpointed = true;
+            book.save()
+        });
+        if checkpointed && claim.is_err() {
+            // A directory sync failure may follow a successful rename. Never
+            // orphan that claim by clearing its only recovery pointer.
+            let phase = if matches!(operation.completed(), Ok(false)) {
+                "checking"
+            } else {
+                operation.not_started()?;
+                "not-started"
+            };
+            let r = book.find_mut(&self.id)?;
+            r.phase = phase.into();
+            r.proof = None;
+            book.save()?;
+        }
+        claim
+    }
+
+    pub fn deploy_spawn_failed(&self, operation: &Operation) -> Result<()> {
+        let mut book = Book::open(&self.dir)?;
+        let r = book.find_mut(&self.id)?;
+        if self.replay_only
+            || r.state != State::Running
+            || r.phase != "deploying"
+            || !matches!(&r.proof, Some(Proof::Deployment {key,..}) if key == operation.key())
+        {
+            return Err(storage("unexpected deployment checkpoint"));
+        }
+        // A negative receipt keeps the ID spent through history expiry or
+        // a crash before finish(). Other execution errors stay uncertain.
+        operation.not_started()?;
+        r.phase = "not-started".into();
+        r.proof = None;
         r.updated = now_ms();
         book.save()
     }
@@ -731,7 +905,11 @@ mod tests {
         let journal =
             JournalStore::open(temp.path(), Arc::new(wingwalk_core::SystemClock)).unwrap();
         let mut operations = Vec::new();
-        for id in ["operation-committed", "operation-unknown"] {
+        for id in [
+            "operation-committed",
+            "operation-unknown",
+            "operation-no-start",
+        ] {
             let op = crate::deploy::Operation::new(
                 temp.path(),
                 temp.path(),
@@ -740,13 +918,22 @@ mod tests {
             )
             .unwrap();
             let job = start(&mut registry, &dir, Kind::Deploy, id).unwrap();
-            job.checkpoint(op.proof()).unwrap();
-            op.claim().unwrap();
+            job.reserve_deployment(&op).unwrap();
             operations.push(op);
         }
         operations[0].complete().unwrap();
+        // Lose the process after publishing a negative receipt but before
+        // updating the job. Recovery must still refuse a second execution.
+        operations[2].not_started().unwrap();
         Registry::open(temp.path()).unwrap();
         Registry::reconcile(&dir, &journal).unwrap();
+        let no_start = lookup(&registry, &dir, "operation-no-start", false);
+        assert_eq!(no_start["phase"], "not-started");
+        assert_eq!(no_start["state"], "failed");
+        assert!(matches!(
+            operations[2].completed(),
+            Err(BridgeError::RetiredOperation)
+        ));
         assert_eq!(
             lookup(&registry, &dir, "operation-committed", false)["state"],
             "succeeded"
@@ -755,6 +942,163 @@ mod tests {
             lookup(&registry, &dir, "operation-unknown", false)["state"],
             "uncertain"
         );
+    }
+
+    #[tokio::test]
+    async fn deploy_preflight_and_spawn_failures_do_not_consume_uncertain_slots() {
+        let (temp, dir, mut registry) = setup();
+        let root = temp.path();
+        let id = "operation-nostart";
+        let op = Operation::new(root, root, id, &sha256_hex(b"fixture")).unwrap();
+        let missing = root.join("absent");
+        let job = start(&mut registry, &dir, Kind::Deploy, id).unwrap();
+        job.advance("checking").unwrap();
+        let mut result = crate::actor::prepare_deploy_command(
+            root,
+            root,
+            root,
+            &[missing.display().to_string()],
+        )
+        .map(|_| json!({}));
+        assert!(result.is_err());
+        job.finish(&mut result).unwrap();
+        assert_eq!(lookup(&registry, &dir, id, false)["state"], "failed");
+        assert!(!op.completed().unwrap());
+        drop(job);
+
+        // A missing wrapper after preflight must consume the ID but never
+        // report uncertain or manufacture success.
+        let job = start(&mut registry, &dir, Kind::Deploy, id).unwrap();
+        job.reserve_deployment(&op).unwrap();
+        let mut result = crate::actor::run_deploy_command(
+            tokio::process::Command::new(missing),
+            Some((&job, &op)),
+        )
+        .await
+        .map(|_| json!({}));
+        assert!(matches!(result, Err(BridgeError::RetiredOperation)));
+        job.finish(&mut result).unwrap();
+        let view = lookup(&registry, &dir, id, false);
+        assert_eq!(view["state"], "failed");
+        drop(job);
+        let reopened = Registry::open(root).unwrap();
+        assert_eq!(
+            lookup(&Registry::default(), &reopened, id, false)["state"],
+            "failed"
+        );
+        assert_eq!(view["phase"], "not-started");
+        assert!(matches!(op.completed(), Err(BridgeError::RetiredOperation)));
+        assert!(matches!(
+            op.claim(|| Ok(())),
+            Err(BridgeError::RetiredOperation)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_deploy_requires_bound_evidence_and_stays_spent_after_expiry() {
+        use tokio::time::{Duration, sleep, timeout};
+        let (temp, dir, mut registry) = setup();
+        let root = temp.path().canonicalize().unwrap();
+        let id = "operation-incomplete";
+        let binding = sha256_hex(b"command");
+        let op = Operation::new(&root, &root, id, &binding).unwrap();
+        let job = start(&mut registry, &dir, Kind::Deploy, id).unwrap();
+        job.reserve_deployment(&op).unwrap();
+        let evidence = root.join("review.json");
+        let artifact = root.join("signal");
+        let review = |path: &Path, action: &str| {
+            serde_json::to_vec(&json!({
+                "workspace":path, "operationId":id, "actionSha256":action,
+                "artifactSha256":sha256_hex(b"started"),
+                "outcome":"executed", "verification":"The disposable test worker wrote its startup marker."
+            })).unwrap()
+        };
+        let resolve = |path: &Path| reconcile_deployment(&root, path, id, &evidence, &artifact);
+        // A controlled local fixture proves that execution began before
+        // losing the worker. Dropping the future tears down the process group.
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.current_dir(&root)
+            .env_clear()
+            .args(["-c", "printf started > signal && exec /bin/sleep 20"]);
+        {
+            let running = crate::actor::run_deploy_command(cmd, Some((&job, &op)));
+            tokio::select! {
+                result = running => panic!("fixture exited before interruption {result:?}"),
+                marker = timeout(Duration::from_secs(5), async {
+                    while fs::read(&artifact).as_deref().ok() != Some(b"started".as_slice()) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }) => marker.unwrap(),
+            }
+        }
+        let bytes = review(&root, &binding);
+        fs::write(&evidence, &bytes).unwrap();
+        assert!(
+            matches!(resolve(&root),Err(BridgeError::BadRequest(msg)) if msg.contains("still active"))
+        );
+        drop(job);
+        Registry::open(&root).unwrap();
+        let view = lookup(&registry, &dir, id, false);
+        assert_eq!(view["state"], "uncertain");
+        assert_eq!(view["actionSha256"], binding);
+        assert!(op.completed().is_err());
+        fs::write(&evidence, review(&dir, &binding)).unwrap();
+        assert!(resolve(&dir).is_err());
+        fs::write(&evidence, review(&root, &sha256_hex(b"changed"))).unwrap();
+        assert!(resolve(&root).is_err());
+        fs::write(&evidence, &bytes).unwrap();
+        fs::write(&artifact, b"changed").unwrap();
+        assert!(resolve(&root).is_err());
+        fs::write(&artifact, b"started").unwrap();
+        let mut book = Book::open(&dir).unwrap();
+        for _ in 1..HISTORY {
+            book.rows.push(Record {
+                id: random_hex(16),
+                owner: "a".repeat(64),
+                origin: "b".repeat(64),
+                kind: Kind::Deploy,
+                state: State::Uncertain,
+                phase: "deploying".into(),
+                updated: now_ms(),
+                slot: None,
+                proof: None,
+            });
+        }
+        book.save().unwrap();
+        drop(book);
+        assert!(start(&mut registry, &dir, Kind::Approve, "operation-blocked").is_err());
+
+        // A crash after retiring the ID but before updating the job must
+        // be finishable with exactly the original evidence.
+        let digest = sha256_hex(&bytes);
+        op.review(&digest).unwrap();
+        let reopened = Registry::open(&root).unwrap();
+        assert_eq!(
+            lookup(&Registry::default(), &reopened, id, false)["state"],
+            "uncertain"
+        );
+        assert!(matches!(op.completed(), Err(BridgeError::RetiredOperation)));
+        fs::write(&evidence, [bytes.as_slice(), b" "].concat()).unwrap();
+        assert!(resolve(&root).is_err());
+        fs::write(&evidence, &bytes).unwrap();
+        assert!(resolve(&root).unwrap().contains(&digest));
+        let closed = lookup(&registry, &dir, id, false);
+        assert_eq!(closed["state"], "interrupted");
+        assert_eq!(closed["phase"], "reviewed");
+        assert_eq!(closed["operatorOutcome"], "executed");
+        assert_eq!(closed["evidenceSha256"], digest);
+        assert!(start(&mut registry, &dir, Kind::Approve, "operation-resumed").is_ok());
+        let mut book = Book::open(&dir).unwrap();
+        book.find_mut(id).unwrap().updated = 0;
+        book.save().unwrap();
+        assert!(book.find_mut(id).is_err());
+        drop(book);
+        assert!(matches!(
+            op.claim(|| Ok(())),
+            Err(BridgeError::RetiredOperation)
+        ));
+        assert!(matches!(op.completed(), Err(BridgeError::RetiredOperation)));
     }
 
     #[test]

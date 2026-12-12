@@ -8,6 +8,9 @@ pub enum SandboxError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("unable to start sandboxed command: {0}")]
+    Spawn(std::io::Error),
+
     #[error("sandbox policy violation: {0}")]
     PolicyViolation(String),
 

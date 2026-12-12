@@ -233,7 +233,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (bearer !== token) throw new Error('Session changed.');
         await verify();
         if (sender.tab || path === '/api/health' || path === '/api/auth/logout' || path.startsWith('/api/watch/')) {
-          return transport.requestJson(path, payload, { token });
+          return transport.requestJson(path, payload, {
+            token, ...(path === '/api/watch/heartbeat' ? { timeoutMs: 4_000 } : {}),
+          });
         }
         return authMachine.callWithGateRetry(path, payload);
       },

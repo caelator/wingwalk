@@ -292,6 +292,35 @@ fn is_reserved_non_project_toml(name: &str) -> bool {
     )
 }
 
+/// Stable lock shared by config migration and credential read-modify-write.
+/// Locking keys.toml itself would lose exclusion when it is atomically replaced.
+#[cfg(unix)]
+pub fn lock_key_store(dir: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{FlockOperation, OFlags, flock};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(dir.join(".key-store.lock"))?;
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(std::io::Error::other("invalid credential lock"));
+    }
+    flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(lock)
+}
+
+#[cfg(not(unix))]
+pub fn lock_key_store(_: &Path) -> std::io::Result<fs::File> {
+    Err(std::io::Error::other(
+        "credential locking unavailable on this platform",
+    ))
+}
+
 /// Migrates a `~/.config/wingwalk` directory from v1 to v2 with an atomic pre-migration backup.
 ///
 /// Idempotent: if `.schema-version` already records `2`, returns immediately without
@@ -434,6 +463,20 @@ fn migrate_config_dir(config_dir: &Path, preview: bool) -> Result<MigrationRepor
     }
     if preview {
         return Ok(report);
+    }
+    // Validation and dry runs must have no filesystem side effects.
+    let _lock = lock_key_store(config_dir)?;
+    if read_regular_nofollow(&version_marker)? != marker {
+        return Err(CoreError::Migration(
+            "configuration changed during migration, retry".into(),
+        ));
+    }
+    for (rel, original, _) in &inputs {
+        if read_regular_nofollow(&config_dir.join(rel))?.as_deref() != Some(original.as_slice()) {
+            return Err(CoreError::Migration(
+                "migration input changed, retry".into(),
+            ));
+        }
     }
     let backup = config_dir.join(format!(".migration-backup-v1-{}", random_hex(8)));
     let mut builder = fs::DirBuilder::new();

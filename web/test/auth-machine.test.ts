@@ -87,6 +87,35 @@ test('job lookup and cancellation require authenticated, matching results and ne
   assert.deepEqual(seen, ['/api/jobs', '/api/jobs', '/api/jobs', '/api/jobs/cancel', '/api/jobs']);
 });
 
+test('undo history validates cursors and submits the selected backup and generation', async () => {
+  const entry = {
+    canonicalId: 'session:one', backupId: 'backup-a', generation: 15,
+    createdAtMs: Date.now(), fileCount: 2, patchSha256: 'a'.repeat(64),
+  };
+  const client = new WingwalkBridgeClient(makeMockTransport((path, body, auth) => {
+    assert.equal(auth, 'tok');
+    if (path === '/api/revert') {
+      assert.equal(body?.['canonicalId'], entry.canonicalId);
+      assert.equal(body?.['backupId'], entry.backupId);
+      assert.equal(body?.['generation'], entry.generation);
+      return { status: 200, ok: true, data: { reverted: true } };
+    }
+    assert.equal(path, '/api/undo/history');
+    if (body?.['after']) assert.equal(body['after'], entry.backupId);
+    return { status: 200, ok: true, data: { backups: [entry], next: entry.backupId } };
+  }), {
+    getSessionToken: async () => 'tok',
+    setSessionToken: async () => assert.fail(),
+    openWebAuthnWindow: async () => assert.fail(),
+    requestOobApprovalCode: async () => assert.fail(),
+  });
+  const page = await client.listUndoHistory();
+  assert.deepEqual(page.backups, [entry]);
+  await assert.rejects(client.listUndoHistory(page.next!), /Invalid undo history/);
+  const { canonicalId, backupId, generation } = page.backups[0]!;
+  await client.revert({ canonicalId, backupId, generation });
+});
+
 test('a tab refresh reuses an uncertain deploy ID until a matching receipt arrives', async () => {
   const ids: string[] = [];
   const saved = new Map<string, string>();
@@ -100,7 +129,8 @@ test('a tab refresh reuses an uncertain deploy ID until a matching receipt arriv
     ids.push(operationId);
     if (ids.length === 1) throw new Error('connection lost');
     const receipt = ids.length === 2 ? 'different' : operationId;
-    return { status: 200, ok: true, data: { deployed: true, operationId: receipt } };
+    if (ids.length === 5) return { status: 403, ok: false, data: { operationRetired: true, error: 'ID retired' } };
+    return { status: 200, ok: true, data: { deployed: true, offlineValidated: true, networkEnabled: false, operationId: receipt } };
   });
   const deploy = (workspace: string) => new WingwalkBridgeClient(transport, {
     getSessionToken: async () => 'tok',
@@ -113,7 +143,11 @@ test('a tab refresh reuses an uncertain deploy ID until a matching receipt arriv
   await deploy('/other');
   await deploy('/project');
   assert.equal(saved.size, 0);
+  await assert.rejects(deploy('/project'), /ID retired/);
+  assert.equal(saved.size, 0);
+  assert.equal(ids.length, 5);
   await deploy('/project');
+  assert.notEqual(ids[4], ids[5]);
   assert.equal(ids[0], ids[1]);
   assert.notEqual(ids[0], ids[2]);
   assert.equal(ids[0], ids[3]);

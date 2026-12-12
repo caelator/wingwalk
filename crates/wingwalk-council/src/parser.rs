@@ -354,110 +354,77 @@ pub fn parse_diagnosis_output(seat_id: &str, v: &Value) -> Result<ParsedDiagnosi
     })
 }
 
-/// Strictly validates a Round-2 Murderboard panelist response (**FAIL-CLOSED**: missing or invalid
-/// `"verdict"` returns `Err(CouncilError::SchemaViolation)` — NEVER defaults to `Approve`!).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PanelVote {
+    verdict: MurderboardVerdict,
+    headline: String,
+    what_happened: String,
+    severity: Severity,
+    amendment: String,
+    objections: Vec<PanelObjection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelObjection {
+    severity: ObjectionSeverity,
+    summary: String,
+    counterexample: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ObjectionSeverity {
+    Blocker,
+    Major,
+    Minor,
+}
+
+/// Count a vote only if the entire review matches the panel schema.
 pub fn parse_murderboard_panel_output(
     seat_id: &str,
     office: &str,
     v: &Value,
 ) -> Result<ParsedPanelReview> {
-    let obj = v.as_object().ok_or_else(|| CouncilError::SchemaViolation {
+    let invalid = |detail: String| CouncilError::SchemaViolation {
         seat_id: seat_id.to_owned(),
-        detail: "murderboard panelist output must be a JSON object".into(),
-    })?;
-
-    let verdict_raw = obj
-        .get("verdict")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .ok_or_else(|| CouncilError::SchemaViolation {
-            seat_id: seat_id.to_owned(),
-            detail: "missing required `verdict` (`approve`|`amend`|`kill`) — failing closed".into(),
-        })?;
-
-    let verdict = match verdict_raw.as_str() {
-        "approve" => MurderboardVerdict::Approve,
-        "amend" => MurderboardVerdict::Amend,
-        "kill" => MurderboardVerdict::Kill,
-        other => {
-            return Err(CouncilError::SchemaViolation {
-                seat_id: seat_id.to_owned(),
-                detail: format!("invalid murderboard `verdict` `{other}` — failing closed"),
-            });
-        }
+        detail,
     };
-
-    let severity = parse_severity(
-        seat_id,
-        obj.get("severity")
-            .and_then(Value::as_str)
-            .unwrap_or("warn"),
-        false,
-    )?;
-
-    let headline = obj
-        .get("headline")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(match verdict {
-            MurderboardVerdict::Approve => "Approved proposal",
-            MurderboardVerdict::Amend => "Amendments requested",
-            MurderboardVerdict::Kill => "Blocking objection raised",
-        })
-        .to_owned();
-
-    let what_happened = obj
-        .get("whatHappened")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&headline)
-        .to_owned();
-
-    let amendment = obj
-        .get("amendment")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
+    let vote = PanelVote::deserialize(v)
+        .map_err(|e| invalid(format!("invalid murderboard review: {e}")))?;
+    let verdict = vote.verdict;
+    let headline = vote.headline.trim().to_owned();
+    let what_happened = vote.what_happened.trim().to_owned();
+    let amendment = vote.amendment.trim().to_owned();
+    if headline.is_empty() || what_happened.is_empty() {
+        return Err(invalid("headline and whatHappened must be nonempty".into()));
+    }
+    if (verdict == MurderboardVerdict::Amend) == amendment.is_empty() {
+        return Err(invalid(
+            "only an amend verdict must provide a nonempty amendment".into(),
+        ));
+    }
 
     let mut objections = Vec::new();
-    if let Some(arr) = obj.get("objections").and_then(Value::as_array) {
-        for item in arr {
-            let sev_str = item
-                .get("severity")
-                .and_then(Value::as_str)
-                .unwrap_or("major")
-                .trim()
-                .to_ascii_lowercase();
-            let mapped_sev = match sev_str.as_str() {
-                "blocker" | "critical" => Severity::Critical,
-                "major" | "warn" | "warning" => Severity::Warn,
-                _ => Severity::Info,
-            };
-            let summary = item
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Unspecified objection")
-                .to_owned();
-            let counterexample = item
-                .get("counterexample")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            objections.push(MurderboardObjection {
-                office: office.to_owned(),
-                seat_id: seat_id.to_owned(),
-                severity: mapped_sev,
-                summary,
-                counterexample,
-                verdict,
-            });
+    for item in vote.objections {
+        let summary = item.summary.trim().to_owned();
+        if summary.is_empty() {
+            return Err(invalid("objection summary must be nonempty".into()));
         }
+        let severity = match item.severity {
+            ObjectionSeverity::Blocker => Severity::Critical,
+            ObjectionSeverity::Major => Severity::Warn,
+            ObjectionSeverity::Minor => Severity::Info,
+        };
+        objections.push(MurderboardObjection {
+            office: office.to_owned(),
+            seat_id: seat_id.to_owned(),
+            severity,
+            summary,
+            counterexample: item.counterexample.trim().to_owned(),
+            verdict,
+        });
     }
     if verdict == MurderboardVerdict::Kill && objections.is_empty() {
         objections.push(MurderboardObjection {
@@ -474,7 +441,7 @@ pub fn parse_murderboard_panel_output(
         verdict,
         headline,
         what_happened,
-        severity,
+        severity: vote.severity,
         amendment,
         objections,
     })

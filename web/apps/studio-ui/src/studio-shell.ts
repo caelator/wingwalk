@@ -1,4 +1,4 @@
-import type { StudioJob } from '@wingwalk/bridge-client';
+import type { StudioJob, UndoPage, UndoRecord } from '@wingwalk/bridge-client';
 import type {
   ApprovalViewModel,
   DeliberationMode,
@@ -239,6 +239,8 @@ export interface StudioShellCallbacks {
   readonly onSelectSession?: (canonicalId: string) => void;
   readonly onDeleteSession?: (canonicalId: string) => void;
   readonly onRefreshSessions?: () => void;
+  readonly onRefreshUndo?: (after?: string) => void;
+  readonly onRestoreBackup?: (entry: UndoRecord) => void;
   readonly onRefreshJobs?: () => void;
   readonly onCancelJob?: (operationId: string) => void;
   readonly onStageRepair?: () => void;
@@ -316,6 +318,7 @@ export class WingwalkStudioShell {
   private readonly themeSelect: HTMLSelectElement;
   private readonly bannerEl: HTMLDivElement;
   private readonly bannerTextEl: HTMLSpanElement;
+  readonly renderUndo: (page: UndoPage | null, enabled: boolean) => void;
   readonly renderJobs: (jobs: readonly StudioJob[] | null, unavailable?: boolean) => void;
   private readonly authBannerEl: HTMLDivElement;
   private readonly authTokenInput: HTMLInputElement;
@@ -499,7 +502,51 @@ export class WingwalkStudioShell {
     const refresh = element('button', 'ww-btn ghost', 'Refresh jobs');
     refresh.addEventListener('click', () => callbacks.onRefreshJobs?.());
     const list = element('ul', 'ww-job-list');
-    activity.append(summary, list, refresh);
+    const loadHistory = element('button', 'ww-btn ghost', 'Load undo history');
+    loadHistory.addEventListener('click', () => callbacks.onRefreshUndo?.());
+    const history = element('ul', 'ww-job-list');
+    const older = element('button', 'ww-btn ghost', 'Older backups');
+    older.hidden = true;
+    let next: string | null = null;
+    older.addEventListener('click', () => { if (next) callbacks.onRefreshUndo?.(next); });
+    this.renderUndo = (page, enabled) => {
+      history.replaceChildren();
+      next = page?.next ?? null;
+      older.hidden = !next;
+      loadHistory.textContent = page ? 'Latest undo history' : 'Load undo history';
+      if (!page) return;
+      if (!page.backups.length) history.append(element('li', 'ww-muted', 'No applied backups in this project.'));
+      for (const entry of page.backups) {
+        const row = element('li', 'ww-job');
+        const info = element('div', 'ww-job-info');
+        info.append(element('strong', 'ww-job-title', entry.canonicalId),
+          element('small', 'ww-muted', [new Date(entry.createdAtMs).toLocaleString(),
+            'Generation ' + entry.generation, entry.fileCount + ' file(s)', entry.backupId].join(' · ')));
+        const restore = element('button', 'ww-btn', 'Review undo');
+        restore.disabled = !enabled;
+        const review = element('span', 'ww-job-warning',
+          'Restore the previous files for this backup. Later edits will block undo. ');
+        const cancel = element('button', 'ww-btn ghost', 'Cancel');
+        const reset = () => {
+          review.remove();
+          restore.textContent = 'Review undo';
+        };
+        cancel.addEventListener('click', reset);
+        review.append(cancel);
+        restore.addEventListener('click', () => {
+          if (review.parentNode) {
+            reset();
+            callbacks.onRestoreBackup?.(entry);
+            return;
+          }
+          restore.textContent = 'Confirm undo';
+          info.append(review);
+        });
+        row.append(info, restore);
+        history.appendChild(row);
+      }
+    };
+    activity.append(summary, list, refresh, loadHistory, history, older);
     activity.hidden = true;
     header.append(topbar, this.safetyChrome.root, this.authBannerEl, this.bannerEl, activity);
 
@@ -508,13 +555,14 @@ export class WingwalkStudioShell {
       activity.hidden = !jobs;
       list.replaceChildren();
       if (!jobs) {
+        this.renderUndo(null, false);
         summary.textContent = '';
         needsAttention = activity.open = false;
         return;
       }
       const priority = (job: StudioJob) => {
         if (job.state === 'running' || job.state === 'cancelling') return 0;
-        if (job.state === 'uncertain' || job.state === 'interrupted') return 1;
+        if (job.state === 'uncertain' || (job.state === 'interrupted' && job.phase !== 'reviewed')) return 1;
         return 2;
       };
       const active = jobs.filter(job => priority(job) === 0).length;
@@ -524,14 +572,20 @@ export class WingwalkStudioShell {
       needsAttention = attention;
       summary.textContent = unavailable
         ? 'Job status unavailable. Refresh before retrying.'
-        : `Jobs · ${active} active · ${review} to review · ${jobs.length} recent`;
+        : `Jobs & undo · ${active} active · ${review} to review · ${jobs.length} recent`;
       for (const job of [...jobs].sort((a, b) => priority(a) - priority(b) || b.updatedAtMs - a.updatedAtMs)) {
         const row = element('li', 'ww-job');
         const info = element('div', 'ww-job-info');
         info.append(element('strong', 'ww-job-title',
           [job.kind, job.state, ...(priority(job) === 0 ? [job.phase] : [])].join(' · ')));
-        if (job.state === 'uncertain') {
+        if (job.phase === 'reviewed' && job.operatorOutcome && job.evidenceSha256) {
+          info.append(element('span', 'ww-muted',
+            'Operator review · ' + job.operatorOutcome + ' · Evidence SHA-256 ' + job.evidenceSha256));
+        } else if (job.phase === 'not-started') {
+          info.append(element('span', 'ww-muted', 'Command did not start. A new attempt requires fresh approval.'));
+        } else if (job.state === 'uncertain') {
           info.append(element('span', 'ww-job-warning', 'Check the target and history before trying again.'));
+          if (job.actionSha256) info.append(element('small', 'ww-muted', 'Action SHA-256 ' + job.actionSha256));
         } else if (job.state === 'interrupted') {
           info.append(element('span', 'ww-job-warning', 'Review the session before starting a new job.'));
         }

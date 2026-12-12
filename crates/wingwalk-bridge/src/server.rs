@@ -25,7 +25,7 @@ use crate::http::{
     read_request_head_with_timeout, validate_loopback_host_header, validate_media_magic,
     write_json_response, write_raw_response, write_sse_headers,
 };
-use crate::service::{BridgeEvent, BridgeService, RequestContext};
+use crate::service::{BridgeEvent, BridgeService, CaptureSession, RequestContext};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
@@ -490,6 +490,41 @@ struct AuthIdentity {
     is_webauthn_session: bool,
 }
 
+impl AuthIdentity {
+    fn capture_session(&self, rt: &BridgeRuntime) -> CaptureSession {
+        let origin = self.caller_origin.clone();
+        let site = self.site.clone();
+        let id = hmac_sha256_hex(
+            self.token_raw.as_bytes(),
+            &serde_json::to_vec(&(&origin, &site)).expect("serializable session scope"),
+        );
+        let active: Arc<dyn Fn() -> bool + Send + Sync> = if self.is_webauthn_session {
+            let token = SecretBytes::new(self.token_raw.as_bytes().to_vec());
+            let manager = Arc::downgrade(&rt.webauthn);
+            Arc::new(move || {
+                manager.upgrade().is_some_and(|auth| {
+                    std::str::from_utf8(token.expose_secret())
+                        .is_ok_and(|token| auth.is_session_active(token, &origin, site.as_deref()))
+                })
+            })
+        } else {
+            Arc::new(|| true)
+        };
+        CaptureSession { id, active }
+    }
+
+    fn capture_context(self, rt: &BridgeRuntime) -> RequestContext {
+        RequestContext {
+            capture_session: Some(self.capture_session(rt)),
+            page_origin: None,
+            caller_origin: self.caller_origin,
+            site: self.site,
+            key_id: self.key_id,
+            mutations_enabled: rt.cfg.allow_mutations,
+        }
+    }
+}
+
 /// Extracts optional site scope from `X-Wingwalk-Site` header or `?site=` query parameter.
 fn request_site_hint(head: &HttpRequestHead) -> Option<&str> {
     head.header("x-wingwalk-site")
@@ -515,21 +550,16 @@ fn authenticate_request(
         .ok_or_else(|| BridgeError::Unauthorized("missing Authorization: Bearer token".into()))?;
 
     // Check WebAuthn session first.
-    if refresh_idle {
-        if let Some(snap) = rt.webauthn.validate_session(token, &caller_origin, site) {
-            return Ok(AuthIdentity {
-                caller_origin,
-                site: snap.site,
-                key_id: Some(snap.key_id),
-                token_raw: token.to_owned(),
-                is_webauthn_session: true,
-            });
-        }
-    } else if rt.webauthn.is_session_active(token, &caller_origin, site) {
+    let session = if refresh_idle {
+        rt.webauthn.validate_session(token, &caller_origin, site)
+    } else {
+        rt.webauthn.session_snapshot(token, &caller_origin, site)
+    };
+    if let Some(snap) = session {
         return Ok(AuthIdentity {
             caller_origin,
-            site: site.map(str::to_owned),
-            key_id: None,
+            site: snap.site,
+            key_id: Some(snap.key_id),
             token_raw: token.to_owned(),
             is_webauthn_session: true,
         });
@@ -877,6 +907,9 @@ async fn handle_connection(mut stream: TcpStream, rt: Arc<BridgeRuntime>) -> Res
                 "error": e.to_string(),
                 "protocolVersion": PROTOCOL_VERSION,
             });
+            if matches!(e, BridgeError::RetiredOperation) {
+                body["operationRetired"] = json!(true);
+            }
             if code == 401 && rt.webauthn.policy().mode == WebAuthnMode::Strict {
                 body["webauthnRequired"] = json!(true);
             }
@@ -933,13 +966,7 @@ async fn handle_surface_frame(
         }
     };
 
-    let ctx = RequestContext {
-        page_origin: None,
-        caller_origin: auth.caller_origin,
-        site: auth.site,
-        key_id: auth.key_id,
-        mutations_enabled: rt.cfg.allow_mutations,
-    };
+    let ctx = auth.capture_context(rt);
 
     let frame = rt.service.latest_surface_frame(ctx).await;
     drop(profile);
@@ -1247,6 +1274,7 @@ async fn enforce_or_issue_gate(
         .filter(|s| !s.is_empty());
 
     let ctx = RequestContext {
+        capture_session: None,
         page_origin: None,
         caller_origin: auth.caller_origin.clone(),
         site: auth.site.clone(),
@@ -1261,6 +1289,8 @@ async fn enforce_or_issue_gate(
             risk_tier: RiskTier::T3CriticalBlastRadius,
             ..Default::default()
         }
+    } else if intent == ActionIntent::Gate1Revert && body.get("backupId").is_some() {
+        rt.service.undo_context(ctx, body.clone()).await?
     } else {
         rt.service
             .challenge_context(ctx, intent, canonical_id.map(str::to_owned))
@@ -1541,6 +1571,7 @@ async fn dispatch_api(
                 .service
                 .challenge_context(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: caller_origin.clone(),
                         site: client_site
@@ -2049,6 +2080,7 @@ async fn dispatch_api(
             let _ = rt.revocation_tx.send(RevocationSignal {
                 revoke_all: !auth.is_webauthn_session,
             });
+            rt.service.release_capture(auth.capture_session(rt)).await?;
             Ok((
                 200,
                 "OK",
@@ -2082,6 +2114,7 @@ async fn dispatch_api(
                 json!({})
             };
             let ctx = RequestContext {
+                capture_session: None,
                 page_origin: body
                     .get("pageOrigin")
                     .and_then(Value::as_str)
@@ -2119,7 +2152,7 @@ async fn dispatch_api(
                     "/api/sessions requires GET or POST".into(),
                 ));
             }
-            let auth = authenticate_request(rt, head, None, true)?;
+            let auth = authenticate_request(rt, head, None, false)?;
             if head.method == "POST" {
                 let _ = read_json_body(
                     reader,
@@ -2132,6 +2165,7 @@ async fn dispatch_api(
             let val = rt
                 .service
                 .list_sessions(RequestContext {
+                    capture_session: None,
                     page_origin: None,
                     caller_origin: auth.caller_origin,
                     site: auth.site,
@@ -2148,7 +2182,7 @@ async fn dispatch_api(
                     "/api/session requires GET or POST".into(),
                 ));
             }
-            let auth = authenticate_request(rt, head, None, true)?;
+            let auth = authenticate_request(rt, head, None, false)?;
             let raw_id = if head.method == "POST" {
                 let body = read_json_body(
                     reader,
@@ -2172,6 +2206,7 @@ async fn dispatch_api(
                 .service
                 .get_session(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2206,6 +2241,7 @@ async fn dispatch_api(
                 .service
                 .delete_session(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2248,13 +2284,7 @@ async fn dispatch_api(
             let res = rt
                 .service
                 .store_media(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
+                    auth.capture_context(rt),
                     canonical_mime.to_owned(),
                     filename,
                     bytes,
@@ -2372,13 +2402,7 @@ async fn dispatch_api(
                 let res = rt
                     .service
                     .store_media(
-                        RequestContext {
-                            page_origin: None,
-                            caller_origin: auth.caller_origin,
-                            site: auth.site,
-                            key_id: auth.key_id,
-                            mutations_enabled: rt.cfg.allow_mutations,
-                        },
+                        auth.capture_context(rt),
                         canonical_mime.to_owned(),
                         fnm,
                         full_bytes,
@@ -2401,9 +2425,30 @@ async fn dispatch_api(
             }
         }
 
+        "/api/undo/history" => {
+            require_post(head)?;
+            let auth = authenticate_request(rt, head, None, false)?;
+            let body = read_json_body(
+                reader,
+                head,
+                PRE_AUTH_MAX_BODY_BYTES,
+                rt.cfg.request_body_timeout,
+            )
+            .await?;
+            let ctx = RequestContext {
+                capture_session: None,
+                page_origin: None,
+                caller_origin: auth.caller_origin,
+                site: auth.site,
+                key_id: auth.key_id,
+                mutations_enabled: rt.cfg.allow_mutations,
+            };
+            let history = rt.service.undo_history(ctx, body).await?;
+            Ok((200, "OK", history))
+        }
         "/api/jobs" | "/api/jobs/cancel" => {
             require_post(head)?;
-            let auth = authenticate_request(rt, head, None, true)?;
+            let auth = authenticate_request(rt, head, None, head.path == "/api/jobs/cancel")?;
             let body = read_json_body(
                 reader,
                 head,
@@ -2418,6 +2463,7 @@ async fn dispatch_api(
                 .service
                 .jobs(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2441,19 +2487,7 @@ async fn dispatch_api(
             )
             .await?;
             let event_site = auth.site.clone();
-            let val = rt
-                .service
-                .explain(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
-                .await?;
+            let val = rt.service.explain(auth.capture_context(rt), body).await?;
             let cid = val
                 .get("canonicalId")
                 .and_then(Value::as_str)
@@ -2485,6 +2519,7 @@ async fn dispatch_api(
                 .service
                 .stage_repair(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2541,6 +2576,7 @@ async fn dispatch_api(
                         .service
                         .approve_repair(
                             RequestContext {
+                                capture_session: None,
                                 page_origin: None,
                                 caller_origin: auth.caller_origin,
                                 site: auth.site,
@@ -2590,6 +2626,7 @@ async fn dispatch_api(
                 .service
                 .reject_repair(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2646,6 +2683,7 @@ async fn dispatch_api(
                         .service
                         .revert_repair(
                             RequestContext {
+                                capture_session: None,
                                 page_origin: None,
                                 caller_origin: auth.caller_origin,
                                 site: auth.site,
@@ -2707,6 +2745,7 @@ async fn dispatch_api(
                         .service
                         .deploy(
                             RequestContext {
+                                capture_session: None,
                                 page_origin: None,
                                 caller_origin: auth.caller_origin,
                                 site: auth.site,
@@ -2747,6 +2786,7 @@ async fn dispatch_api(
             let mut val = rt
                 .service
                 .metrics(RequestContext {
+                    capture_session: None,
                     page_origin: None,
                     caller_origin: auth.caller_origin,
                     site: auth.site,
@@ -2782,17 +2822,8 @@ async fn dispatch_api(
                     "/api/studio/state requires GET".into(),
                 ));
             }
-            let auth = authenticate_request(rt, head, None, true)?;
-            let val = rt
-                .service
-                .studio_state(RequestContext {
-                    page_origin: None,
-                    caller_origin: auth.caller_origin,
-                    site: auth.site,
-                    key_id: auth.key_id,
-                    mutations_enabled: rt.cfg.allow_mutations,
-                })
-                .await?;
+            let auth = authenticate_request(rt, head, None, false)?;
+            let val = rt.service.studio_state(auth.capture_context(rt)).await?;
             Ok((200, "OK", val))
         }
 
@@ -2821,6 +2852,7 @@ async fn dispatch_api(
                 .service
                 .switch_studio_profile(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -2863,31 +2895,23 @@ async fn dispatch_api(
             let event_site = auth.site.clone();
             let val = rt
                 .service
-                .watch_start(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .watch_start(auth.capture_context(rt), body)
                 .await?;
             let _ = rt.event_tx.send(ScopedBridgeEvent {
                 site: event_site,
                 event: BridgeEvent {
                     canonical_id: None,
                     event_name: "watch".into(),
-                    data_json: val.to_string(),
+                    data_json: json!({"watchLive": val["watchLive"]}).to_string(),
                 },
             });
             Ok((200, "OK", val))
         }
 
-        "/api/watch/event" => {
+        "/api/watch/event" | "/api/watch/heartbeat" => {
             require_post(head)?;
-            let auth = authenticate_request(rt, head, None, true)?;
+            let heartbeat = head.path == "/api/watch/heartbeat";
+            let auth = authenticate_request(rt, head, None, !heartbeat)?;
             let body = read_json_body(
                 reader,
                 head,
@@ -2895,18 +2919,14 @@ async fn dispatch_api(
                 rt.cfg.request_body_timeout,
             )
             .await?;
+            let body = if heartbeat {
+                json!({"watchId": body.get("watchId"), "heartbeat": true})
+            } else {
+                body
+            };
             let val = rt
                 .service
-                .watch_event(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .watch_event(auth.capture_context(rt), body)
                 .await?;
             Ok((200, "OK", val))
         }
@@ -2924,23 +2944,14 @@ async fn dispatch_api(
             let event_site = auth.site.clone();
             let val = rt
                 .service
-                .watch_stop(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .watch_stop(auth.capture_context(rt), body)
                 .await?;
             let _ = rt.event_tx.send(ScopedBridgeEvent {
                 site: event_site,
                 event: BridgeEvent {
                     canonical_id: None,
                     event_name: "watch".into(),
-                    data_json: val.to_string(),
+                    data_json: json!({"watchLive": val["watchLive"]}).to_string(),
                 },
             });
             Ok((200, "OK", val))
@@ -2959,23 +2970,14 @@ async fn dispatch_api(
             let event_site = auth.site.clone();
             let val = rt
                 .service
-                .watch_panic_discard(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .watch_panic_discard(auth.capture_context(rt), body)
                 .await?;
             let _ = rt.event_tx.send(ScopedBridgeEvent {
                 site: event_site,
                 event: BridgeEvent {
                     canonical_id: None,
                     event_name: "watch".into(),
-                    data_json: val.to_string(),
+                    data_json: json!({"watchLive": val["watchLive"]}).to_string(),
                 },
             });
             Ok((200, "OK", val))
@@ -2994,23 +2996,14 @@ async fn dispatch_api(
             let event_site = auth.site.clone();
             let val = rt
                 .service
-                .connect_surface(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .connect_surface(auth.capture_context(rt), body)
                 .await?;
             let _ = rt.event_tx.send(ScopedBridgeEvent {
                 site: event_site,
                 event: BridgeEvent {
                     canonical_id: None,
                     event_name: "surface".into(),
-                    data_json: val.to_string(),
+                    data_json: json!({"connected": val["connected"]}).to_string(),
                 },
             });
             Ok((200, "OK", val))
@@ -3029,23 +3022,14 @@ async fn dispatch_api(
             let event_site = auth.site.clone();
             let val = rt
                 .service
-                .disconnect_surface(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .disconnect_surface(auth.capture_context(rt), body)
                 .await?;
             let _ = rt.event_tx.send(ScopedBridgeEvent {
                 site: event_site,
                 event: BridgeEvent {
                     canonical_id: None,
                     event_name: "surface".into(),
-                    data_json: val.to_string(),
+                    data_json: json!({"connected": val["connected"]}).to_string(),
                 },
             });
             Ok((200, "OK", val))
@@ -3063,16 +3047,7 @@ async fn dispatch_api(
             .await?;
             let val = rt
                 .service
-                .capture_region(
-                    RequestContext {
-                        page_origin: None,
-                        caller_origin: auth.caller_origin,
-                        site: auth.site,
-                        key_id: auth.key_id,
-                        mutations_enabled: rt.cfg.allow_mutations,
-                    },
-                    body,
-                )
+                .capture_region(auth.capture_context(rt), body)
                 .await?;
             Ok((200, "OK", val))
         }
@@ -3091,6 +3066,7 @@ async fn dispatch_api(
                 .service
                 .transcribe_voice(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,
@@ -3122,6 +3098,7 @@ async fn dispatch_api(
                 .service
                 .get_session(
                     RequestContext {
+                        capture_session: None,
                         page_origin: None,
                         caller_origin: auth.caller_origin,
                         site: auth.site,

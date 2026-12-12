@@ -333,7 +333,7 @@ export class RiskTieredApprovalCockpit {
       const deployBtn = this.doc.createElement('button');
       deployBtn.type = 'button';
       deployBtn.className = 'ww-btn primary';
-      deployBtn.textContent = 'Publish Live (Gate 2)';
+      deployBtn.textContent = 'Run offline check (Gate 2)';
       deployBtn.addEventListener('click', () => this.callbacks.onDeploy?.());
       actions.appendChild(deployBtn);
     }

@@ -16,7 +16,7 @@ pub use actor::{
     CouncilRunMode, StoredMediaItem, StudioActor, StudioActorHandle, StudioBridgeService,
 };
 pub use error::{Result, StudioError};
-pub use jobs::preserve_job_backups;
+pub use jobs::{preserve_job_backups, reconcile_deployment};
 pub use shell_host::{
     STUDIO_STRICT_CSP, StudioRuntimeConfig, StudioShellConfig, StudioShellHost,
     ViewportBindingSpec, studio_csp_for_bridge,

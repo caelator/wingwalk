@@ -41,6 +41,10 @@ pub struct ProjectProfile {
 }
 
 impl ProjectProfile {
+    /// Default site within each canonical project. Display names must never
+    /// participate in credential or durable job identity.
+    pub const LOCAL_SITE: &'static str = "default";
+
     /// Creates a hardened local profile rooted at `workspace_root`, failing closed with
     /// [`StudioError::InvalidProfile`] when `<workspace_root>/wingwalk.toml` exists but is a
     /// symlink, non-regular, group/world-writable, oversized, unreadable, or malformed.

@@ -78,6 +78,13 @@ pub struct AdapterCapabilities {
     pub max_images: usize,
 }
 
+impl AdapterCapabilities {
+    pub(crate) fn supports_images(&self, count: usize) -> bool {
+        count == 0
+            || (self.visual_transport != VisualTransport::Unsupported && count <= self.max_images)
+    }
+}
+
 /// Returns the capability matrix entry for `adapter`.
 #[must_use]
 pub fn adapter_capabilities(adapter: &CliAdapter) -> AdapterCapabilities {

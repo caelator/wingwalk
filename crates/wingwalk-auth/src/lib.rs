@@ -689,21 +689,22 @@ mod tests {
         let pkce_verifier = "super-secret-pkce-verifier-9876543210";
         let pkce_challenge = sha256_hex(pkce_verifier.as_bytes());
 
-        let ch = mgr
-            .issue_challenge(ChallengeIssueRequest {
-                intent: ActionIntent::SessionUnlock,
-                site: Some("studio-app".into()),
-                canonical_id: None,
-                artifact_digest: None,
-                risk_tier: RiskTier::T1LocalSource,
-                summary: "Unlock Studio session".into(),
-                rp_id: rp_id.into(),
-                ceremony_origin: ceremony_origin.into(),
-                caller_origin: caller_origin.into(),
-                result_challenge_sha256_hex: Some(pkce_challenge),
-            })
-            .unwrap();
-
+        // Two independent processes can start with the same persisted counter.
+        let second = WebAuthnManager::with_clock(mgr.policy().clone(), clock.clone()).unwrap();
+        let request = || ChallengeIssueRequest {
+            intent: ActionIntent::SessionUnlock,
+            site: Some("studio-app".into()),
+            canonical_id: None,
+            artifact_digest: None,
+            risk_tier: RiskTier::T1LocalSource,
+            summary: "Unlock Studio session".into(),
+            rp_id: rp_id.into(),
+            ceremony_origin: ceremony_origin.into(),
+            caller_origin: caller_origin.into(),
+            result_challenge_sha256_hex: Some(pkce_challenge.clone()),
+        };
+        let other = second.issue_challenge(request()).unwrap();
+        let ch = mgr.issue_challenge(request()).unwrap();
         let (ad, cd, sig) = sign_assertion_fixture(
             rp_id,
             ceremony_origin,
@@ -716,6 +717,45 @@ mod tests {
             .complete_assertion(&ch.request_id, &cred_id_b64, &ad, &cd, &sig)
             .unwrap();
         assert_eq!(done.expires_in_secs, WORKDAY_SESSION_CAP_SECS);
+        let (ad, cd, sig) = sign_assertion_fixture(
+            rp_id,
+            ceremony_origin,
+            &other.challenge_b64url,
+            0x05,
+            11,
+            &cred_sk,
+        );
+        assert!(
+            second
+                .complete_assertion(&other.request_id, &cred_id_b64, &ad, &cd, &sig)
+                .is_err()
+        );
+        assert_eq!(load_keys(&keys_path).unwrap()[0].sign_count, 11);
+        // Another enrollment must survive the next assertion from the older manager.
+        let mut both = load_keys(&keys_path).unwrap();
+        let mut extra = both[0].clone();
+        extra.id = "extra-passkey".into();
+        extra.credential_id_b64url = encode_b64url(b"second-credential");
+        extra.auth_tier = AuthTier::PlatformPasskey;
+        extra.attestation_verified = false;
+        both.push(extra.clone());
+        save_keys(&keys_path, &both).unwrap();
+        assert!(
+            !WebAuthnManager::with_clock(mgr.policy().clone(), clock.clone())
+                .unwrap()
+                .needs_enrollment()
+        );
+        let mut incompatible = mgr.policy().clone();
+        incompatible.keys_path = dir.join("platform.toml");
+        save_keys(&incompatible.keys_path, std::slice::from_ref(&extra)).unwrap();
+        assert!(matches!(
+            WebAuthnManager::with_clock(incompatible.clone(), clock.clone()),
+            Err(AuthError::PolicyViolation(_))
+        ));
+        assert_eq!(
+            load_keys(&incompatible.keys_path).unwrap(),
+            vec![extra.clone()]
+        );
 
         // Wrong caller origin or wrong PKCE verifier MUST fail WITHOUT consuming the result.
         assert!(
@@ -756,6 +796,11 @@ mod tests {
 
         // Non-refreshing `is_session_active` MUST NOT reset the 1h idle timer.
         clock.advance_ms(3_500_000); // 58m20s
+        let view = mgr
+            .session_snapshot(&sess_tok, caller_origin, Some("studio-app"))
+            .unwrap();
+        assert_eq!(view.key_id, "key-sess");
+        assert_eq!(view.remaining_idle_secs, 100);
         assert!(mgr.is_session_active(&sess_tok, caller_origin, Some("studio-app")));
         clock.advance_ms(120_000); // now 60m20s idle -> expired!
         assert!(!mgr.is_session_active(&sess_tok, caller_origin, Some("studio-app")));
@@ -957,6 +1002,7 @@ mod tests {
             .is_err()
         );
 
+        assert!(load_keys(&keys_path).unwrap().contains(&extra));
         let _ = fs::remove_dir_all(&dir);
     }
 

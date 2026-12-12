@@ -125,7 +125,27 @@ pub async fn run_command_captured(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()?;
+    // Tokio may also return an error while registering pipes or watching
+    // an already-spawned child. Only exec-specific errors prove no start.
+    let mut child = cmd.spawn().map_err(|e| {
+        #[cfg(unix)]
+        if matches!(
+            e.raw_os_error(),
+            Some(
+                libc::ENOENT
+                    | libc::ENOEXEC
+                    | libc::EACCES
+                    | libc::ENOTDIR
+                    | libc::ENAMETOOLONG
+                    | libc::ELOOP
+                    | libc::E2BIG
+                    | libc::ETXTBSY
+            )
+        ) {
+            return SandboxError::Spawn(e);
+        }
+        SandboxError::Io(e)
+    })?;
     let mut group = ProcessGroup(child.id());
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();

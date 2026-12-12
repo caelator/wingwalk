@@ -6,6 +6,9 @@
 //! and private `OwnedRuntime` with a single-owner actor running on an injected Tokio `Handle`,
 //! monotonic [`RunGeneration`] fencing against stale task overwrites, and durable WAL + disk backups.
 
+mod verification;
+use verification::{LiveInputs, verify_copy};
+
 use crate::diff::{
     DiffClassificationContext, FileDiffInput, PatchDiffBundle, compute_patch_bundle,
 };
@@ -279,7 +282,7 @@ impl StagingDirGuard {
         let sandbox = EphemeralSandbox::new("stage")?;
         let path = sandbox.path().join("tree");
         fs::create_dir(&path)?;
-        copy_dir_filtered(workspace_root, &path)?;
+        copy_dir_filtered(workspace_root, &path, true)?;
         Ok(Self {
             path,
             _sandbox: sandbox,
@@ -287,15 +290,14 @@ impl StagingDirGuard {
     }
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
+fn copy_dir_filtered(src: &Path, dst: &Path, at_root: bool) -> Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
+        let ft = entry.file_type()?;
+        if crate::merkle::excluded_from_staging(&name, ft.is_dir(), at_root) {
             continue;
         }
-        let ft = entry.file_type()?;
         if ft.is_symlink() {
             continue;
         }
@@ -303,7 +305,7 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
         let dst_path = dst.join(&name);
         if ft.is_dir() {
             fs::create_dir_all(&dst_path)?;
-            copy_dir_filtered(&src_path, &dst_path)?;
+            copy_dir_filtered(&src_path, &dst_path, false)?;
         } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
@@ -318,6 +320,7 @@ pub struct VerificationJob {
     patch_root: PathBuf,
     patch_sha256: String,
     snapshot: (String, String),
+    live_inputs: Arc<LiveInputs>,
     commands: Vec<Vec<String>>,
     cancel: watch::Receiver<bool>,
 }
@@ -343,7 +346,15 @@ async fn run_check(root: &Path, argv: &[String], cancel: watch::Receiver<bool>) 
     let bin = resolve_command_binary(binary)?;
     let args: Vec<OsString> = argv[1..].iter().map(OsString::from).collect();
     let sb = EphemeralSandbox::new("verify")?;
-    let cmd = confined_build_command(&SandboxContext::new(), &bin, root, sb.path(), &args)?;
+    let mut cmd = confined_build_command(&SandboxContext::new(), &bin, root, sb.path(), &args)?;
+    // Seatbelt allows writes beneath tmp, not the sandbox's sibling home.
+    // Keep tools' user caches private without giving a check access to the
+    // launcher's shared build output directory.
+    let home = sb.path().join("tmp/home");
+    wingwalk_sandbox::ensure_private_dir(&home)?;
+    cmd.env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env_remove("CARGO_TARGET_DIR");
     let (code, _, _) = run_command_streaming(
         cmd,
         None,
@@ -358,26 +369,14 @@ async fn run_check(root: &Path, argv: &[String], cancel: watch::Receiver<bool>) 
 
 impl VerificationJob {
     pub async fn run(self) -> Result<VerificationResult> {
-        let mut passed = true;
-        for command in &self.commands {
-            if *self.cancel.borrow() || self.cancel.has_changed().is_err() {
-                return Err(RepairError::Canceled);
-            }
-            if snapshot_identity(&self.patch_root)? != self.snapshot {
-                return Err(RepairError::ToctouViolation(
-                    "staged tree changed before verification".into(),
-                ));
-            }
-            if !run_check(&self.patch_root, command, self.cancel.clone()).await? {
-                passed = false;
-                break;
-            }
-        }
-        if snapshot_identity(&self.patch_root)? != self.snapshot {
-            return Err(RepairError::ToctouViolation(
-                "verification changed the staged tree".into(),
-            ));
-        }
+        let passed = verify_copy(
+            &self.patch_root,
+            &self.snapshot,
+            Some(&self.live_inputs),
+            &self.commands,
+            self.cancel.clone(),
+        )
+        .await?;
         Ok(VerificationResult { job: self, passed })
     }
 }
@@ -387,6 +386,7 @@ struct ActiveStaging {
     patch_root: PathBuf,
     isolation_guard: Option<IsolationGuard>,
     before_snapshot: MerkleSnapshot,
+    live_inputs: Option<Arc<LiveInputs>>,
     /// When running in-place (`!isolated_worktree`), pre-existing files are backed up to disk
     /// BEFORE mutation so reject can restore even `> 2 MiB` files without ever deleting them!
     in_place_backup_id: Option<String>,
@@ -806,14 +806,18 @@ impl WorkspaceActor {
         let generation = self.alloc_gen();
         let now_ms = self.clock.now_ms();
 
+        let baseline = if self.policy.isolated_worktree {
+            let live = snapshot_merkle_tree(&ws_root)?;
+            let identity = LiveInputs::capture(&ws_root, &live)?;
+            Some((identity, live))
+        } else {
+            None
+        };
         let (patch_root, isolation_guard, isolated_worktree) = if self.policy.isolated_worktree {
             let guard = if ws_root.join(".git").exists() {
-                match WorktreeGuard::create(&ws_root, self.clock.as_ref()) {
-                    Ok(wt) => IsolationGuard::Worktree(wt),
-                    Err(_) => {
-                        IsolationGuard::StagingCopy(StagingDirGuard::copy_workspace(&ws_root)?)
-                    }
-                }
+                // A raw copy would silently expose ignored and untracked files to
+                // the patch writer if Git could not create a clean checkout.
+                IsolationGuard::Worktree(WorktreeGuard::create(&ws_root, self.clock.as_ref())?)
             } else {
                 IsolationGuard::StagingCopy(StagingDirGuard::copy_workspace(&ws_root)?)
             };
@@ -824,6 +828,25 @@ impl WorkspaceActor {
         };
 
         let before_snapshot = snapshot_merkle_tree(&patch_root)?;
+        let live_inputs = if let Some((identity, live)) = baseline {
+            // A worktree excludes untracked files. Bind them to the live
+            // fingerprint without exposing them to the staging provider.
+            if before_snapshot
+                .entries
+                .iter()
+                .any(|(path, entry)| live.entries.get(path) != Some(entry))
+            {
+                return Err(RepairError::ToctouViolation(
+                    "isolated inputs differ from the original workspace".into(),
+                ));
+            }
+            if self.policy.verify_cmd.is_some() || self.policy.build_cmd.is_some() {
+                identity.check_isolation(&live, &before_snapshot)?;
+            }
+            Some(Arc::new(identity))
+        } else {
+            None
+        };
 
         // When operating in-place (`!isolated_worktree`), stream-backup every existing file in
         // `before_snapshot` to disk BEFORE mutation so reject NEVER loses or deletes `> 2 MiB` files!
@@ -860,6 +883,7 @@ impl WorkspaceActor {
             patch_root: patch_root.clone(),
             isolation_guard,
             before_snapshot,
+            live_inputs,
             in_place_backup_id,
             touched: Vec::new(),
             patch_sha256: None,
@@ -959,6 +983,7 @@ impl WorkspaceActor {
             patch_root: lease.patch_root.clone(),
             patch_sha256: approved_patch_sha256.to_owned(),
             snapshot: lease.snapshot.clone().ok_or(RepairError::Canceled)?,
+            live_inputs: lease.live_inputs.clone().ok_or(RepairError::Canceled)?,
             commands,
             cancel: lease.cancel_tx.subscribe(),
         }))
@@ -1008,7 +1033,7 @@ impl WorkspaceActor {
         session_id: &CanonicalProblemId,
         expected_gen: RunGeneration,
     ) -> Result<bool> {
-        let patch_root = {
+        let (patch_root, live_inputs) = {
             let rec = self
                 .sessions
                 .get(session_id.as_str())
@@ -1026,28 +1051,40 @@ impl WorkspaceActor {
                     actual: active.generation.0,
                 });
             }
-            active.patch_root.clone()
+            (active.patch_root.clone(), active.live_inputs.clone())
         };
 
-        let mut ran_any = false;
-        let mut all_ok = true;
-        if let Some(ref vcmd) = self.policy.verify_cmd.clone() {
-            ran_any = true;
-            if !self.run_confined_command(&patch_root, vcmd)? {
-                all_ok = false;
-            }
-        }
-        if all_ok && let Some(ref bcmd) = self.policy.build_cmd.clone() {
-            ran_any = true;
-            if !self.run_confined_command(&patch_root, bcmd)? {
-                all_ok = false;
-            }
-        }
-        if !ran_any {
+        let commands: Vec<_> = self
+            .policy
+            .verify_cmd
+            .iter()
+            .chain(&self.policy.build_cmd)
+            .cloned()
+            .collect();
+        if commands.is_empty() {
             return Err(RepairError::PolicyViolation(
                 "no verify_cmd or build_cmd configured in RepairPolicy".into(),
             ));
         }
+        let expected = snapshot_identity(&patch_root)?;
+        let all_ok = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let (_tx, rx) = watch::channel(false);
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(verify_copy(
+                            &patch_root,
+                            &expected,
+                            live_inputs.as_deref(),
+                            &commands,
+                            rx,
+                        ))
+                })
+                .join()
+                .map_err(|_| RepairError::Canceled)?
+        })?;
 
         if let Some(rec) = self.sessions.get_mut(session_id.as_str()) {
             if let Some(ref mut active) = rec.staging
@@ -1083,8 +1120,6 @@ impl WorkspaceActor {
         let allowed_exts = self.policy.allowed_extensions.clone();
         let auto_verify = self.policy.auto_test_in_worktree
             && (self.policy.verify_cmd.is_some() || self.policy.build_cmd.is_some());
-        let verify_cmd_opt = self.policy.verify_cmd.clone();
-        let build_cmd_opt = self.policy.build_cmd.clone();
 
         {
             let rec = self
@@ -1108,32 +1143,9 @@ impl WorkspaceActor {
             }
         }
 
-        let auto_verify_result = if auto_verify {
-            let patch_root = self
-                .sessions
-                .get(session_id.as_str())
-                .and_then(|r| r.staging.as_ref())
-                .map(|s| s.patch_root.clone())
-                .ok_or_else(|| RepairError::InvalidTransition {
-                    session_id: session_id.as_str().to_owned(),
-                    detail: "no active staging lease".into(),
-                })?;
-            let mut ok = true;
-            if let Some(ref vcmd) = verify_cmd_opt
-                && !self.run_confined_command(&patch_root, vcmd)?
-            {
-                ok = false;
-            }
-            if ok
-                && let Some(ref bcmd) = build_cmd_opt
-                && !self.run_confined_command(&patch_root, bcmd)?
-            {
-                ok = false;
-            }
-            Some(ok)
-        } else {
-            None
-        };
+        if auto_verify {
+            self.verify_staged(session_id, expected_gen)?;
+        }
 
         let rec = self
             .sessions
@@ -1153,7 +1165,7 @@ impl WorkspaceActor {
             });
         }
         // Caller-supplied assertions cannot attest that a command actually ran.
-        let effective_verify_passed = auto_verify_result.or(active.worktree_verify_passed);
+        let effective_verify_passed = active.worktree_verify_passed;
 
         let after_snapshot = snapshot_merkle_tree(&active.patch_root)?;
         let snap_diff = diff_merkle_snapshots(&active.before_snapshot, &after_snapshot);
@@ -1450,6 +1462,13 @@ impl WorkspaceActor {
                                 &staged.touched,
                                 &staged.live_before_digests,
                             )
+                            .and_then(|()| {
+                                staged
+                                    .live_inputs
+                                    .as_ref()
+                                    .ok_or(RepairError::Canceled)?
+                                    .validate(&ws_root, None)
+                            })
                             .err()
                         } else {
                             None
@@ -1521,11 +1540,21 @@ impl WorkspaceActor {
                 )
                 .and_then(|manifest| {
                     before_apply(&manifest)?;
+                    // Backups and the durable job checkpoint can take time.
+                    // Recheck as close to the writes as possible under the lock.
+                    let live = staged.live_inputs.as_ref().ok_or(RepairError::Canceled)?;
+                    live.validate(&ws_root, None)?;
                     self.journal.apply_staged(
                         manifest,
                         &staged.patch_root,
                         &staged.live_before_digests,
                         verified_flag,
+                        || {
+                            live.validate(
+                                &ws_root,
+                                Some((&staged.before_snapshot, &staged.touched)),
+                            )
+                        },
                     )
                 });
             match result {
@@ -1561,9 +1590,11 @@ impl WorkspaceActor {
                         rel_path: rel_str.clone(),
                         existed_before: false,
                         before_sha256: None,
+                        before_mode: None,
                         before_size: 0,
                         backup_blob: None,
                         applied_sha256: None,
+                        applied_mode: None,
                         applied_deleted: false,
                     });
                 }
@@ -1719,6 +1750,34 @@ impl WorkspaceActor {
                     backup_id,
                 };
             }
+        }
+        Ok(outcome)
+    }
+
+    /// Durable history is scoped to the actual project, independently of
+    /// the bounded map of active threads. Legacy entries require WAL evidence.
+    pub fn undo_history(&self) -> Result<Vec<BackupManifest>> {
+        let _transaction = transaction_lock(self.journal.root_dir())?;
+        let (_, mut backups) = self
+            .journal
+            .workspace_backups(&self.policy.workspace_root, false)?;
+        backups.retain(|entry| !entry.files.is_empty());
+        Ok(backups)
+    }
+
+    pub fn restore_retained(&mut self, expected: &BackupManifest) -> Result<UndoOutcome> {
+        let outcome = self
+            .journal
+            .restore_retained(&self.policy.workspace_root, expected)?;
+        if matches!(outcome, UndoOutcome::Restored { .. })
+            && let Some(rec) = self.sessions.get_mut(&expected.session_id)
+            && matches!(&rec.repair, RepairState::Applied {backup_id,..} if *backup_id==expected.backup_id)
+        {
+            rec.recovered_undo = None;
+            rec.repair = RepairState::Reverted {
+                generation: RunGeneration(expected.generation),
+                backup_id: expected.backup_id.clone(),
+            };
         }
         Ok(outcome)
     }
@@ -2273,9 +2332,11 @@ fn revert_in_place_with_created(
                 rel_path: created,
                 existed_before: false,
                 before_sha256: None,
+                before_mode: None,
                 before_size: 0,
                 backup_blob: None,
                 applied_sha256: None,
+                applied_mode: None,
                 applied_deleted: false,
             });
         }

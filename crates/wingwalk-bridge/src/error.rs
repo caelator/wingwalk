@@ -17,6 +17,9 @@ pub enum BridgeError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    #[error("deployment ID retired. A new operation needs fresh approval")]
+    RetiredOperation,
+
     #[error("not found: {0}")]
     NotFound(String),
 
@@ -55,7 +58,7 @@ impl BridgeError {
         match self {
             Self::BadRequest(_) => (400, "Bad Request"),
             Self::Unauthorized(_) => (401, "Unauthorized"),
-            Self::Forbidden(_) => (403, "Forbidden"),
+            Self::Forbidden(_) | Self::RetiredOperation => (403, "Forbidden"),
             Self::NotFound(_) => (404, "Not Found"),
             Self::MethodNotAllowed(_) => (405, "Method Not Allowed"),
             Self::RequestTimeout(_) => (408, "Request Timeout"),

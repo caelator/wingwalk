@@ -4,7 +4,7 @@
 
 **Walk out onto the wing and repair whatever you're running mid-flight.** · **[walkthewing.com](https://walkthewing.com)**
 
-Wingwalk helps developers capture a problem, ask configured AI providers for a diagnosis, review a proposed diff and verify it in isolation before changing local files. See the [remediation plan](PRODUCTION-PLAN.md) for the current release status and remaining hardware checks.
+Wingwalk helps developers capture a problem, ask configured AI providers for a diagnosis, review a proposed diff and verify it in isolation before changing local files. See the [RC2 remediation plan](RC2-REMEDIATION.md) for the release criteria and remaining hardware checks, and the [earlier production plan](PRODUCTION-PLAN.md) for the initial work.
 
 [![Pure Rust](https://img.shields.io/badge/Rust-edition_2024_workspace_(19_crates)-orange?style=flat-square)](Cargo.toml)
 [![Safe Rust](https://img.shields.io/badge/unsafe-forbidden-brightgreen?style=flat-square)](src/lib.rs)
@@ -50,7 +50,7 @@ flowchart TD
 
 | Component | Path | Role |
 |---|---|---|
-| **`wingwalk` CLI** | [`crates/wingwalk-cli`](crates/wingwalk-cli) | Canonical CLI (`app`, `init`, `serve`, `key`, `security`, `nmh-install`, `migrate`, `clean`). |
+| **`wingwalk` CLI** | [`crates/wingwalk-cli`](crates/wingwalk-cli) | Canonical CLI (`app`, `init`, `serve`, `key`, `security`, `nmh-install`, `migrate`, `clean`, `reconcile-deploy`). |
 | **`wingwalk-app`** | [`crates/wingwalk-app`](crates/wingwalk-app) | Thin Studio launcher owning a single multi-thread Tokio runtime (never calls `rt.enter()` on the GUI thread), running startup migration & orphan GC. |
 | **`wingwalk-nmh`** | [`crates/wingwalk-nmh`](crates/wingwalk-nmh) | Chrome/Chromium/Arc/Brave Native Messaging Host (4-byte native-endian framed stdio <-> `0o600` UDS/loopback bridge). |
 | **`wingwalk` facade** | [`src/lib.rs`](src/lib.rs) | Re-exports modular crates + 2-line embeddable `WingwalkPlugin` (`egui` feature, fail-closed in release unless `--features release-embed`). |
@@ -103,6 +103,8 @@ Skip `init` for an existing project configuration. Open the printed `shellUrl` u
 
 ### Unlock and authorize live work
 
+When switching a passkey-only installation to hardware-only authentication, preserve the current store. If startup reports no eligible hardware credential, choose a new, unused private filename such as `keys_path = "hardware-keys.toml"` under `[webauthn]`. Configure hardware attestation trust and restart for enrollment. Keep the old file for the old policy. A mixed store with an eligible hardware key can continue to use it. A concurrent enrollment or a busy credential store may require a fresh ceremony after the other writer finishes.
+
 1. Set `[webauthn].trust_anchors_pem_path` to the trusted authenticator certificate bundle, or configure `pinned_leaf_fingerprints_sha256`. Relative certificate paths resolve inside the project. Set `keys_path` only to a TOML filename directly under the private config directory. The launcher's explicit `--webauthn-mode` controls enforcement and defaults to strict even if the project requests a lower setting.
 2. Restart Studio. On first registration follow the shell link to `/auth?enroll=1` and enter the single-use code from the private file identified by `enrollmentFile`. Keep that file private. Complete the key ceremony, unlock, and check the selected workspace. Restart to change bridge, authentication or council policy.
 3. In `wingwalk.toml`, enable only trusted providers. An installed executable alone does not enable a seat. The example below uses one configured seat for parallel diagnosis. Choose the adapter you have tested. A Murderboard requires multiple available seats.
@@ -117,13 +119,23 @@ timeout_secs = 90
 
 Live commands run with an isolated home and no direct network access. On macOS the launching operator can set `WINGWALK_COUNCIL_PROXY_PORT` to a dedicated, restricted loopback proxy which must enforce approved provider destinations and supply any required credentials. Verify provider compatibility first. On Linux the CLI runs in an isolated network namespace. Keychain-only adapters remain unavailable without explicit opt-in. Antigravity discovery accepts only `agy-guard`. No provider login is automatic.
 
+Image requests require a provider that accepts the supplied evidence. Retries use the same evidence. In a panel review, the selected supporting provider must remain available to write the proposed fix. A malformed vote, inconsistent blocker or missing writer can stop this workflow.
+
 4. Keep `repair.isolated_worktree` and `repair.require_diff_approval` enabled. Configure `verify_cmd` and `build_cmd` as argument arrays for your project. Studio runs both after approval even if automatic testing was requested. Enable mutations only for the intended trusted workspace.
 
 ```bash
 cargo run --locked -p wingwalk-cli --bin wingwalk -- app --workspace "$PROJECT" --live --allow-mutations
 ```
 
+Checks run on a disposable copy. For a Git project, start from a valid commit and keep the index clean. A worktree creation failure stops staging. If the workspace inputs, file modes or checkout change after staging, review and restage the change. Checks exclude Git control data, private `.wingwalk/` state, `target/` and `node_modules/`. Tracked files there, symlink inputs and source files missing from isolated staging can prevent verification. An untracked `wingwalk.toml` can be copied separately to the offline verifier. New outputs in `dist/`, `.build/`, `.pytest_cache/`, `__pycache__/`, `build/` and `coverage/` stay in the disposable copy. Existing staged inputs remain protected.
+
 Explain a problem and stage a fixable diagnosis. Simulation requires explicit manual edits. Review the digest, commands and risk. High-impact repairs require acknowledgment. Critical repairs also require `APPLY <canonicalId>`. A blocked review cannot be overridden. Undo preserves conflicts and retains recovery backups. Deleting a thread clears its transient data and keeps the repair journal. An applied repair can therefore return in undo history after restart. Private attachments are released when the active job exits. Older files under `journal/explain-media` are not removed by this upgrade.
+
+For an older change, open **Jobs & undo** and choose **Load undo history**. Scan older pages, check the thread, generation and backup ID, then choose **Review undo** and **Confirm undo**. Complete the authorization prompt. Undo refuses conflicting edits. Undo overlapping changes newest first. New backups retain ordinary Unix permission bits. Check permissions manually for legacy backups whose original modes were never recorded. A missing original mode may require a private `0600` fallback.
+
+API clients can POST `{}` to `/api/undo/history` and request another page with `{"after":"<next>"}`. Each page contains up to 25 records. Submit the exact `canonicalId`, `backupId` and `generation` to `/api/revert`. Refresh if an entry expired or was already restored.
+
+Capture and Watch use separate 15-second leases tied to the authenticated session. Closing the controller or losing its heartbeat ends collection when the lease expires. Locking Studio releases its capture resources. Start a new Watch if the old one expired. A reconnecting controller can recover its own active Watch. Update the extension and Studio together. Custom clients must send a positive, contiguous `clientSeq` starting at 1 with each `POST /api/watch/event`. Retry the same event with the same sequence until `ackThrough` covers it. Send `{"watchId":"<id>"}` to `POST /api/watch/heartbeat` during quiet periods, well within the lease.
 
 The deploy command runs **offline** on a separate copy of the committed Git tree. Commit the selected repair before using it. Configured checks run on another clean copy. With `require_signed_head = true`, supply a trusted `allowed_signers_path` for SSH signature verification. Network publishing and trees containing symlinks or submodules are unsupported.
 
@@ -131,7 +143,11 @@ If a deployment times out, check the target before starting another operation. K
 
 ### Recover a long-running operation
 
-Open **Jobs** in Studio after a refresh, timeout or restart. Check the latest state and the session before submitting more work. A disconnected client does not stop the server. Cancellation is available during diagnosis, staging, verification and deployment checks. Once finalization or live writes begin, the operation must finish or be reconciled. A cancelled verification leaves the proposed repair in review.
+An offline success reports `offlineValidated: true` and `networkEnabled: false`. The legacy `deployed` field records command completion only. A proven failure to launch retires the reserved operation ID. For a genuinely uncertain command, follow [offline command reconciliation](docs/reconcile-deploy.md). Operator review records the outcome and keeps the ID spent. It never reruns the command.
+
+Open **Jobs & undo** in Studio after a refresh, timeout or restart. Check the latest state and the session before submitting more work. A disconnected client does not stop the server. Cancellation is available during diagnosis, staging, verification and deployment checks. Once finalization or live writes begin, the operation must finish or be reconciled. A cancelled verification leaves the proposed repair in review.
+
+Direct launch and ordinary folder selection use the `default` site, independently of the project label. Jobs remain scoped by canonical workspace, origin, site and key. To view an older job created under a named site, POST `{"workspace":"<absolute folder>","id":"<original site>"}` to `/api/studio/profile`, then unlock under that same site and key. Historical records are never merged by label. Reading job status, session lists, undo history or Studio state does not extend an idle login.
 
 API clients can supply a random `operationId` on explain, stage, approve and deploy. Keep it until the outcome is known. Status calls require the same authenticated project, site and caller. An active cancellation must go to the originating Studio instance. Use an authenticated POST to these endpoints.
 
@@ -151,7 +167,7 @@ Limits apply across projects sharing a journal. New work stops at a limit when d
 |---|---|
 | Jobs | Up to 16 concurrent jobs, plus 256 recent terminal records for up to seven days. Uncertain records are kept separately. At 256 unresolved outcomes, new approvals and deployments stop. Status records omit prompts, patches, credentials, output and media. |
 | Deployment receipts | Each completed command retains only hashed identifiers and its action digest for replay protection. There are 256 archive shards with up to 1,024 entries each. Unresolved claim files remain protected. New commands stop when a shard or the 1,024 loose receipt limit fills. |
-| Repair log | At 16 MiB, rotation keeps up to 8 MiB of recent records plus the sequence, workspace generations and evidence needed by retained backups. An individual record cannot exceed 4 MiB. |
+| Repair log | At 16 MiB, rotation keeps up to 8 MiB of recent records plus the sequence, workspace generations and evidence needed by retained backups. An individual record cannot exceed 4 MiB. Recovery finishes a pending append or preserves a legacy incomplete tail in `wal.torn.ndjson`. Archive that file privately before retrying if a previous recovery already created it. Corrupt complete records block recovery. |
 | Undo | The default expiry is seven days. New backups share limits of 4,096 directories, 65,536 files, 1 GiB of stored blobs and 64 MiB of metadata including growth reserves. A manifest is limited to 16 MiB. Recovery and undo remain available at the admission limit. |
 
 Startup and `wingwalk clean --workspace "$PROJECT"` reclaim recognized abandoned staging directories and expired backups. They preserve live owners, leased undo entries, unfinished transactions and unknown files. If you launch with a custom config directory, pass `--journal-dir "$CONFIG_DIR/journal"` to clean. Earlier versions left image and speech copies in a shared journal without workspace ownership. To explicitly remove recognized expired private copies across **all projects in that journal**, add `--purge-legacy-media`. The default age is seven days and the minimum is 24 hours. Close older Wingwalk versions first.

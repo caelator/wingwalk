@@ -364,6 +364,12 @@ struct ManagerState {
     gate_approvals: Vec<GateApproval>,
 }
 
+fn eligible_hardware_key(key: &EnrolledKey) -> bool {
+    key.auth_tier == AuthTier::HardwareKeyStrict
+        && key.attestation_verified
+        && !key.legacy_unattested
+}
+
 /// Thread-safe WebAuthn manager owning enrolled keys, challenges, sessions, and gate approvals.
 pub struct WebAuthnManager {
     policy: WebAuthnPolicy,
@@ -380,6 +386,15 @@ impl WebAuthnManager {
     /// Creates a [`WebAuthnManager`] with an injected [`Clock`] (e.g., [`wingwalk_core::MockClock`]).
     pub fn with_clock(policy: WebAuthnPolicy, clock: Arc<dyn Clock>) -> Result<Self> {
         let keys = load_keys(&policy.keys_path)?;
+        if policy.mode != WebAuthnMode::Off
+            && policy.auth_tier == AuthTier::HardwareKeyStrict
+            && keys.iter().any(|key| !key.legacy_unattested)
+            && !keys.iter().any(eligible_hardware_key)
+        {
+            return Err(AuthError::PolicyViolation(
+                "no eligible hardware credential in the existing store. Preserve the store, configure a separate unused [webauthn].keys_path filename and trusted attestation settings, then restart to enroll a hardware key".into()
+            ));
+        }
         Ok(Self {
             policy,
             clock,
@@ -496,6 +511,37 @@ impl WebAuthnManager {
         })
     }
 
+    /// Reload after taking the cross-process lock. Never replace a newer
+    /// counter or erase a key that was enrolled by a different launcher.
+    fn locked_keys(&self, known: &[EnrolledKey]) -> Result<(std::fs::File, Vec<EnrolledKey>)> {
+        let parent = self
+            .policy
+            .keys_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let lock = wingwalk_core::migrate::lock_key_store(parent)?;
+        let current = load_keys(&self.policy.keys_path)?;
+        // An external removal or replacement needs a fresh authorization context.
+        if known.iter().any(|old| {
+            !current.iter().any(|k| {
+                k.id == old.id
+                    && k.credential_id_b64url == old.credential_id_b64url
+                    && k.pubkey_sec1_hex == old.pubkey_sec1_hex
+                    && k.sign_count >= old.sign_count
+                    && k.auth_tier == old.auth_tier
+                    && k.attestation_verified == old.attestation_verified
+                    && k.legacy_unattested == old.legacy_unattested
+            })
+        }) {
+            return Err(AuthError::PolicyViolation(
+                "credential store changed, restart Wingwalk".into(),
+            ));
+        }
+        Ok((lock, current))
+    }
+
     /// Completes a registration ceremony, verifies attestation, and atomically persists `keys.toml`.
     pub fn complete_registration(
         &self,
@@ -532,8 +578,13 @@ impl WebAuthnManager {
         })?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .keys
+        let (_store_lock, mut next_keys) = self.locked_keys(&guard.keys)?;
+        if guard.keys.len() != next_keys.len() {
+            return Err(AuthError::PolicyViolation(
+                "another enrollment completed, restart Wingwalk and authorize again".into(),
+            ));
+        }
+        if next_keys
             .iter()
             .any(|k| k.credential_id_b64url == enrolled.credential_id_b64url)
         {
@@ -541,7 +592,6 @@ impl WebAuthnManager {
                 "authenticator credential is already enrolled".into(),
             ));
         }
-        let mut next_keys = guard.keys.clone();
         next_keys.push(enrolled.clone());
         save_keys(&self.policy.keys_path, &next_keys)?;
         guard.keys = next_keys;
@@ -643,11 +693,7 @@ impl WebAuthnManager {
             .iter()
             .filter(|k| match self.policy.auth_tier {
                 AuthTier::PlatformPasskey => true,
-                AuthTier::HardwareKeyStrict => {
-                    k.auth_tier == AuthTier::HardwareKeyStrict
-                        && k.attestation_verified
-                        && !k.legacy_unattested
-                }
+                AuthTier::HardwareKeyStrict => eligible_hardware_key(k),
             })
             .map(|k| k.credential_id_b64url.clone())
             .collect();
@@ -718,6 +764,8 @@ impl WebAuthnManager {
             .remove(request_id)
             .ok_or_else(|| AuthError::Expired("assertion challenge not found or expired".into()))?;
 
+        let (_store_lock, current) = self.locked_keys(&guard.keys)?;
+        guard.keys = current;
         let key_idx = guard
             .keys
             .iter()
@@ -938,6 +986,26 @@ impl WebAuthnManager {
         origin: &str,
         site: Option<&str>,
     ) -> Option<SessionSnapshot> {
+        self.inspect_session(token, origin, site, true)
+    }
+
+    /// Return the owner for background reads without renewing the idle lease.
+    pub fn session_snapshot(
+        &self,
+        token: &str,
+        origin: &str,
+        site: Option<&str>,
+    ) -> Option<SessionSnapshot> {
+        self.inspect_session(token, origin, site, false)
+    }
+
+    fn inspect_session(
+        &self,
+        token: &str,
+        origin: &str,
+        site: Option<&str>,
+        refresh: bool,
+    ) -> Option<SessionSnapshot> {
         let now_mono = self.clock.monotonic_ms();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::gc_locked(&mut guard, now_mono);
@@ -946,11 +1014,15 @@ impl WebAuthnManager {
             if ct_eq(sess.token.expose_secret(), token.as_bytes())
                 && sess.matches_scope(origin, site)
             {
-                sess.last_used_mono_ms = now_mono;
+                if refresh {
+                    sess.last_used_mono_ms = now_mono;
+                }
                 let rem_abs_ms = sess
                     .abs_limit_ms
                     .saturating_sub(now_mono.saturating_sub(sess.created_at_mono_ms));
-                let rem_idle_ms = sess.idle_limit_ms;
+                let rem_idle_ms = sess
+                    .idle_limit_ms
+                    .saturating_sub(now_mono.saturating_sub(sess.last_used_mono_ms));
                 return Some(SessionSnapshot {
                     origin: sess.origin.clone(),
                     site: sess.site.clone(),

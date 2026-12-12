@@ -26,6 +26,8 @@ const WAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const WAL_RECENT_BYTES: u64 = WAL_MAX_BYTES / 2;
 const WAL_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const WAL_TEMP: &str = ".wal.compacting";
+const WAL_PENDING: &str = ".wal.pending";
+const WAL_EVIDENCE: &str = "wal.torn.ndjson";
 
 const MAX_BACKUPS: usize = 4096;
 const MAX_BACKUP_FILES: usize = 65_536;
@@ -164,11 +166,17 @@ pub struct BackupFileEntry {
     pub existed_before: bool,
     /// Streaming SHA-256 digest of the original pre-patch file (if `existed_before`).
     pub before_sha256: Option<String>,
+    /// Unix rwx bits are per path, even when two files share a backup blob.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_mode: Option<u32>,
     pub before_size: u64,
     /// Relative path inside `backups/<id>/` to the content-addressed backup blob (if `existed_before`).
     pub backup_blob: Option<String>,
     /// Streaming SHA-256 digest recorded right after the patch was applied (for 3-way undo check).
     pub applied_sha256: Option<String>,
+    /// Protect post-promotion permission changes in the three-way undo check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_mode: Option<u32>,
     /// True when applying the patch deleted the file.
     pub applied_deleted: bool,
 }
@@ -209,6 +217,19 @@ pub struct BackupManifest {
     pub workspace_root: PathBuf,
     pub patch_sha256: String,
     pub files: Vec<BackupFileEntry>,
+}
+
+impl BackupManifest {
+    pub(crate) fn has_valid_modes(&self) -> bool {
+        (2..=4).contains(&self.schema_version)
+            && self.files.iter().all(|entry| {
+                entry.before_mode.is_none_or(|m| m <= 0o777)
+                    && entry.applied_mode.is_none_or(|m| m <= 0o777)
+                    && (self.schema_version < 4
+                        || (entry.before_mode.is_some() == entry.existed_before
+                            && entry.applied_mode.is_some() == entry.applied_sha256.is_some()))
+            })
+    }
 }
 
 /// Outcome of a 3-way checked undo operation.
@@ -339,7 +360,7 @@ fn locked_wal(root: &Path) -> Result<(File, File)> {
     let guard = locked_file(&root.join(".wal.lock"))?;
     let path = root.join("wal.ndjson");
     let creating = !path.try_exists()?;
-    if creating && root.join(WAL_TEMP).try_exists()? {
+    if creating && (root.join(WAL_TEMP).try_exists()? || root.join(WAL_PENDING).try_exists()?) {
         return Err(RepairError::PolicyViolation(
             "missing journal during compaction, preserving temporary file".into(),
         ));
@@ -347,6 +368,9 @@ fn locked_wal(root: &Path) -> Result<(File, File)> {
     let file = locked_file(&path)?;
     if creating {
         sync_parent_dir(root)?;
+    }
+    if let Some(line) = read_wal_aux(&root.join(WAL_PENDING), WAL_RECORD_BYTES)? {
+        complete_pending(root, &file, &line)?;
     }
     Ok((guard, file))
 }
@@ -376,7 +400,7 @@ impl WalCursor {
 }
 
 fn scan_wal(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     mut visit: impl FnMut(WalEntry, u64, &[u8]) -> Result<()>,
 ) -> Result<u64> {
     file.rewind()?;
@@ -428,6 +452,132 @@ fn discard_compaction_temp(root: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    Ok(())
+}
+
+/// Replacement, append intent and legacy evidence share a private scratch
+/// path. The stable sibling lock serializes publishers across processes.
+fn publish_wal_file(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    discard_compaction_temp(root)?;
+    let tmp = root.join(WAL_TEMP);
+    write_private_file(&tmp, bytes)?;
+    let mut cleanup = TempFileGuard::new(tmp.clone());
+    fs::rename(tmp, root.join(name))?;
+    cleanup.disarm();
+    sync_parent_dir(root)
+}
+
+fn read_wal_aux(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= max => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => {
+            return Err(RepairError::PolicyViolation(
+                "invalid WAL recovery file".into(),
+            ));
+        }
+    };
+    let mut buf = Vec::new();
+    backup_source(path, meta.len())?
+        .take(max + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 != meta.len() {
+        return Err(RepairError::ToctouViolation(
+            "WAL recovery file changed".into(),
+        ));
+    }
+    Ok(Some(buf))
+}
+
+fn wal_bytes(mut file: &File) -> Result<Vec<u8>> {
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.take(WAL_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > WAL_MAX_BYTES {
+        return Err(wal_full());
+    }
+    Ok(bytes)
+}
+
+fn commit_pending(root: &Path, mut file: &File, suffix: &[u8]) -> Result<()> {
+    file.write_all(suffix)?;
+    file.sync_all()?;
+    fs::remove_file(root.join(WAL_PENDING))?;
+    sync_parent_dir(root)
+}
+
+/// A durable intent describes exactly one next line. Finish only a matching
+/// prefix, or acknowledge an already-synced record without duplicating it.
+fn complete_pending(root: &Path, file: &File, line: &[u8]) -> Result<()> {
+    let invalid =
+        || RepairError::PolicyViolation("WAL append intent does not match journal".into());
+    let record: WalEntry = serde_json::from_slice(line).map_err(|_| invalid())?;
+    if line.strip_suffix(b"\n") != Some(serde_json::to_vec(&record)?.as_slice()) {
+        return Err(invalid());
+    }
+    let bytes = wal_bytes(file)?;
+    let start = if bytes.ends_with(line) {
+        bytes.len() - line.len()
+    } else {
+        bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+    };
+    let seq = scan_wal(&mut std::io::Cursor::new(&bytes[..start]), |_, _, _| Ok(()))?;
+    if start + line.len() > WAL_MAX_BYTES as usize || seq.checked_add(1) != Some(record.seq) {
+        return Err(invalid());
+    }
+    let suffix = line.strip_prefix(&bytes[start..]).ok_or_else(invalid)?;
+    commit_pending(root, file, suffix)
+}
+
+/// Older releases appended without an intent. Accept only an incomplete
+/// serialized next record following a fully validated prefix. Preserve the
+/// exact old file before publishing a replacement, never trusting scratch
+/// data to supply the missing bytes. Manifest recovery handles unfinished
+/// transactions under the workspace lock.
+fn recover_legacy_tail(root: &Path, file: &mut File) -> Result<()> {
+    if file.metadata()?.len() == 0 {
+        return Ok(());
+    }
+    file.seek(std::io::SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let mut bytes = wal_bytes(file)?;
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let (prefix, tail) = bytes.split_at(start);
+    let seq = scan_wal(&mut std::io::Cursor::new(prefix), |_, _, _| Ok(()))?;
+    let invalid =
+        || RepairError::PolicyViolation(format!("damaged journal record at offset {start}"));
+    let next = seq.checked_add(1).ok_or_else(invalid)?;
+    let expected = format!("{{\"seq\":{next},");
+    if tail.len() as u64 >= WAL_RECORD_BYTES
+        || !(tail.starts_with(expected.as_bytes()) || expected.as_bytes().starts_with(tail))
+    {
+        return Err(invalid());
+    }
+    let complete = match serde_json::from_slice::<WalEntry>(tail) {
+        Ok(entry) if entry.seq == next => true,
+        Err(err) if err.is_eof() => false,
+        _ => return Err(invalid()),
+    };
+    match read_wal_aux(&root.join(WAL_EVIDENCE), WAL_MAX_BYTES)? {
+        Some(old) if old != bytes => {
+            return Err(RepairError::PolicyViolation(
+                "another torn journal exists, archive wal.torn.ndjson before recovery".into(),
+            ));
+        }
+        Some(_) => {}
+        None => publish_wal_file(root, WAL_EVIDENCE, &bytes)?,
+    }
+    if complete {
+        bytes.push(b'\n');
+    } else {
+        bytes.truncate(start);
+    }
+    publish_wal_file(root, "wal.ndjson", &bytes)?;
+    *file = locked_file(&root.join("wal.ndjson"))?;
     Ok(())
 }
 
@@ -500,15 +650,8 @@ fn compact_wal(root: &Path, file: &mut File, append: &[u8]) -> Result<fs::Metada
         Ok(())
     })?;
     retained.extend_from_slice(append);
-    discard_compaction_temp(root)?;
-    let tmp = root.join(WAL_TEMP);
-    write_private_file(&tmp, &retained)?;
-    let mut cleanup = TempFileGuard::new(tmp.clone());
-    let path = root.join("wal.ndjson");
-    fs::rename(tmp, &path)?;
-    cleanup.disarm();
-    sync_parent_dir(root)?;
-    Ok(fs::metadata(path)?)
+    publish_wal_file(root, "wal.ndjson", &retained)?;
+    Ok(fs::metadata(root.join("wal.ndjson"))?)
 }
 
 impl JournalStore {
@@ -520,6 +663,7 @@ impl JournalStore {
         let wal = root.join("wal.ndjson");
         let (_guard, mut file) = locked_wal(&root)?;
         set_private_file_permissions(&wal)?;
+        recover_legacy_tail(&root, &mut file)?;
         let seq = scan_wal(&mut file, |_, _, _| Ok(()))?;
         discard_compaction_temp(&root)?;
         let mut metadata = file.metadata()?;
@@ -598,8 +742,9 @@ impl JournalStore {
         let metadata = if metadata.len().saturating_add(line.len() as u64) > WAL_MAX_BYTES {
             compact_wal(&self.root_dir, &mut file, &line)?
         } else {
-            file.write_all(&line)?;
-            file.sync_all()?;
+            // Sync intent before appending, then retire it after the data is durable.
+            publish_wal_file(&self.root_dir, WAL_PENDING, &line)?;
+            commit_pending(&self.root_dir, &file, &line)?;
             file.metadata()?
         };
         *cursor = WalCursor {
@@ -710,9 +855,11 @@ impl JournalStore {
                         rel_path: norm,
                         existed_before: true,
                         before_sha256: Some(digest),
+                        before_mode: Some(workspace_mode(&input.metadata()?)?),
                         before_size: len,
                         backup_blob: Some(blob_rel),
                         applied_sha256: None,
+                        applied_mode: None,
                         applied_deleted: false,
                     });
                 }
@@ -726,9 +873,11 @@ impl JournalStore {
                         rel_path: norm,
                         existed_before: false,
                         before_sha256: None,
+                        before_mode: None,
                         before_size: 0,
                         backup_blob: None,
                         applied_sha256: None,
+                        applied_mode: None,
                         applied_deleted: false,
                     });
                 }
@@ -737,7 +886,7 @@ impl JournalStore {
         }
 
         let manifest = BackupManifest {
-            schema_version: 3,
+            schema_version: 4,
             state: BackupState::Prepared,
             verified: false,
             backup_id: backup_id.clone(),
@@ -750,7 +899,7 @@ impl JournalStore {
             files,
         };
         let body = serde_json::to_vec_pretty(&manifest)?;
-        if body.len() as u64 + 64 * manifest.files.len() as u64 + 1 > MAX_MANIFEST_BYTES {
+        if body.len() as u64 + 96 * manifest.files.len() as u64 + 1 > MAX_MANIFEST_BYTES {
             return Err(backup_full("manifest"));
         }
         budget.charge(body.len() as u64, false)?;
@@ -806,10 +955,12 @@ impl JournalStore {
                 Ok(meta) if meta.is_file() => {
                     let (_, digest) = hash_file_streaming(&live_path)?;
                     entry.applied_sha256 = Some(digest);
+                    entry.applied_mode = Some(workspace_mode(&meta)?);
                     entry.applied_deleted = false;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     entry.applied_sha256 = None;
+                    entry.applied_mode = None;
                     entry.applied_deleted = true;
                 }
                 Ok(_) => {
@@ -844,7 +995,7 @@ impl JournalStore {
         }
         let raw = fs::read_to_string(&manifest_path)?;
         let manifest: BackupManifest = serde_json::from_str(&raw)?;
-        if manifest.backup_id != backup_id || !(2..=3).contains(&manifest.schema_version) {
+        if manifest.backup_id != backup_id || !manifest.has_valid_modes() {
             return Err(RepairError::PolicyViolation(format!(
                 "invalid backup manifest: {backup_id}"
             )));
@@ -878,6 +1029,7 @@ impl JournalStore {
         staged_root: &Path,
         before: &BTreeMap<String, Option<String>>,
         verified: bool,
+        validate_applied: impl FnOnce() -> Result<()>,
     ) -> Result<BackupManifest> {
         let backup_dir = self.backups_dir().join(&manifest.backup_id);
         let mut touched = Vec::new();
@@ -888,7 +1040,11 @@ impl JournalStore {
                     entry.rel_path
                 )));
             }
-            entry.applied_sha256 = checked_digest(staged_root, &entry.rel_path)?;
+            entry.applied_sha256 = checked_target(staged_root, &entry.rel_path)?.digest;
+            entry.applied_mode = entry
+                .applied_sha256
+                .as_ref()
+                .map(|_| entry.before_mode.unwrap_or(0o600));
             entry.applied_deleted = entry.applied_sha256.is_none();
             touched.push(entry.rel_path.clone());
         }
@@ -909,8 +1065,12 @@ impl JournalStore {
                     root,
                     &entry.rel_path,
                     source,
-                    &entry.before_sha256,
+                    &TargetState {
+                        digest: entry.before_sha256.clone(),
+                        mode: entry.before_mode,
+                    },
                     &entry.applied_sha256,
+                    entry.applied_mode,
                 )?;
             }
             if compute_staged_patch_digest(root, &touched)? != manifest.patch_sha256 {
@@ -918,6 +1078,7 @@ impl JournalStore {
                     "live bytes differ from approved patch".into(),
                 ));
             }
+            validate_applied()?;
             self.append_wal(
                 &manifest.session_id,
                 manifest.generation,
@@ -961,6 +1122,15 @@ impl JournalStore {
     /// Under the transaction lock, reconcile interrupted operations first. Only
     /// confirmed, non-reverted backups of this workspace can populate history.
     pub(crate) fn recover_workspace(&self, root: &Path) -> Result<(u64, Vec<BackupManifest>)> {
+        self.workspace_backups(root, true)
+    }
+
+    /// A history read must never resume a transaction as a side effect.
+    pub(crate) fn workspace_backups(
+        &self,
+        root: &Path,
+        recover: bool,
+    ) -> Result<(u64, Vec<BackupManifest>)> {
         let canonical = fs::canonicalize(root)?;
         let mut manifests = self.list_backups()?;
         manifests.retain(|m| m.workspace_root == canonical);
@@ -980,7 +1150,7 @@ impl JournalStore {
         })?;
         for manifest in &manifests {
             generation = generation.max(manifest.generation);
-            if manifest.state.unfinished() {
+            if recover && manifest.state.unfinished() {
                 self.recover_one(&manifest.backup_id)?;
             }
         }
@@ -988,7 +1158,13 @@ impl JournalStore {
             m.state == BackupState::Applied
                 || (m.state == BackupState::Legacy && legacy.get(&m.backup_id) == Some(&true))
         });
-        manifests.sort_by_key(|m| std::cmp::Reverse((m.created_at_ms, m.generation)));
+        manifests.sort_by(|a, b| {
+            (b.created_at_ms, b.generation, &b.backup_id).cmp(&(
+                a.created_at_ms,
+                a.generation,
+                &a.backup_id,
+            ))
+        });
         Ok((generation, manifests))
     }
 
@@ -1010,6 +1186,25 @@ impl JournalStore {
     pub fn undo_backup(&self, backup_id: &str, force: bool) -> Result<UndoOutcome> {
         let _transaction = transaction_lock(self.root_dir())?;
         self.restore_backup_internal(backup_id, force, true)
+    }
+
+    /// Recheck the entire approved record under the promotion lock and hold
+    /// the backup lease through restore, independently of session residency.
+    pub(crate) fn restore_retained(
+        &self,
+        root: &Path,
+        expected: &BackupManifest,
+    ) -> Result<UndoOutcome> {
+        let _transaction = transaction_lock(self.root_dir())?;
+        validate_backup_id(&expected.backup_id)?;
+        let _lease = crate::gc::backup_lease(&self.backups_dir().join(&expected.backup_id), false)?;
+        let (_, applied) = self.workspace_backups(root, false)?;
+        if !applied.contains(expected) || expected.files.is_empty() {
+            return Err(RepairError::PolicyViolation(
+                "restore selection changed or expired".into(),
+            ));
+        }
+        self.restore_backup_internal(&expected.backup_id, false, true)
     }
 
     fn restore_backup_internal(
@@ -1053,10 +1248,11 @@ impl JournalStore {
                 )));
             }
 
-            let current = checked_digest(&manifest.workspace_root, &entry.rel_path)?;
+            let current = checked_target(&manifest.workspace_root, &entry.rel_path)?;
             let applied = (entry.applied_deleted || entry.applied_sha256.is_some())
-                && current == entry.applied_sha256;
-            let already_restored = resuming && current == entry.before_sha256;
+                && current.matches(&entry.applied_sha256, entry.applied_mode);
+            let already_restored =
+                resuming && current.matches(&entry.before_sha256, entry.before_mode);
             if check_three_way && !force && !applied && !already_restored {
                 conflicts.push(entry.rel_path.clone());
             }
@@ -1141,7 +1337,7 @@ impl JournalStore {
         let mut restored_files = Vec::new();
         let mut removed_created_files = Vec::new();
         for ((entry, blob), current) in manifest.files.iter().zip(verified_blobs).zip(expected) {
-            if current == entry.before_sha256 {
+            if current.matches(&entry.before_sha256, entry.before_mode) {
                 continue;
             }
             replace_checked(
@@ -1150,6 +1346,9 @@ impl JournalStore {
                 blob.as_deref(),
                 &current,
                 &entry.before_sha256,
+                // A legacy manifest cannot tell us a missing file's previous
+                // permissions. Keep existing rwx bits or restore privately.
+                entry.before_mode.or(current.mode),
             )?;
             if entry.existed_before {
                 restored_files.push(entry.rel_path.clone());
@@ -1269,7 +1468,40 @@ fn copy_private_exact(src: &Path, dst: &Path, len: u64) -> Result<()> {
     sync_parent_dir(parent)
 }
 
-fn checked_digest(root: &Path, name: &str) -> Result<Option<String>> {
+fn workspace_mode(meta: &fs::Metadata) -> Result<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode > 0o777 {
+            return Err(RepairError::PolicyViolation(
+                "unsupported special file mode".into(),
+            ));
+        }
+        Ok(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Err(RepairError::PolicyViolation(
+            "workspace modes unavailable".into(),
+        ))
+    }
+}
+
+#[derive(PartialEq, Eq, Default)]
+struct TargetState {
+    digest: Option<String>,
+    mode: Option<u32>,
+}
+
+impl TargetState {
+    fn matches(&self, digest: &Option<String>, mode: Option<u32>) -> bool {
+        self.digest == *digest && (mode.is_none() || self.mode == mode)
+    }
+}
+
+fn checked_target(root: &Path, name: &str) -> Result<TargetState> {
     let rel = Path::new(name);
     validate_rel_path(rel)?;
     let path = root.join(rel);
@@ -1281,8 +1513,11 @@ fn checked_digest(root: &Path, name: &str) -> Result<Option<String>> {
         )));
     }
     match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => Ok(Some(hash_file_streaming(&path)?.1)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_file() => Ok(TargetState {
+            digest: Some(hash_file_streaming(&path)?.1),
+            mode: Some(workspace_mode(&meta)?),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::default()),
         Ok(_) => Err(RepairError::PolicyViolation(format!(
             "expected regular transaction target: {name}"
         ))),
@@ -1294,11 +1529,12 @@ fn replace_checked(
     root: &Path,
     name: &str,
     source: Option<&Path>,
-    before: &Option<String>,
+    before: &TargetState,
     after: &Option<String>,
+    mode: Option<u32>,
 ) -> Result<()> {
     let check_current = || -> Result<()> {
-        if checked_digest(root, name)?.as_ref() != before.as_ref() {
+        if checked_target(root, name)? != *before {
             return Err(RepairError::ToctouViolation(format!(
                 "concurrent edit preserved: {name}"
             )));
@@ -1308,14 +1544,20 @@ fn replace_checked(
     check_current()?;
     let dst = root.join(name);
     if let Some(source) = source {
-        copy_workspace(source, &dst, |temp| {
-            if Some(hash_file_streaming(temp)?.1) != *after {
-                return Err(RepairError::ToctouViolation(format!(
-                    "source changed during transfer: {name}"
-                )));
-            }
-            check_current()
-        })
+        copy_workspace(
+            source,
+            &dst,
+            mode.unwrap_or(0o600),
+            |temp| {
+                if Some(hash_file_streaming(temp)?.1) != *after {
+                    return Err(RepairError::ToctouViolation(format!(
+                        "source changed during transfer: {name}"
+                    )));
+                }
+                Ok(())
+            },
+            check_current,
+        )
     } else {
         fs::remove_file(&dst)?;
         sync_parent_dir(dst.parent().unwrap_or(root))
@@ -1324,13 +1566,25 @@ fn replace_checked(
 
 /// Streaming atomic replacement of a workspace file via sibling temp file + `sync_all` + `rename`.
 pub fn stream_copy_atomic_workspace(src: &Path, dst: &Path) -> Result<()> {
-    copy_workspace(src, dst, |_| Ok(()))
+    let mode = match fs::symlink_metadata(dst) {
+        Ok(meta) if meta.is_file() => workspace_mode(&meta)?,
+        Ok(_) => {
+            return Err(RepairError::PolicyViolation(
+                "non-regular copy target".into(),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(err) => return Err(err.into()),
+    };
+    copy_workspace(src, dst, mode, |_| Ok(()), || Ok(()))
 }
 
 fn copy_workspace(
     src: &Path,
     dst: &Path,
+    mode: u32,
     validate: impl FnOnce(&Path) -> Result<()>,
+    check_current: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
@@ -1347,21 +1601,27 @@ fn copy_workspace(
     let mut reader = File::open(src)?;
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
     let mut writer = opts.open(&tmp)?;
     std::io::copy(&mut reader, &mut writer)?;
+    validate(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        writer.set_permissions(fs::Permissions::from_mode(mode))?;
+        if workspace_mode(&writer.metadata()?)? != mode {
+            return Err(RepairError::PolicyViolation(
+                "cannot preserve workspace mode".into(),
+            ));
+        }
+    }
     writer.sync_all()?;
     drop(writer);
-
-    // Preserve executable/mode bits of existing destination file when present on Unix.
-    #[cfg(unix)]
-    if let Ok(meta) = fs::symlink_metadata(dst)
-        && !meta.file_type().is_symlink()
-        && meta.is_file()
-    {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
-    }
-
-    validate(&tmp)?;
+    check_current()?;
     fs::rename(&tmp, dst)?;
     tmp_guard.disarm();
     sync_parent_dir(parent)

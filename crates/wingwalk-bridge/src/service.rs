@@ -14,9 +14,33 @@ use wingwalk_protocol::{DiffFileSummary, RiskFlag, RiskTier};
 /// Boxed `Send` future alias so [`BridgeService`] is object-safe without `async-trait`.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Opaque per-session authority. A capture can check liveness without learning
+/// the original bearer or extending its idle lifetime.
+#[derive(Clone)]
+pub struct CaptureSession {
+    pub(crate) id: String,
+    pub(crate) active: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl CaptureSession {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn is_active(&self) -> bool {
+        (self.active)()
+    }
+}
+
+impl std::fmt::Debug for CaptureSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaptureSession(<redacted>)")
+    }
+}
+
 /// Authenticated request metadata passed into [`BridgeService`] handlers.
 #[derive(Clone, Debug)]
 pub struct RequestContext {
+    pub capture_session: Option<CaptureSession>,
     pub page_origin: Option<String>,
     pub caller_origin: String,
     pub site: Option<String>,
@@ -132,6 +156,31 @@ pub trait BridgeService: Send + Sync + 'static {
         body: Value,
     ) -> BoxFuture<'a, Result<Value>>;
 
+    /// Retained, project-scoped undo history, independent of open sessions.
+    fn undo_history<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::BridgeError::NotImplemented(
+                "undo history unavailable".into(),
+            ))
+        })
+    }
+
+    fn undo_context<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+    ) -> BoxFuture<'a, Result<ChallengeWysiwysContext>> {
+        Box::pin(async {
+            Err(crate::BridgeError::Forbidden(
+                "explicit backup selection unavailable".into(),
+            ))
+        })
+    }
+
     fn revert_repair<'a>(
         &'a self,
         ctx: RequestContext,
@@ -186,6 +235,11 @@ pub trait BridgeService: Send + Sync + 'static {
                 "studio profile endpoint not implemented by this backend".into(),
             ))
         })
+    }
+
+    /// Stop capture resources owned by this login before acknowledging logout.
+    fn release_capture<'a>(&'a self, _session: CaptureSession) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Optional Watch Me session start (`POST /api/watch/start`).

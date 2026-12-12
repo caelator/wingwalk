@@ -2,9 +2,8 @@
 
 use crate::backend::{ModelBackend, ModelInvokeRequest, SeatProgressCallback};
 use crate::budget::{
-    AppEventInput, BudgetReport, CalloutSubjectInput, ContextBudgetAllocator, PromptBudget,
-    StagedArtifacts, default_artifact_roots, stage_artifacts_in_sandbox_with_roots,
-    stage_artifacts_strict,
+    AppEventInput, BudgetReport, CalloutSubjectInput, CapturedArtifacts, ContextBudgetAllocator,
+    PromptBudget, capture_artifacts, default_source_roots,
 };
 use crate::error::{CouncilError, Result};
 use crate::parser::{
@@ -12,7 +11,7 @@ use crate::parser::{
     parse_murderboard_panel_output, parse_patch_outcome,
 };
 use crate::router::{
-    CircuitBreakerRegistry, RouterStateStore, SeatSpec, assign_derangement_n,
+    CircuitBreakerRegistry, RouterStateStore, SeatSpec, adapter_capabilities, assign_derangement_n,
     pick_non_repeating_queue, rotate_murderboard_lead, select_active_seats,
 };
 use serde::{Deserialize, Serialize};
@@ -184,6 +183,22 @@ pub struct Diagnosis {
     pub degraded: bool,
 }
 
+impl Diagnosis {
+    /// The primary plan is the first supporting proposal in role order, or the
+    /// lead proposer's plan for Murderboard. Never fall back to a dissenter.
+    #[must_use]
+    pub fn supporting_resolver(&self) -> Option<&str> {
+        if !self.can_fix || self.murderboard_blocked {
+            return None;
+        }
+        self.seat_notes
+            .iter()
+            .find(|note| note.stance == SeatStance::Support)
+            .map(|note| note.seat_id.as_str())
+            .filter(|id| !id.trim().is_empty())
+    }
+}
+
 /// Single seat execution record persisted inside a replayable [`CouncilTrace`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -314,10 +329,22 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         let trace_id = format!("trace-{}-{}", started_wall_ms, random_hex(6));
 
         // Filter enabled seats through circuit breaker (recording open-circuit seats transparently).
+        let evidence = Arc::new(capture_for_control(&req.subject, self.budget, &ctrl)?);
         let all_enabled = self.backend.available_seats();
         let mut seat_failures = Vec::new();
         let mut healthy: Vec<SeatSpec> = Vec::new();
         for s in all_enabled {
+            if !adapter_capabilities(&s.adapter).supports_images(evidence.image_count()) {
+                if req.selected_seats.contains(&s.id)
+                    || matches!(&req.routing, RoutingMode::PinnedSeat(id) if *id == s.id)
+                {
+                    return Err(CouncilError::PolicyViolation(format!(
+                        "seat `{}` cannot receive all visual evidence",
+                        s.id
+                    )));
+                }
+                continue;
+            }
             if let Some((rem_ms, reason)) = self.breaker.check_open(&s.id) {
                 seat_failures.push(SeatFailureRecord {
                     round: 0,
@@ -401,7 +428,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 }
                 let rem = remaining_budget(deadline_at, &ctrl.extra_wait_secs, &seat.id)?;
                 let sandbox = EphemeralSandbox::new("explain-single")?;
-                let staged = stage_for_control(&sandbox, &req.subject, self.budget, &ctrl)?;
+                let staged = evidence.stage(&sandbox)?;
                 let built = allocator.build_explain_prompt(
                     "You are a senior systems engineer diagnosing an in-app issue.",
                     &req.subject,
@@ -590,6 +617,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 .run_murderboard(
                     &req,
                     &ctrl,
+                    &evidence,
                     &assignment,
                     office_assignments,
                     &allocator,
@@ -611,6 +639,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 &assignment,
                 &req,
                 &ctrl,
+                &evidence,
                 &allocator,
                 None,
                 Arc::clone(&sem),
@@ -667,6 +696,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 &assignment,
                 &req,
                 &ctrl,
+                &evidence,
                 &allocator,
                 Some(&r1_peer_values),
                 sem,
@@ -745,10 +775,12 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             ctrl.workspace_root = Some(req.workspace_root.clone());
         }
 
+        let evidence = capture_for_control(&req.subject, self.budget, &ctrl)?;
         let healthy: Vec<SeatSpec> = self
             .backend
             .available_seats()
             .into_iter()
+            .filter(|s| adapter_capabilities(&s.adapter).supports_images(evidence.image_count()))
             .filter(|s| self.breaker.check_open(&s.id).is_none())
             .collect();
         if healthy.is_empty() {
@@ -794,7 +826,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             }
             seat.apply_overrides(&req.seat_models, &req.seat_efforts);
             let sandbox = EphemeralSandbox::new("patch")?;
-            let staged = stage_for_control(&sandbox, &req.subject, self.budget, &ctrl)?;
+            let staged = evidence.stage(&sandbox)?;
             let built = allocator.build_repair_prompt(
                 &req.workspace_root,
                 &req.subject,
@@ -852,6 +884,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         &self,
         req: &ExplainRequest,
         ctrl: &DeliberationControl,
+        evidence: &Arc<CapturedArtifacts>,
         assignment: &[(String, &'static str, SeatSpec)],
         office_assignments: BTreeMap<String, String>,
         allocator: &ContextBudgetAllocator,
@@ -872,7 +905,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             .map_err(|_| CouncilError::Canceled)?;
         let rem_r1 = remaining_budget(deadline_at, &ctrl.extra_wait_secs, &lead_seat.id)?;
         let r1_sandbox = EphemeralSandbox::new("mb-lead-r1")?;
-        let r1_staged = stage_for_control(&r1_sandbox, &req.subject, self.budget, ctrl)?;
+        let r1_staged = evidence.stage(&r1_sandbox)?;
         let lead_persona_full = format!(
             "You are the Lead Proposer ({lead_role}) for a Murderboard review. {lead_persona}"
         );
@@ -936,7 +969,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             let role_c = panel_role.clone();
             let persona_c = *panel_persona;
             let seat_c = panel_seat.clone();
-            let budget_c = self.budget;
+            let evidence_c = Arc::clone(evidence);
             let alloc_c = *allocator;
 
             join_set.spawn(async move {
@@ -977,7 +1010,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                         ));
                     }
                 };
-                let staged = match stage_for_control(&sandbox, &req_c.subject, budget_c, &ctrl_c) {
+                let staged = match evidence_c.stage(&sandbox) {
                     Ok(st) => st,
                     Err(e) => {
                         return Ok((
@@ -1164,6 +1197,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         assignment: &[(String, &'static str, SeatSpec)],
         req: &ExplainRequest,
         ctrl: &DeliberationControl,
+        evidence: &Arc<CapturedArtifacts>,
         allocator: &ContextBudgetAllocator,
         peer_proposals: Option<&[Value]>,
         sem: Arc<Semaphore>,
@@ -1184,7 +1218,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             let role_c = role.clone();
             let persona_c = *persona;
             let seat_c = seat.clone();
-            let budget_c = self.budget;
+            let evidence_c = Arc::clone(evidence);
             let alloc_c = *allocator;
             let peers_c = peer_proposals.map(ToOwned::to_owned);
 
@@ -1226,7 +1260,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                         ));
                     }
                 };
-                let staged = match stage_for_control(&sandbox, &req_c.subject, budget_c, &ctrl_c) {
+                let staged = match evidence_c.stage(&sandbox) {
                     Ok(st) => st,
                     Err(e) => {
                         return Ok((
@@ -1697,19 +1731,39 @@ fn synthesize_murderboard_fail_closed(
 
         match res {
             Ok(review) => {
-                valid_panelists += 1;
                 if review.severity > max_sev {
                     max_sev = review.severity;
                 }
-                let stance = match review.verdict {
-                    MurderboardVerdict::Approve => SeatStance::Support,
-                    MurderboardVerdict::Amend => SeatStance::Amend,
-                    MurderboardVerdict::Kill => {
-                        blocked = true;
-                        SeatStance::Block
+                // Keep even contradictory objections visible, but never count an
+                // approval with objections or a blocking amendment as support.
+                let inconsistent = (review.verdict == MurderboardVerdict::Approve
+                    && !review.objections.is_empty())
+                    || (review.verdict == MurderboardVerdict::Amend
+                        && review
+                            .objections
+                            .iter()
+                            .any(|o| o.severity == Severity::Critical));
+                let stance = if inconsistent {
+                    blocked = true;
+                    seat_failures.push(SeatFailureRecord {
+                        round: 2,
+                        office: role.clone(),
+                        seat_id: seat.id.clone(),
+                        reason: "panel verdict conflicts with objections".into(),
+                    });
+                    SeatStance::Block
+                } else {
+                    valid_panelists += 1;
+                    match review.verdict {
+                        MurderboardVerdict::Approve => SeatStance::Support,
+                        MurderboardVerdict::Amend => SeatStance::Amend,
+                        MurderboardVerdict::Kill => {
+                            blocked = true;
+                            SeatStance::Block
+                        }
                     }
                 };
-                if !review.amendment.is_empty() {
+                if stance == SeatStance::Amend {
                     amendments.push(format!(
                         "[Murderboard Amendment · {role}] {}",
                         review.amendment
@@ -1819,19 +1873,16 @@ fn synthesize_murderboard_fail_closed(
     }
 }
 
-fn stage_for_control(
-    sandbox: &EphemeralSandbox,
+fn capture_for_control(
     subject: &CalloutSubjectInput,
     budget: PromptBudget,
     ctrl: &DeliberationControl,
-) -> Result<StagedArtifacts> {
-    if !ctrl.allowed_artifact_roots.is_empty() {
-        let mut roots = ctrl.allowed_artifact_roots.clone();
-        roots.push(sandbox.path().to_path_buf());
-        stage_artifacts_strict(sandbox, subject, budget, &roots)
+) -> Result<CapturedArtifacts> {
+    if ctrl.allowed_artifact_roots.is_empty() {
+        let roots = default_source_roots(ctrl.workspace_root.as_deref());
+        capture_artifacts(subject, budget, &roots, true)
     } else {
-        let roots = default_artifact_roots(sandbox, ctrl.workspace_root.as_deref());
-        stage_artifacts_in_sandbox_with_roots(sandbox, subject, budget, &roots)
+        capture_artifacts(subject, budget, &ctrl.allowed_artifact_roots, false)
     }
 }
 

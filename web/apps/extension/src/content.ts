@@ -30,6 +30,8 @@ export function mountExtensionContent(): void {
 
   let epoch = 0;
   let watchId = '';
+  let pendingDiscard = '';
+  let firstSeq = 1;
   let collector: IsolatedDomCollector | null = null;
   let timer: ReturnType<typeof setInterval> | undefined;
   let flushing: Promise<void> | null = null;
@@ -78,10 +80,20 @@ export function mountExtensionContent(): void {
     clearInterval(timer);
     bar.root.hidden = true;
   }
+  function requestDiscard(id: string): void {
+    pendingDiscard = id;
+    void sendBg({ type: 'PANIC_DISCARD_RECORDING', watchId: id })
+      .then(() => { if (pendingDiscard === id) pendingDiscard = ''; })
+      .catch(() => {
+        // No event data survives discard. A closing tab can miss this retry,
+        // so the bridge independently expires the abandoned lease.
+        setTimeout(() => { if (pendingDiscard === id) requestDiscard(id); }, 4_000);
+      });
+  }
   function discard(signal = true): void {
     epoch++;
     stopCollector();
-    if (watchId && signal) void sendBg({ type: 'PANIC_DISCARD_RECORDING', watchId }).catch(() => {});
+    if (watchId && signal) requestDiscard(watchId);
     watchId = '';
     queue.length = 0;
     flushing = null;
@@ -128,17 +140,22 @@ export function mountExtensionContent(): void {
     if (flushing) return flushing;
     const id = watchId;
     flushing = (async () => {
+      let retried = false;
       while (queue.length && id && watchId === id) {
         const events = queue.slice(0, 100);
         const ack = await sendBg<{ forwarded: number }>({
-          type: 'SUBMIT_WATCH', watchId: id, payload: { events },
-        });
+          type: 'SUBMIT_WATCH', watchId: id, payload: { firstSeq, events },
+        }).catch(() => ({ forwarded: 0 }));
         if (watchId !== id) return;
         if (!Number.isInteger(ack.forwarded) || ack.forwarded < 0 || ack.forwarded > events.length) {
           throw new Error('Unexpected Watch acknowledgement.');
         }
+        firstSeq += ack.forwarded;
         queue.splice(0, ack.forwarded);
-        if (ack.forwarded !== events.length) throw new Error('Upload incomplete.');
+        // One automatic retry of the unconfirmed suffix also restarts an
+        // interrupted MV3 worker. Keep the same sequence for that suffix.
+        if (ack.forwarded !== events.length && retried) throw new Error('Upload incomplete.');
+        retried = ack.forwarded !== events.length;
       }
     })().finally(() => { if (watchId === id) flushing = null; });
     return flushing;
@@ -158,7 +175,11 @@ export function mountExtensionContent(): void {
     try {
       await flush();
       if (id !== watchId) return;
-      await sendBg({ type: 'STOP_LIVE_RECORDING', watchId: id });
+      const request = { type: 'STOP_LIVE_RECORDING', watchId: id };
+      await sendBg(request).catch(err => {
+        if (id !== watchId) throw err;
+        return sendBg(request);
+      });
       if (id !== watchId) return;
       watchId = '';
       explain('Explain this Watch session', {}, undefined, id);
@@ -173,16 +194,28 @@ export function mountExtensionContent(): void {
     notice('Starting Watch. DOM interactions only, no audio or video.');
     const res = await sendBg<{ watchId: string }>({ type: 'START_WATCH' });
     if (started !== epoch || document.hidden || !host.open) {
-      await sendBg({ type: 'PANIC_DISCARD_RECORDING', watchId: res.watchId });
+      requestDiscard(res.watchId);
       return;
     }
     watchId = res.watchId;
+    pendingDiscard = '';
+    firstSeq = 1;
     panel.hidden = true;
     const startEpochMs = Date.now();
+    let lastAck = Date.now();
+    let lastHeartbeat = lastAck;
     const tick = () => {
       if (started !== epoch || !host.open || !host.element.isConnected || document.hidden) {
         discard();
         return;
+      }
+      const now = Date.now();
+      if (now - lastAck >= 10_000) return discard();
+      if (now - lastHeartbeat >= 4_000) {
+        lastHeartbeat = now;
+        const id = watchId;
+        void sendBg({ type: 'WATCH_HEARTBEAT', watchId: id }).then(() => { lastAck = Date.now(); })
+          .catch(() => { if (id === watchId && collector) discard(); });
       }
       bar.root.hidden = false;
       bar.update({
@@ -249,7 +282,7 @@ export function mountExtensionContent(): void {
   document.addEventListener('visibilitychange', () => { if (document.hidden && host.open) discard(); });
   window.addEventListener('pagehide', () => discard());
   chrome.runtime.onMessage.addListener(msg => {
-    if (msg['type'] === 'LOCK_CONTENT') discard(false);
+    if (msg['type'] === 'LOCK_CONTENT') { pendingDiscard = ''; discard(false); }
     if (msg['type'] !== 'ACTIVATE_MODE') return;
     if (watchId) return;
     discard(false);

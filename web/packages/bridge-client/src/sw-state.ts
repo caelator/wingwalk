@@ -17,6 +17,12 @@ export interface SwSessionSnapshot {
   readonly bridgeUrl: string;
   readonly allowedSiteOrigins: readonly string[];
   readonly activeRecordings: Readonly<Record<string, ActiveRecordingMeta>>;
+  readonly lastWatchReceipt: {
+    readonly tabId: number;
+    readonly origin: string;
+    readonly recordingId: string;
+    readonly discard: boolean;
+  } | null;
   readonly pendingCaptures: Readonly<Record<string, PendingCaptureMeta>>;
   readonly pendingCeremonies: Readonly<Record<string, PendingCeremonyMeta>>;
 }
@@ -25,6 +31,7 @@ const DEFAULT_SW_STATE: SwSessionSnapshot = {
   sessionToken: '', site: '', bridgeId: '', bridgeUrl: '',
   allowedSiteOrigins: [],
   activeRecordings: {},
+  lastWatchReceipt: null,
   pendingCaptures: {},
   pendingCeremonies: {},
 };
@@ -62,6 +69,8 @@ export class DurableSwSessionStore {
         typeof raw['activeRecordings'] === 'object' && raw['activeRecordings'] !== null
           ? (raw['activeRecordings'] as Record<string, ActiveRecordingMeta>)
           : {},
+      lastWatchReceipt: typeof raw['lastWatchReceipt'] === 'object' && raw['lastWatchReceipt'] !== null
+        ? raw['lastWatchReceipt'] as SwSessionSnapshot['lastWatchReceipt'] : null,
       pendingCaptures:
         typeof raw['pendingCaptures'] === 'object' && raw['pendingCaptures'] !== null
           ? (raw['pendingCaptures'] as Record<string, PendingCaptureMeta>)
@@ -100,19 +109,26 @@ export class DurableSwSessionStore {
     });
   }
 
+  // Only one bridge Watch can be active. Replace expired worker metadata
+  // only after a new start has been acknowledged by that same bridge.
+  async startWatch(meta: ActiveRecordingMeta): Promise<void> {
+    await this.storage.set({ activeRecordings: { [String(meta.tabId)]: meta }, lastWatchReceipt: null });
+  }
+
   async getRecording(tabId: number): Promise<ActiveRecordingMeta | null> {
     const state = await this.load();
     return state.activeRecordings[String(tabId)] ?? null;
   }
 
-  async deleteRecording(tabId: number): Promise<ActiveRecordingMeta | null> {
+  async deleteRecording(tabId: number, receipt?: NonNullable<SwSessionSnapshot['lastWatchReceipt']>): Promise<ActiveRecordingMeta | null> {
     const state = await this.load();
     const key = String(tabId);
     const existing = state.activeRecordings[key] ?? null;
-    if (!existing) return null;
+    if (!existing || (receipt && existing.recordingId !== receipt.recordingId)) return null;
     const next = { ...state.activeRecordings };
     delete next[key];
-    await this.storage.set({ activeRecordings: next });
+    // Keep one content-script acknowledgement, never a copy of Watch data.
+    await this.storage.set({ activeRecordings: next, ...(receipt ? { lastWatchReceipt: receipt } : {}) });
     return existing;
   }
 

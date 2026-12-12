@@ -43,11 +43,26 @@ pub struct MerkleSnapshot {
     pub root_hash: String,
     /// Root Merkle hash committing to every entry in `git_control`.
     pub git_control_hash: String,
-    /// Content-addressed workspace file/symlink entries (excluding `target`, `.git`, `node_modules`).
+    /// Workspace entries excluding Git control, dependency caches and private launcher data.
     pub entries: BTreeMap<PathBuf, FileDigestEntry>,
     /// Content-addressed git control entries (`.git` pointer, `config`, `HEAD`, `hooks/*`,
     /// plus resolved worktree `gitdir:` and `commondir` targets).
     pub git_control: BTreeMap<PathBuf, FileDigestEntry>,
+}
+
+impl MerkleSnapshot {
+    /// Normalize approved writes out of the live post-apply snapshot.
+    pub(crate) fn restore_inputs(&mut self, original: &Self, paths: &[String]) {
+        for rel in paths {
+            let path = Path::new(rel);
+            if let Some(entry) = original.entries.get(path) {
+                self.entries.insert(path.to_path_buf(), entry.clone());
+            } else {
+                self.entries.remove(path);
+            }
+        }
+        self.root_hash = merkle_root_for_map(b"wingwalk-tree-v2", &self.entries);
+    }
 }
 
 /// Exact structural delta between two [`MerkleSnapshot`]s.
@@ -132,6 +147,15 @@ fn merkle_root_for_map(domain: &[u8], map: &BTreeMap<PathBuf, FileDigestEntry>) 
     to_hex(&sha256(&buf))
 }
 
+/// Project-private launcher data and dependency/build caches are never inputs
+/// to the patch writer or the verifier. Regular files named target or
+/// node_modules remain protected, including in nested source directories.
+pub(crate) fn excluded_from_staging(name: &std::ffi::OsStr, is_dir: bool, at_root: bool) -> bool {
+    name == ".git"
+        || (is_dir
+            && (name == "target" || name == "node_modules" || (at_root && name == ".wingwalk")))
+}
+
 fn collect_workspace_entries(
     root: &Path,
     dir: &Path,
@@ -141,11 +165,10 @@ fn collect_workspace_entries(
         let entry = entry_res?;
         let path = entry.path();
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
+        let ft = entry.file_type()?;
+        if excluded_from_staging(&name, ft.is_dir(), dir == root) {
             continue;
         }
-        let ft = entry.file_type()?;
         if ft.is_symlink() {
             if let Ok(rel) = path.strip_prefix(root) {
                 let (len, sha256_hex) = hash_symlink_target(&path)?;

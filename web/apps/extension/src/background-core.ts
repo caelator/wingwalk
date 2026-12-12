@@ -95,7 +95,7 @@ export async function dispatchExtensionMessage(
     typeof msg['pageOrigin'] === 'string' ? msg['pageOrigin'] : undefined
   );
 
-  const tabId = sender.tab?.id ?? (typeof msg['tabId'] === 'number' ? msg['tabId'] : null);
+  const tabId = sender.tab ? sender.tab.id ?? null : (typeof msg['tabId'] === 'number' ? msg['tabId'] : null);
   const state = await ctx.store.load();
   const url = await ctx.getBridgeUrl();
   const reset = async () => {
@@ -182,16 +182,19 @@ export async function dispatchExtensionMessage(
     }
     case 'GET_LIVE_RECORDING': {
       if (sender.tab) ensurePage();
-      return tabId === null ? null : ctx.store.getRecording(tabId);
+      const active = tabId === null ? null : await ctx.store.getRecording(tabId);
+      return sender.tab && active?.origin !== pageOrigin ? null : active;
     }
     case 'START_WATCH': {
       ensurePage();
-      if (!sender.tab?.id || Object.keys(state.activeRecordings).length) throw new Error('Finish the active watch first.');
-      const res = await ctx.callBridge('/api/watch/start', { enableMic: false, pageOrigin }, state.sessionToken);
+      if (!sender.tab?.id) throw new Error('No active tab.');
+      // The server owns the lease. A previous worker or closed tab can leave
+      // an expired entry in storage, which must not block a fresh start.
+      const res = await ctx.callBridge('/api/watch/start', { enableMic: false, pageOrigin, sequenced: true }, state.sessionToken);
       const watchId = (res.data as Record<string, unknown>)?.['watchId'];
       if (!res.ok || typeof watchId !== 'string' || !watchId) throw new Error('Watch did not start.');
       if ((await ctx.store.load()).sessionToken !== state.sessionToken) throw new Error('Session expired.');
-      await ctx.store.putRecording({
+      await ctx.store.startWatch({
         recordingId: watchId, tabId: sender.tab.id, threadId: null, origin: pageOrigin,
         watching: true, speaking: false, everWatched: true, everSpoke: false,
         startEpochMs: Date.now(), captureMode: 'none', fps: 0, micInOffscreen: false,
@@ -201,24 +204,42 @@ export async function dispatchExtensionMessage(
     }
     case 'STOP_LIVE_RECORDING':
     case 'PANIC_DISCARD_RECORDING':
+    case 'WATCH_HEARTBEAT':
     case 'SUBMIT_WATCH': {
       if (sender.tab) ensurePage();
       const rec = tabId === null ? null : await ctx.store.getRecording(tabId);
+      const discard = type === 'PANIC_DISCARD_RECORDING' || Boolean(msg['discard']);
+      const receipt = state.lastWatchReceipt;
+      if (!rec && receipt && state.sessionToken && receipt.tabId === tabId &&
+          (!sender.tab || receipt.origin === pageOrigin) && receipt.recordingId === msg['watchId'] &&
+          (type === 'STOP_LIVE_RECORDING' || type === 'PANIC_DISCARD_RECORDING') && discard === receipt.discard) {
+        return { stopped: true, discard, recordingId: receipt.recordingId };
+      }
       if (!rec || (sender.tab && rec.origin !== pageOrigin) || rec.recordingId !== msg['watchId']) {
         throw new Error('Watch does not belong to this tab.');
       }
       const watchId = rec.recordingId;
+      if (type === 'WATCH_HEARTBEAT') {
+        const res = await ctx.callBridge('/api/watch/heartbeat', { watchId }, state.sessionToken);
+        if (!res.ok || (res.data as Record<string, unknown>)?.['watchLive'] !== true) throw new Error('Watch expired.');
+        return { watchLive: true };
+      }
       if (type !== 'SUBMIT_WATCH') {
-        const discard = type === 'PANIC_DISCARD_RECORDING' || Boolean(msg['discard']);
         await ctx.stopOffscreenRecording?.(watchId, discard);
         const path = discard ? '/api/watch/panic-discard' : '/api/watch/stop';
         const res = await ctx.callBridge(path, { watchId, pageOrigin }, state.sessionToken);
         if (!res.ok) throw new Error('Bridge did not acknowledge Watch stop.');
-        await ctx.store.deleteRecording(rec.tabId);
+        await ctx.store.deleteRecording(rec.tabId, {
+          tabId: rec.tabId, origin: rec.origin, recordingId: watchId, discard,
+        });
         await ctx.closeOffscreenIfIdle();
         return { stopped: true, discard, recordingId: watchId };
       }
-      const events = (msg['payload'] as Record<string, unknown>)?.['events'];
+      const batch = msg['payload'] as Record<string, unknown>;
+      const events = batch?.['events'];
+      const firstSeq = batch?.['firstSeq'];
+      if (typeof firstSeq !== 'number' || !Number.isSafeInteger(firstSeq) || firstSeq < 1 ||
+          firstSeq > Number.MAX_SAFE_INTEGER - 100) throw new Error('Invalid Watch sequence.');
       if (!Array.isArray(events) || events.length > 100) throw new Error('Invalid watch batch size.');
       let forwarded = 0;
       for (const candidate of events) {
@@ -226,8 +247,10 @@ export async function dispatchExtensionMessage(
         if (!validated) break;
         if ((await ctx.store.getRecording(rec.tabId))?.recordingId !== watchId) break;
         try {
-          const res = await ctx.callBridge('/api/watch/event', { ...validated, pageOrigin, watchId }, state.sessionToken);
-          if (!res.ok) break;
+          const clientSeq = firstSeq + forwarded;
+          const res = await ctx.callBridge('/api/watch/event', { ...validated, pageOrigin, watchId, clientSeq }, state.sessionToken);
+          const through = (res.data as Record<string, unknown>)?.['ackThrough'];
+          if (!res.ok || typeof through !== 'number' || !Number.isSafeInteger(through) || through < clientSeq) break;
           forwarded++;
         } catch { break; }
       }

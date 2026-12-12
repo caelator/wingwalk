@@ -4,6 +4,10 @@
 //! live [`wingwalk_council::DeliberationEngine`] integration (`--sim` / `--live`), and
 //! [`StudioBridgeService`] implementing [`wingwalk_bridge::BridgeService`].
 
+mod capture;
+
+mod undo;
+
 use crate::error::{Result, StudioError};
 use crate::jobs::{self, Job, Kind};
 use crate::png_encode::{
@@ -23,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use wingwalk_auth::{ActionIntent, GateApprovalReceipt};
-use wingwalk_bridge::service::SurfaceFrameResponse;
+use wingwalk_bridge::service::{CaptureSession, SurfaceFrameResponse};
 use wingwalk_bridge::{
     BoxFuture, BridgeError, BridgeService, ChallengeWysiwysContext, MediaUploadResult,
     RequestContext,
@@ -363,7 +367,11 @@ pub struct StudioActor {
     session_captures: BTreeMap<String, Value>,
     diagnoses: BTreeMap<String, Diagnosis>,
     session_media: BTreeMap<String, Vec<String>>,
-    watch_owner: Option<(String, Option<String>)>,
+    watch_owner: Option<String>,
+    watch_lease: Option<capture::Lease>,
+    surface_lease: Option<capture::Lease>,
+    watch_delivery: capture::WatchDelivery,
+    last_discard: Option<(String, String)>,
     watch_media: std::collections::BTreeSet<String>,
     watch_sessions: std::collections::BTreeSet<String>,
     profile_switch_count: u64,
@@ -437,6 +445,10 @@ impl StudioActor {
             diagnoses: BTreeMap::new(),
             session_media: BTreeMap::new(),
             watch_owner: None,
+            watch_lease: None,
+            surface_lease: None,
+            watch_delivery: Default::default(),
+            last_discard: None,
             watch_sessions: Default::default(),
             watch_media: Default::default(),
             profile_switch_count: 0,
@@ -562,6 +574,9 @@ impl StudioActor {
         }
         self.watch_session_id = None;
         self.watch_owner = None;
+        self.watch_lease = None;
+        self.watch_delivery = Default::default();
+        self.last_discard = None;
         self.watch_clock = None;
         self.watch_sensors = WatchSensorState::default();
         self.disconnect_surface_internal();
@@ -570,6 +585,7 @@ impl StudioActor {
     fn disconnect_surface_internal(&mut self) {
         // Advance generation fence FIRST so any dying prior browser reader drops late frames.
         self.surface_generation.fetch_add(1, Ordering::AcqRel);
+        self.surface_lease = None;
         self.helper_browser = None;
         self.device_surface = None;
         self.frame_slot.clear();
@@ -992,6 +1008,7 @@ enum StudioCmd {
         reply: oneshot::Sender<Value>,
     },
     BridgeStudioState {
+        owner: String,
         mutations_enabled: bool,
         reply: oneshot::Sender<Value>,
     },
@@ -1001,24 +1018,32 @@ enum StudioCmd {
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeWatchStart {
-        owner: (String, Option<String>),
+        session: CaptureSession,
         body: Value,
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeWatchEvent {
-        owner: (String, Option<String>),
+        owner: String,
         body: Value,
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeWatchStop {
-        owner: (String, Option<String>),
+        owner: String,
         body: Value,
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeWatchPanicDiscard {
-        owner: (String, Option<String>),
+        owner: String,
         body: Value,
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+    },
+    UndoHistory {
+        body: Value,
+        reply: oneshot::Sender<wingwalk_bridge::Result<Value>>,
+    },
+    UndoContext {
+        body: Value,
+        reply: oneshot::Sender<wingwalk_bridge::Result<ChallengeWysiwysContext>>,
     },
     BridgeListSessions {
         reply: oneshot::Sender<Value>,
@@ -1032,7 +1057,7 @@ enum StudioCmd {
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeBeginExplain {
-        owner: (String, Option<String>),
+        owner: String,
         body: Value,
         reply: oneshot::Sender<std::result::Result<PreparedExplain, BridgeError>>,
     },
@@ -1104,14 +1129,14 @@ enum StudioCmd {
         reply: oneshot::Sender<std::result::Result<PreparedDeploy, BridgeError>>,
     },
     BridgeStoreMedia {
-        owner: (String, Option<String>),
+        owner: String,
         mime_type: String,
         filename: Option<String>,
         bytes: Vec<u8>,
         reply: oneshot::Sender<MediaUploadResult>,
     },
     BridgeStoreCapture {
-        owner: (String, Option<String>),
+        owner: String,
         surface_generation: u64,
         canonical_id: Option<String>,
         filename: String,
@@ -1125,11 +1150,21 @@ enum StudioCmd {
         reply: oneshot::Sender<ChallengeWysiwysContext>,
     },
     BridgeConnectSurface {
+        session: CaptureSession,
         body: Value,
         reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
     },
     BridgeDisconnectSurface {
-        reply: oneshot::Sender<Value>,
+        owner: String,
+        reply: oneshot::Sender<std::result::Result<Value, BridgeError>>,
+    },
+    BridgeTouchSurface {
+        owner: String,
+        reply: oneshot::Sender<std::result::Result<Option<u64>, BridgeError>>,
+    },
+    BridgeReleaseCapture {
+        owner: String,
+        reply: oneshot::Sender<()>,
     },
     BridgePrepareTranscribeVoice {
         body: Value,
@@ -1177,7 +1212,18 @@ impl StudioActorHandle {
 
         let completion_tx = tx.downgrade();
         handle.spawn(async move {
-            while let Some(cmd) = rx.recv().await {
+            loop {
+                // Check deadlines even on a quiet server or under continuous
+                // command load. Only the owning producer can renew a lease.
+                let cmd = tokio::select! {
+                    cmd = rx.recv()=>cmd,
+                    _ = tokio::time::sleep(Duration::from_millis(500)), if actor.watch_lease.is_some() || actor.surface_lease.is_some() => {
+                        if actor.expire_captures(){let _=snapshot_tx.send(actor.snapshot());}
+                        continue;
+                    }
+                };
+                let Some(cmd)=cmd else {break};
+                if actor.expire_captures(){let _=snapshot_tx.send(actor.snapshot());}
                 match cmd {
                     StudioCmd::BeginJob {ctx,kind,id,reply} => {
                         let result=jobs::scope(&actor.profile,&ctx).and_then(|(owner,origin)|
@@ -1298,10 +1344,11 @@ impl StudioActorHandle {
                         }));
                     }
                     StudioCmd::BridgeStudioState {
+                        owner,
                         mutations_enabled,
                         reply,
                     } => {
-                        let _ = reply.send(actor.studio_state_json(mutations_enabled));
+                        let _ = reply.send(actor.capture_state(&owner,mutations_enabled));
                     }
                     StudioCmd::BridgeSwitchProfile {
                         body,
@@ -1313,59 +1360,36 @@ impl StudioActorHandle {
                         let _ = snapshot_tx.send(actor.snapshot());
                         let _ = reply.send(res);
                     }
-                    StudioCmd::BridgeWatchStart { owner, body, reply } => {
-                        let enable_mic = body
-                            .get("enableMic")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let res = actor
-                            .start_watch(enable_mic)
-                            .map(|watch_id| {
-                                actor.watch_owner=Some(owner);
-                                json!({
-                                    "watchId": watch_id,
-                                    "watchLive": actor.watch_sensors.watch_live,
-                                    "micLive": actor.watch_sensors.mic_live,
-                                })
-                            })
-                            .map_err(|e| BridgeError::Internal(e.to_string()));
+                    StudioCmd::BridgeWatchStart { session, body, reply } => {
+                        let result = actor.start_owned_watch(session,&body);
                         let _ = snapshot_tx.send(actor.snapshot());
-                        let _ = reply.send(res);
+                        let _ = reply.send(result);
                     }
                     StudioCmd::BridgeWatchEvent { owner, body, reply } => {
-                        let res = check_watch(&actor,&owner,&body).and_then(|_|handle_bridge_watch_event(&mut actor, &body));
+                        let result = actor.watch_event_owned(&owner,&body);
                         let _ = snapshot_tx.send(actor.snapshot());
-                        let _ = reply.send(res);
+                        let _ = reply.send(result);
                     }
                     StudioCmd::BridgeWatchStop { owner, body, reply } => {
-                        let val = check_watch(&actor,&owner,&body).map(|_|handle_bridge_watch_stop(&mut actor));
+                        let result = actor.stop_owned_watch(&owner,&body);
                         let _ = snapshot_tx.send(actor.snapshot());
-                        let _ = reply.send(val);
+                        let _ = reply.send(result);
                     }
-                    StudioCmd::BridgeWatchPanicDiscard { body,owner,reply } => {
-                        let active=actor.watch_session_id.as_deref().or_else(||actor.last_watch_summary.as_ref().map(|s|s.session_id.as_str()));
-                        if actor.watch_owner.as_ref()!=Some(&owner) || active.is_none() || active!=body.get("watchId").and_then(Value::as_str) {
-                            let _=reply.send(Err(BridgeError::Forbidden("watch owner or session mismatch".into())));
-                            continue;
-                        }
-                        actor.stop_all_sensors();
-                        for id in std::mem::take(&mut actor.watch_media){actor.forget_media(&id);}
-                        for raw in std::mem::take(&mut actor.watch_sessions){
-                            if let Ok(id)=CanonicalProblemId::parse(&raw){
-                                let _ = actor.workspace.cancel_session(&id);
-                            }
-                            actor.diagnoses.remove(&raw);
-                            actor.session_captures.remove(&raw);
-                            for id in actor.session_media.remove(&raw).unwrap_or_default(){actor.forget_media(&id);}
-                        }
-                        actor.last_watch_anomalies.clear();
-                        actor.last_watch_summary = None;
+                    StudioCmd::BridgeWatchPanicDiscard { owner, body, reply } => {
+                        let result = actor.discard_owned_watch(&owner,&body);
                         let _ = snapshot_tx.send(actor.snapshot());
-                        let _ = reply.send(Ok(json!({
-                            "discarded": true,
-                            "watchLive": false,
-                            "micLive": false,
-                        })));
+                        let _ = reply.send(result);
+                    }
+                    StudioCmd::BridgeReleaseCapture {owner,reply}=>{
+                        actor.release_capture(&owner);
+                        let _=snapshot_tx.send(actor.snapshot());
+                        let _=reply.send(());
+                    }
+                    StudioCmd::UndoHistory {body,reply} => {
+                        let _ = reply.send(undo::page(&actor,&body));
+                    }
+                    StudioCmd::UndoContext {body,reply} => {
+                        let _ = reply.send(undo::selection(&actor,&body).map(|(_,ctx)| ctx));
                     }
                     StudioCmd::BridgeListSessions { reply } => {
                         let sessions: Vec<Value> = actor
@@ -1662,16 +1686,21 @@ impl StudioActorHandle {
                         let ctx = build_challenge_context(&actor, intent, canonical_id);
                         let _ = reply.send(ctx);
                     }
-                    StudioCmd::BridgeConnectSurface { body, reply } => {
-                        let res = handle_bridge_connect_surface(&mut actor, &body);
+                    StudioCmd::BridgeConnectSurface { session, body, reply } => {
+                        let res = actor.connect_owned_surface(session,&body);
                         let _ = snapshot_tx.send(actor.snapshot());
                         let _ = reply.send(res);
                     }
-                    StudioCmd::BridgeDisconnectSurface { reply } => {
-                        actor.disconnect_surface_internal();
-                        let val = actor.active_surface_json();
+                    StudioCmd::BridgeTouchSurface {owner,reply}=>{
+                        let _=reply.send(actor.touch_surface(&owner));
+                    }
+                    StudioCmd::BridgeDisconnectSurface { owner, reply } => {
+                        let res = actor.touch_surface(&owner).map(|_| {
+                            actor.disconnect_surface_internal();
+                            actor.active_surface_json()
+                        });
                         let _ = snapshot_tx.send(actor.snapshot());
-                        let _ = reply.send(val);
+                        let _ = reply.send(res);
                     }
                     StudioCmd::BridgePrepareTranscribeVoice { body, reply } => {
                         let res = prepare_bridge_transcribe_voice(&actor, &body);
@@ -1965,6 +1994,25 @@ impl BridgeService for StudioBridgeService {
         })
     }
 
+    fn release_capture<'a>(
+        &'a self,
+        session: CaptureSession,
+    ) -> BoxFuture<'a, std::result::Result<(), BridgeError>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::BridgeReleaseCapture {
+                    owner: session.id().to_owned(),
+                    reply,
+                })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
     fn studio_state<'a>(
         &'a self,
         ctx: RequestContext,
@@ -1974,6 +2022,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeStudioState {
+                    owner: capture::session(&ctx)?.id().to_owned(),
                     mutations_enabled: ctx.mutations_enabled,
                     reply,
                 })
@@ -2015,7 +2064,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeWatchStart {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    session: capture::session(&_ctx)?.clone(),
                     body,
                     reply,
                 })
@@ -2036,7 +2085,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeWatchEvent {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    owner: capture::session(&_ctx)?.id().to_owned(),
                     body,
                     reply,
                 })
@@ -2057,7 +2106,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeWatchStop {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    owner: capture::session(&_ctx)?.id().to_owned(),
                     body,
                     reply,
                 })
@@ -2078,7 +2127,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeWatchPanicDiscard {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    owner: capture::session(&_ctx)?.id().to_owned(),
                     body: _body,
                     reply,
                 })
@@ -2162,7 +2211,7 @@ impl BridgeService for StudioBridgeService {
                     .actor
                     .tx
                     .send(StudioCmd::BridgeBeginExplain {
-                        owner: (_ctx.caller_origin, _ctx.key_id),
+                        owner: capture::session(&_ctx)?.id().to_owned(),
                         body,
                         reply,
                     })
@@ -2447,7 +2496,7 @@ impl BridgeService for StudioBridgeService {
             )?;
             if operation.completed()? {
                 return Ok(
-                    json!({"deployed":true,"replayed":true,"operationId":prep.operation_id,
+                    json!({"deployed":true,"offlineValidated":true,"replayed":true,"operationId":prep.operation_id,
                     "treeOid":prep.tree_oid,"networkEnabled":false,"exitCode":0,"profile":prep.profile_name}),
                 );
             }
@@ -2473,16 +2522,18 @@ impl BridgeService for StudioBridgeService {
                 let check_root = checks.path().join("tree");
                 tracked.interruptible(crate::deploy::materialize(&workspace, &prep.tree_oid, &check_root)).await?;
                 for argv in &prep.checks {
-                    tracked.interruptible(run_deploy_command(&workspace, &check_root, checks.path(), argv)).await?;
+                    let cmd = prepare_deploy_command(&workspace, &check_root, checks.path(), argv)?;
+                    tracked.interruptible(run_deploy_command(cmd, None)).await?;
                 }
             }
-            tracked.checkpoint(operation.proof())?;
-            operation.claim()?;
+            let cmd = prepare_deploy_command(&workspace, &ws_root, snapshot.path(), &prep.argv)?;
+            tracked.reserve_deployment(&operation)?;
             let (exit_code, stdout, stderr) =
-                run_deploy_command(&workspace, &ws_root, snapshot.path(), &prep.argv).await?;
+                run_deploy_command(cmd, Some((&tracked, &operation))).await?;
             operation.complete()?;
             Ok(json!({
                 "deployed": true,
+                "offlineValidated": true,
                 "operationId":prep.operation_id,
                 "treeOid":prep.tree_oid,
                 "networkEnabled":false,
@@ -2512,7 +2563,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeStoreMedia {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    owner: capture::session(&_ctx)?.id().to_owned(),
                     mime_type,
                     filename,
                     bytes,
@@ -2522,6 +2573,40 @@ impl BridgeService for StudioBridgeService {
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
             rx.await
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+        })
+    }
+
+    fn undo_history<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, wingwalk_bridge::Result<Value>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::UndoHistory { body, reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
+        })
+    }
+
+    fn undo_context<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        body: Value,
+    ) -> BoxFuture<'a, wingwalk_bridge::Result<ChallengeWysiwysContext>> {
+        Box::pin(async move {
+            let (reply, rx) = oneshot::channel();
+            self.actor
+                .tx
+                .send(StudioCmd::UndoContext { body, reply })
+                .await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
+            rx.await
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
         })
     }
 
@@ -2561,7 +2646,11 @@ impl BridgeService for StudioBridgeService {
             let (reply, rx) = oneshot::channel();
             self.actor
                 .tx
-                .send(StudioCmd::BridgeConnectSurface { body, reply })
+                .send(StudioCmd::BridgeConnectSurface {
+                    session: capture::session(&_ctx)?.clone(),
+                    body,
+                    reply,
+                })
                 .await
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
             rx.await
@@ -2578,11 +2667,14 @@ impl BridgeService for StudioBridgeService {
             let (reply, rx) = oneshot::channel();
             self.actor
                 .tx
-                .send(StudioCmd::BridgeDisconnectSurface { reply })
+                .send(StudioCmd::BridgeDisconnectSurface {
+                    owner: capture::session(&_ctx)?.id().to_owned(),
+                    reply,
+                })
                 .await
                 .map_err(|_| BridgeError::Internal("studio actor closed".into()))?;
             rx.await
-                .map_err(|_| BridgeError::Internal("studio actor closed".into()))
+                .map_err(|_| BridgeError::Internal("studio actor closed".into()))?
         })
     }
 
@@ -2591,7 +2683,9 @@ impl BridgeService for StudioBridgeService {
         _ctx: RequestContext,
     ) -> BoxFuture<'a, std::result::Result<Option<SurfaceFrameResponse>, BridgeError>> {
         Box::pin(async move {
-            let generation = self.actor.surface_generation.load(Ordering::Acquire);
+            let Some(generation) = self.touch_surface(capture::session(&_ctx)?).await? else {
+                return Ok(None);
+            };
             // 1. Zero-copy check of `FrameSlot` (screen / device / native capture), cached by `seq`
             //    and encoded off the async executor via `spawn_blocking`.
             if let Some(frame) = self.actor.frame_slot.latest_ref()
@@ -2707,7 +2801,10 @@ impl BridgeService for StudioBridgeService {
                 CanonicalProblemId::parse(id)
                     .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
             }
-            let surface_generation = self.actor.surface_generation.load(Ordering::Acquire);
+            let surface_generation = self
+                .touch_surface(capture::session(&_ctx)?)
+                .await?
+                .ok_or_else(|| BridgeError::ServiceUnavailable("no live frame available".into()))?;
             let raw_frame = self.actor.frame_slot.latest_ref().filter(|_| {
                 wingwalk_core::now_ms()
                     .saturating_sub(self.actor.frame_slot.telemetry().last_frame_ms)
@@ -2767,7 +2864,7 @@ impl BridgeService for StudioBridgeService {
             self.actor
                 .tx
                 .send(StudioCmd::BridgeStoreCapture {
-                    owner: (_ctx.caller_origin, _ctx.key_id),
+                    owner: capture::session(&_ctx)?.id().to_owned(),
                     surface_generation,
                     canonical_id,
                     filename,
@@ -3810,21 +3907,9 @@ fn handle_bridge_switch_profile(
         }
         explicit_id.to_owned()
     } else {
-        let mut derived: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .take(64)
-            .collect();
-        if !is_valid_profile_id(&derived) {
-            derived = "workspace".to_owned();
-        }
-        derived
+        // Explicit site IDs remain separate. An ordinary folder switch has
+        // the same identity as a direct launch, irrespective of display name.
+        ProjectProfile::LOCAL_SITE.to_owned()
     };
 
     // JournalStore scopes each record by canonical workspace independently of the UI label.
@@ -4021,7 +4106,7 @@ fn parse_watch_event_kind(body: &Value) -> std::result::Result<WatchEventKind, B
 
 fn check_watch(
     actor: &StudioActor,
-    owner: &(String, Option<String>),
+    owner: &str,
     body: &Value,
 ) -> std::result::Result<(), BridgeError> {
     if actor.watch_graph.is_none()
@@ -4031,7 +4116,7 @@ fn check_watch(
             "missing or inactive watchId".into(),
         ));
     }
-    if actor.watch_owner.as_ref() != Some(owner) {
+    if actor.watch_owner.as_deref() != Some(owner) {
         return Err(BridgeError::Forbidden("different watch owner".into()));
     }
     Ok(())
@@ -4089,52 +4174,6 @@ fn handle_bridge_watch_event(
     }))
 }
 
-fn handle_bridge_watch_stop(actor: &mut StudioActor) -> Value {
-    let duration_ms = actor.watch_clock.take().map_or(0, |c| c.elapsed_ms());
-    let session_id = actor
-        .watch_session_id
-        .take()
-        .unwrap_or_else(|| "watch-stopped".to_owned());
-    let (anomalies, digest, events_count) = if let Some(mut graph) = actor.watch_graph.take() {
-        graph.finalize();
-        let raw_anomalies = detect_causal_anomalies(&graph);
-        let proto_structs: Vec<_> = raw_anomalies.iter().map(|a| a.to_protocol()).collect();
-        let anomaly_summary: Vec<String> =
-            proto_structs.iter().map(|p| p.summary.clone()).collect();
-        let proto: Vec<Value> = proto_structs
-            .into_iter()
-            .filter_map(|p| serde_json::to_value(p).ok())
-            .collect();
-        let digest = graph.render_salient_digest(&raw_anomalies, 4096);
-        let count = graph.nodes().len();
-        {
-            actor.last_watch_summary = Some(LastWatchSummary {
-                session_id: session_id.clone(),
-                digest: digest.clone(),
-                duration_ms,
-                event_count: count,
-                anomaly_summary,
-            });
-        }
-        (proto, digest, count)
-    } else {
-        (Vec::new(), String::new(), 0)
-    };
-    actor.watch_sensors = WatchSensorState::default();
-    actor.last_watch_anomalies = anomalies.clone();
-
-    json!({
-        "stopped": true,
-        "watchId": session_id,
-        "watchLive": false,
-        "micLive": false,
-        "eventsCount": events_count,
-        "durationMs": duration_ms,
-        "anomalies": anomalies,
-        "digest": digest,
-    })
-}
-
 fn parse_cid_from_body(body: &Value) -> std::result::Result<CanonicalProblemId, BridgeError> {
     let raw = body
         .get("canonicalId")
@@ -4173,16 +4212,20 @@ fn prepare_bridge_stage_repair(
                 "simulation requires explicit edits".into(),
             ));
         }
-        Some(
-            actor
-                .diagnoses
-                .get(cid.as_str())
-                .filter(|d| d.can_fix && !d.murderboard_blocked && !d.fix_plan.trim().is_empty())
-                .ok_or_else(|| {
-                    BridgeError::BadRequest("a current fixable diagnosis is required".into())
-                })?
-                .clone(),
-        )
+        let diagnosis = actor
+            .diagnoses
+            .get(cid.as_str())
+            .filter(|d| !d.fix_plan.trim().is_empty())
+            .ok_or_else(|| {
+                BridgeError::BadRequest("a current fixable diagnosis is required".into())
+            })?;
+        let resolver = diagnosis.supporting_resolver().ok_or_else(|| {
+            BridgeError::BadRequest("a supporting proposal writer is required".into())
+        })?;
+        Some((
+            diagnosis.clone(),
+            RoutingMode::PinnedSeat(resolver.to_owned()),
+        ))
     } else {
         None
     };
@@ -4244,7 +4287,7 @@ fn prepare_bridge_stage_repair(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    let patch = auto_diagnosis.map(|diagnosis| {
+    let patch = auto_diagnosis.map(|(diagnosis, routing)| {
         let request = PatchRequest {
             workspace_root: lease.patch_root.clone(),
             subject: CalloutSubjectInput {
@@ -4259,11 +4302,7 @@ fn prepare_bridge_stage_repair(
             },
             fix_title: diagnosis.fix_title,
             fix_plan: diagnosis.fix_plan,
-            routing: diagnosis
-                .seat_notes
-                .first()
-                .map(|seat| RoutingMode::PinnedSeat(seat.seat_id.clone()))
-                .unwrap_or_else(|| actor.profile.config.wingwalk.routing.clone()),
+            routing,
             user_notes: body
                 .get("userNotes")
                 .and_then(Value::as_str)
@@ -4610,39 +4649,45 @@ fn handle_bridge_revert_repair(
     gate_receipt: Option<GateApprovalReceipt>,
 ) -> std::result::Result<Value, BridgeError> {
     let cid = parse_cid_from_body(body)?;
-    let Some(SessionSnapshot {
-        repair:
-            RepairState::Applied {
-                backup_id,
-                can_revert: true,
-                ..
-            },
-        ..
-    }) = actor.workspace.session_snapshot(&cid)
-    else {
-        return Err(BridgeError::BadRequest("no current applied backup".into()));
-    };
     if body
-        .get("backupId")
-        .is_some_and(|id| id.as_str() != Some(&backup_id))
-        || body
-            .get("force")
-            .is_some_and(|f| f.as_bool() != Some(false))
+        .get("force")
+        .is_some_and(|value| value.as_bool() != Some(false))
     {
-        return Err(BridgeError::Forbidden(
-            "cannot substitute a backup or force a restore".into(),
-        ));
+        return Err(BridgeError::Forbidden("cannot force a restore".into()));
     }
-    verify_action_binding(
-        actor,
-        ActionIntent::Gate1Revert,
-        Some(cid.as_str().to_owned()),
-        gate_receipt.as_ref(),
-    )?;
-    let outcome = actor
-        .workspace
-        .undo_repair(&cid, Some(&backup_id), false)
-        .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
+    let outcome = if body.get("backupId").is_some() {
+        let (entry, context) = undo::selection(actor, body)?;
+        if gate_receipt.as_ref().is_some_and(|receipt| {
+            receipt.intent != ActionIntent::Gate1Revert
+                || receipt.action_binding.as_deref() != Some(context.binding_digest().as_str())
+        }) {
+            return Err(BridgeError::Forbidden(
+                "restore selection changed since authorization".into(),
+            ));
+        }
+        actor.workspace.restore_retained(&entry)
+    } else {
+        let Some(SessionSnapshot {
+            repair:
+                RepairState::Applied {
+                    backup_id,
+                    can_revert: true,
+                    ..
+                },
+            ..
+        }) = actor.workspace.session_snapshot(&cid)
+        else {
+            return Err(BridgeError::BadRequest("no current applied backup".into()));
+        };
+        verify_action_binding(
+            actor,
+            ActionIntent::Gate1Revert,
+            Some(cid.as_str().to_owned()),
+            gate_receipt.as_ref(),
+        )?;
+        actor.workspace.undo_repair(&cid, Some(&backup_id), false)
+    }
+    .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
     match outcome {
         UndoOutcome::Restored {
             restored_files,
@@ -4660,12 +4705,12 @@ fn handle_bridge_revert_repair(
     }
 }
 
-async fn run_deploy_command(
+pub(crate) fn prepare_deploy_command(
     workspace: &Path,
     root: &Path,
     sandbox: &Path,
     argv: &[String],
-) -> std::result::Result<(i32, String, String), BridgeError> {
+) -> std::result::Result<tokio::process::Command, BridgeError> {
     let bin = argv
         .first()
         .filter(|s| !s.trim().is_empty())
@@ -4683,12 +4728,40 @@ async fn run_deploy_command(
             "deployment requires an external executable".into(),
         ));
     }
+    if argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(BridgeError::BadRequest(
+            "invalid deployment command argument".into(),
+        ));
+    }
     let args = argv[1..].iter().map(OsString::from).collect::<Vec<_>>();
-    let cmd = confined_build_command(&SandboxContext::new(), &exe, root, sandbox, &args)
-        .map_err(|e| BridgeError::Internal(e.to_string()))?;
-    let result = run_command_captured(cmd, None, DEPLOY_CMD_TIMEOUT)
-        .await
-        .map_err(|e| BridgeError::Internal(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if exe.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(BridgeError::BadRequest(
+                "deployment command is not executable".into(),
+            ));
+        }
+    }
+    confined_build_command(&SandboxContext::new(), &exe, root, sandbox, &args)
+        .map_err(|e| BridgeError::Internal(e.to_string()))
+}
+
+pub(crate) async fn run_deploy_command(
+    cmd: tokio::process::Command,
+    deployment: Option<(&crate::jobs::Job, &crate::deploy::Operation)>,
+) -> std::result::Result<(i32, String, String), BridgeError> {
+    let result = match (
+        run_command_captured(cmd, None, DEPLOY_CMD_TIMEOUT).await,
+        deployment,
+    ) {
+        (Ok(result), _) => result,
+        (Err(wingwalk_sandbox::SandboxError::Spawn(_)), Some((job, operation))) => {
+            job.deploy_spawn_failed(operation)?;
+            return Err(BridgeError::RetiredOperation);
+        }
+        (Err(e), _) => return Err(BridgeError::Internal(e.to_string())),
+    };
     if result.0 != 0 {
         return Err(BridgeError::BadRequest(format!(
             "deployment command failed with exit status {}",

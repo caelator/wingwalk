@@ -28,6 +28,7 @@ import {
   type FetchLike,
   type SseSubscription,
   type StudioJob,
+  type UndoRecord,
   type SurfaceConnectRequest,
 } from '@wingwalk/bridge-client';
 import {
@@ -528,6 +529,15 @@ export class StudioAppController {
   private sessionToken = '';
   private sessionSite = '';
   private watchId = '';
+  private watchClientSeq = 0;
+  private watchDelivery = Promise.resolve();
+  private watchHeartbeatAt = 0;
+  private watchProducer = false;
+  private stoppingWatch = false;
+  private pendingDiscard = '';
+  private discardRetryAt = 0;
+  private surfaceOwner = false;
+  private disconnectPending = false;
   private mic: WatchMicrophone | null = null;
   private starting = false;
   private mutationPending = false;
@@ -535,6 +545,7 @@ export class StudioAppController {
   private jobPollBusy = false;
   private pendingJobs = 0;
   private activeJobs = false;
+  private undoRequest = 0;
   private jobs: StudioJob[] | null = null;
   private scopeEpoch = 0;
   private captureEpoch = 0;
@@ -635,6 +646,8 @@ export class StudioAppController {
       onDeleteSession: (id) => void this.handleDeleteSession(id),
       onRefreshSessions: () => void this.refreshSessions(),
       onRefreshJobs: () => void this.refreshJobs(),
+      onRefreshUndo: after => void this.refreshUndo(after),
+      onRestoreBackup: entry => void this.runMutation(() => this.restoreBackup(entry)),
       onCancelJob: id => void this.cancelJob(id),
       onStageRepair: () => {
         const canonicalId = this.selectedId;
@@ -671,6 +684,8 @@ export class StudioAppController {
     this.watchTimer = setInterval(() => {
       if (!this.jobPollBusy && (this.pendingJobs || this.activeJobs)) void this.refreshJobs();
       if (this.watchLive) this.syncChrome();
+      if (this.watchLive && !this.stoppingWatch && Date.now() >= this.watchHeartbeatAt) void this.renewWatch();
+      if (this.pendingDiscard && Date.now() >= this.discardRetryAt) void this.confirmDiscard();
       this.syncFreshness();
     }, 1000);
   }
@@ -815,7 +830,13 @@ export class StudioAppController {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    // Page teardown may drop this request. Stopping the polls also lets the
+    // server expire the surface and any unrecovered Watch independently.
+    if (this.surfaceOwner && this.sessionToken) {
+      void this.transport?.requestJson('/api/surface/disconnect', {}, { token: this.sessionToken }).catch(() => {});
+    }
     this.clearJobs();
     this.finishMic(true);
     this.captureEpoch++;
@@ -849,16 +870,14 @@ export class StudioAppController {
     if (!this.transport || !this.sessionToken) return;
     const transport = this.transport;
     const token = this.sessionToken;
-    const stops = [];
-    if (this.watchId) stops.push(transport.requestJson('/api/watch/panic-discard', { watchId: this.watchId }, { token }));
-    if (this.surfaceConnected) stops.push(transport.requestJson('/api/surface/disconnect', {}, { token }));
+    // Logout synchronously releases owned producers. A panic discard would
+    // also cancel work attached to a completed Watch.
     const revokeTransport = new LoopbackHttpTransport(transport.origin, this.fetchImpl);
     revokeTransport.setSessionScope(token, this.sessionSite);
     this.clearScope();
-    const results = await Promise.allSettled(stops);
     try {
       const logout = await revokeTransport.requestJson('/api/auth/logout', {}, { token });
-      if (!logout.ok || results.some(r => r.status === 'rejected' || !r.value.ok)) throw new Error();
+      if (!logout.ok) throw new Error();
       this.shell.showStatus('Locked. Unlock to reconnect.', 'info');
     } catch {
       this.shell.showStatus('Locked locally. The bridge did not confirm shutdown and logout.', 'warn');
@@ -900,6 +919,7 @@ export class StudioAppController {
     this.sessionToken = '';
     this.sessionSite = '';
     this.transport?.setSessionScope('', '');
+    this.pendingDiscard = '';
     this.discardLocalCapture();
     this.sessions.clear();
     this.selectedId = null;
@@ -970,7 +990,35 @@ export class StudioAppController {
     ]);
   }
 
+  private async refreshUndo(after?: string): Promise<void> {
+    if (!this.client || !this.sessionToken || this.disposed) return;
+    const request = ++this.undoRequest;
+    this.shell.renderUndo(null, false);
+    try {
+      const page = await this.client.listUndoHistory(after);
+      if (!this.disposed && request === this.undoRequest) this.shell.renderUndo(page, this.mutationsEnabled);
+    } catch (err) {
+      if (this.disposed || request !== this.undoRequest) return;
+      if (err instanceof JobsUnauthorized) return this.clearScope();
+      this.shell.showStatus(errorMessage(err), 'error');
+    }
+  }
+
+  private async restoreBackup({ canonicalId, backupId, generation }: UndoRecord): Promise<void> {
+    if (!this.client || !this.mutationsEnabled || this.disposed) return;
+    const epoch = this.scopeEpoch;
+    try {
+      await this.client.revert({ canonicalId, backupId, generation });
+      if (this.disposed || epoch !== this.scopeEpoch) return;
+      this.shell.showStatus('Restored backup ' + backupId + '.', 'success');
+      await Promise.all([this.refreshUndo(), this.refreshSessions()]);
+    } catch (err) {
+      if (!this.disposed && epoch === this.scopeEpoch) this.shell.showStatus(errorMessage(err), 'error');
+    }
+  }
+
   private clearJobs(): void {
+    this.undoRequest++;
     this.jobRequest++;
     this.pendingJobs = 0;
     this.activeJobs = this.jobPollBusy = false;
@@ -1092,8 +1140,9 @@ export class StudioAppController {
     if (!this.client) return;
     try {
       const epoch = this.scopeEpoch;
+      const capture = this.captureEpoch;
       const data = await this.client.getStudioState();
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.disposed || epoch !== this.scopeEpoch || capture !== this.captureEpoch) return;
       const profName = pickStr(data, 'active_profile_name', 'activeProfileName', 'profile');
       if (profName) this.profileName = profName;
       const repo = asRec(data['repo_identity'] ?? data['repoIdentity'] ?? data['workspace']);
@@ -1105,9 +1154,27 @@ export class StudioAppController {
       if (br) this.gitBranch = br;
       this.dirtyFiles = pickNum(repo, this.dirtyFiles, 'dirty_files', 'dirtyFiles');
       const sensors = asRec(data['watch_sensors'] ?? data['watchSensors']);
-      if (this.watchLive && !pickBool(sensors, true, 'watchLive', 'watch_live')) {
-        this.finishMic(true);
-        this.watchLive = false;
+      const activeId = pickStr(sensors, 'watchId');
+      if (!this.pendingDiscard && !this.starting && !this.stoppingWatch) {
+        if (activeId && pickBool(sensors, false, 'watchLive', 'watch_live')) {
+          if (activeId !== this.watchId) {
+            // Recover only the server-authorized handle. Never reopen a mic.
+            this.finishMic(true);
+            this.watchId = activeId;
+            this.watchProducer = false;
+            this.watchLive = true;
+            this.watchEvents = [];
+            this.watchSeq = 0;
+            this.watchClientSeq = 0;
+            this.shell.renderWatchEvents([]);
+            this.shell.setWatchAvailable(false);
+          }
+          this.watchClientSeq = Math.max(this.watchClientSeq, pickNum(sensors, 0, 'ackThrough'));
+        } else if (this.watchLive) {
+          this.finishMic(true);
+          this.watchLive = false;
+          this.watchId = '';
+        }
       }
       const elapsedSecs = pickNum(sensors, -1, 'elapsedSecs', 'elapsed_secs');
       if (this.watchLive && elapsedSecs >= 0) {
@@ -1135,7 +1202,12 @@ export class StudioAppController {
         this.shell.updateDetectedClis(this.detectedClis);
       }
       const surf = asRec(data['activeSurface'] ?? data['active_surface']);
-      if (typeof surf['connected'] === 'boolean') {
+      if (typeof surf['connected'] === 'boolean' && !this.pendingDiscard &&
+          (!this.disconnectPending || surf['kind'] === 'none')) {
+        if (surf['kind'] === 'none') {
+          this.disconnectPending = this.surfaceOwner = false;
+          this.surfacePausedReason = '';
+        }
         this.surfaceConnected = surf['connected'] || surf['status'] === 'connecting' || surf['status'] === 'stalled';
         const k = pickStr(surf, 'kind');
         if (k === 'screen' || k === 'browser' || k === 'ssh_pty' || k === 'device') {
@@ -1552,7 +1624,7 @@ export class StudioAppController {
         { workspace: this.workspacePath, storage: window.sessionStorage }
       ));
       if (this.disposed || epoch !== this.scopeEpoch) return;
-      this.shell.showStatus(`Gate 2 deploy completed for ${canonicalId}.`, 'success');
+      this.shell.showStatus(`Offline check completed for ${canonicalId}. No target was published.`, 'success');
     } catch (err) {
       if (this.disposed || epoch !== this.scopeEpoch) return;
       this.shell.showStatus(errorMessage(err), 'error');
@@ -1588,6 +1660,9 @@ export class StudioAppController {
     this.finishMic(true);
     this.watchLive = false;
     this.watchId = '';
+    this.watchDelivery = Promise.resolve();
+    this.watchClientSeq = 0;
+    this.stoppingWatch = this.surfaceOwner = this.disconnectPending = false;
     this.watchEvents = [];
     this.watchSeq = 0;
     this.shell.renderWatchEvents([]);
@@ -1601,8 +1676,34 @@ export class StudioAppController {
     this.syncChrome();
   }
 
+  private async renewWatch(): Promise<void> {
+    const id = this.watchId;
+    if (!this.transport || !this.sessionToken || !id) return;
+    this.watchHeartbeatAt = Date.now() + 4_000;
+    // An open tab can recover and stop another tab's Watch under the same
+    // session. Merely viewing its state must not keep the producer alive.
+    if (!this.watchProducer) return this.refreshStudioState();
+    try {
+      const res = await this.transport.requestJson('/api/watch/heartbeat', { watchId: id }, {
+        token: this.sessionToken, timeoutMs: 3_000,
+      });
+      if (!res.ok || asRec(res.data)['watchLive'] !== true) throw new Error('Watch unavailable.');
+    } catch {
+      if (this.disposed || this.watchId !== id || this.stoppingWatch || !this.watchLive) return;
+      this.finishMic(true);
+      this.watchLive = false;
+      this.watchId = '';
+      this.syncChrome();
+      this.shell.showStatus('Watch lost contact. Local recording stopped. Refresh to check the bridge.', 'warn');
+    }
+  }
+
   private async handleStartWatch(enableMic: boolean): Promise<void> {
-    if (!this.client || this.starting || this.watchLive) return;
+    if (!this.client || this.starting || this.watchLive || this.stoppingWatch) return;
+    if (this.pendingDiscard) {
+      await this.confirmDiscard();
+      if (this.pendingDiscard) return;
+    }
     this.starting = true;
     const epoch = this.captureEpoch;
     try {
@@ -1615,6 +1716,9 @@ export class StudioAppController {
       }
       this.watchId = id;
       this.watchLive = true;
+      this.watchClientSeq = 0;
+      this.watchProducer = true;
+      this.watchHeartbeatAt = Date.now() + 4_000;
       this.shell.setWatchAvailable(false);
       this.micMuted = false;
       this.watchStartedAtMs = Date.now();
@@ -1624,7 +1728,7 @@ export class StudioAppController {
       this.syncChrome();
       if (enableMic) {
         const mic = await WatchMicrophone.open(() => void this.handleStopWatch());
-        if (this.disposed || !this.watchLive || epoch !== this.captureEpoch || this.watchId !== id) {
+        if (this.disposed || this.stoppingWatch || !this.watchLive || epoch !== this.captureEpoch || this.watchId !== id) {
           mic.close(true);
           return;
         }
@@ -1642,13 +1746,21 @@ export class StudioAppController {
       this.shell.showStatus(this.watchLive ? `Watch continues without microphone. ${reason}` : reason, 'error');
     } finally {
       this.starting = false;
+      if (!this.watchLive && !this.disposed && epoch === this.captureEpoch) void this.refreshStudioState();
     }
   }
 
-  private async handleRecordWatchEvent(eventType: string, note: string): Promise<void> {
-    if (!this.client) return;
+  private handleRecordWatchEvent(eventType: string, note: string): Promise<void> {
+    if (!this.watchId || !this.watchLive || this.stoppingWatch) return Promise.resolve();
+    const watchId = this.watchId;
+    const tMs = Math.max(0, Date.now() - this.watchStartedAtMs);
+    this.watchDelivery = this.watchDelivery.then(() => this.deliverWatchEvent(watchId, eventType, note, tMs));
+    return this.watchDelivery;
+  }
+
+  private async deliverWatchEvent(watchId: string, eventType: string, note: string, tMs: number): Promise<void> {
+    if (!this.client || watchId !== this.watchId || !this.watchLive || this.disposed) return;
     try {
-      const tMs = Math.max(0, Date.now() - this.watchStartedAtMs);
       const body: Record<string, unknown> =
         eventType === 'app_log'
           ? { type: 'app_log', tMs, level: 'warn', source: 'studio-manual', message: note }
@@ -1668,10 +1780,16 @@ export class StudioAppController {
                     targetText: note,
                     doubleClick: false,
                   };
-      const watchId = this.watchId;
-      if (!watchId || !this.watchLive) return;
-      const res = await this.client.recordWatchEvent({ ...body, watchId });
-      if (watchId !== this.watchId || !this.watchLive) return;
+      const clientSeq = this.watchClientSeq + 1;
+      const payload = { ...body, watchId, clientSeq };
+      const res = await this.client.recordWatchEvent(payload).catch(err => {
+        if (watchId !== this.watchId || !this.client || this.disposed) throw err;
+        return this.client.recordWatchEvent(payload);
+      });
+      if (watchId !== this.watchId || !this.watchLive || this.disposed) return;
+      if (pickNum(res, 0, 'ackThrough') < clientSeq) throw new Error('Watch event was not confirmed.');
+      this.watchClientSeq = clientSeq;
+      this.watchProducer = true;
       this.watchSeq = pickNum(res, this.watchSeq + 1, 'seq');
       this.watchEvents = [
         ...this.watchEvents,
@@ -1686,19 +1804,28 @@ export class StudioAppController {
       this.shell.renderWatchEvents(this.watchEvents);
       this.shell.showStatus(`Recorded ${eventType} event #${this.watchSeq}.`, 'info');
     } catch (err) {
+      if (watchId !== this.watchId || this.disposed) return;
       this.shell.showStatus(errorMessage(err), 'error');
+      await this.refreshStudioState();
     }
   }
 
   private async handleStopWatch(): Promise<void> {
-    if (!this.client || !this.watchLive || !this.watchId) return;
+    if (!this.client || !this.watchLive || !this.watchId || this.stoppingWatch) return;
     const watchId = this.watchId;
+    this.stoppingWatch = true;
     const recording = this.finishMic(false);
-    this.watchLive = false;
     this.syncChrome();
     try {
-      const res = await this.client.stopWatch(watchId);
+      await this.watchDelivery;
       if (this.watchId !== watchId || this.disposed) return;
+      const res = await this.client.stopWatch(watchId).catch(err => {
+        if (watchId !== this.watchId || !this.client || this.disposed) throw err;
+        return this.client.stopWatch(watchId);
+      });
+      if (this.watchId !== watchId || this.disposed) return;
+      this.watchLive = false;
+      this.syncChrome();
       this.shell.setWatchAvailable(true);
       const anomalies = Array.isArray(res['anomalies']) ? res['anomalies'] : [];
       if (anomalies.length > 0) {
@@ -1721,21 +1848,41 @@ export class StudioAppController {
       this.shell.showStatus('Watch stopped. Select the attachment in Explain to include this session.', 'info');
       if (recording) await this.handleTranscribeVoiceFile(recording);
     } catch (err) {
-      this.shell.showStatus(errorMessage(err), 'error');
+      if (watchId === this.watchId && !this.disposed) {
+        this.shell.showStatus(`Watch stop unconfirmed. Retry Stop. ${errorMessage(err)}`, 'error');
+      }
+    } finally {
+      if (watchId === this.watchId) this.stoppingWatch = false;
     }
   }
 
   private async handlePanicDiscard(): Promise<void> {
-    if (!this.client) return;
+    const id = this.pendingDiscard || this.watchId;
+    this.shell.clearPrivateInputs();
+    if (!id) return this.handleDisconnectSurface();
+    this.pendingDiscard = id;
+    this.discardLocalCapture();
+    await this.confirmDiscard();
+  }
+
+  private async confirmDiscard(): Promise<void> {
+    const watchId = this.pendingDiscard;
+    if (!watchId || !this.transport || !this.sessionToken) return;
+    this.discardRetryAt = Date.now() + 4_000;
     try {
-      const id = this.watchId;
-      this.discardLocalCapture();
-      this.shell.clearPrivateInputs();
-      await this.client.panicDiscardWatch(id);
-      await this.refreshSessions();
+      const res = await this.transport.requestJson('/api/watch/panic-discard', { watchId }, {
+        token: this.sessionToken, timeoutMs: 3_000,
+      });
+      if (this.disposed || this.pendingDiscard !== watchId) return;
+      if (res.status === 401) return this.clearScope();
+      if (!res.ok || asRec(res.data)['discarded'] !== true) throw new Error();
+      this.pendingDiscard = '';
       this.shell.showStatus('Watch stopped and current capture discarded.', 'warn');
-    } catch (err) {
-      this.shell.showStatus(errorMessage(err), 'error');
+      await this.refreshSessions();
+    } catch {
+      if (!this.disposed && this.pendingDiscard === watchId) {
+        this.shell.showStatus('Local collection stopped. Retrying discard until the bridge confirms.', 'warn');
+      }
     }
   }
 
@@ -1759,7 +1906,9 @@ export class StudioAppController {
   private async handleConnectSurface(input: StudioSurfaceConnectInput): Promise<void> {
     if (!this.client) return;
     try {
+      if (this.pendingDiscard) return;
       const req = buildSurfaceConnectRequest(input);
+      this.disconnectPending = false;
       this.stopSurfacePolling();
       const capture = ++this.captureEpoch;
       this.shell.setSurfaceFrameUrl(null);
@@ -1769,6 +1918,7 @@ export class StudioAppController {
       const statusStr = pickStr(res, 'status').toLowerCase();
       if (this.disposed || capture !== this.captureEpoch) return;
       this.surfaceConnected = statusStr === 'connecting' || statusStr === 'live' || res['connected'] === true;
+      this.surfaceOwner = this.surfaceConnected;
       this.surfaceKind = input.kind;
       this.surfaceLabel = pickStr(res, 'label') || input.target || input.kind;
       this.surfaceConsecutiveErrors = 0;
@@ -1804,23 +1954,28 @@ export class StudioAppController {
   }
 
   private async handleDisconnectSurface(): Promise<void> {
-    this.captureEpoch++;
-    this.shell.setCapturedRegionAttachment(null);
+    const capture = ++this.captureEpoch;
+    this.disconnectPending = true;
     this.stopSurfacePolling();
-    this.surfaceConnected = false;
-    this.surfacePausedReason = '';
-    this.surfaceConsecutiveErrors = 0;
-    this.surfaceWidth = 0;
-    this.surfaceHeight = 0;
-    this.surfaceSeq = 0;
-    this.surfaceFps = 0;
+    this.shell.setCapturedRegionAttachment(null);
+    this.shell.setSurfaceFrameUrl(null);
+    this.surfacePausedReason = 'waiting for disconnect acknowledgement';
     this.syncSurfaceUi();
-    if (!this.client) return;
     try {
-      await this.client.disconnectSurface();
+      const result = await this.client?.disconnectSurface();
+      if (capture !== this.captureEpoch || this.disposed) return;
+      if (!result || result['connected'] !== false) throw new Error('No disconnect acknowledgement.');
+      this.surfaceConnected = this.surfaceOwner = this.disconnectPending = false;
+      this.surfacePausedReason = '';
+      this.surfaceConsecutiveErrors = 0;
+      this.surfaceWidth = this.surfaceHeight = this.surfaceSeq = this.surfaceFps = 0;
+      this.syncSurfaceUi();
       this.shell.showStatus('Disconnected target surface.', 'info');
     } catch (err) {
-      this.shell.showStatus(errorMessage(err), 'error');
+      if (capture !== this.captureEpoch || this.disposed || !this.disconnectPending) return;
+      this.surfacePausedReason = 'disconnect unconfirmed, retry Disconnect';
+      this.syncSurfaceUi();
+      this.shell.showStatus(this.surfacePausedReason + '. ' + errorMessage(err), 'warn');
     }
   }
 
@@ -1860,7 +2015,7 @@ export class StudioAppController {
   }
 
   private startSurfacePolling(): void {
-    if (this.disposed || this.framePollTimer) return;
+    if (this.disposed || this.framePollTimer || this.disconnectPending || !this.surfaceOwner) return;
     void this.pollSurfaceFrameOnce();
     this.framePollTimer = setInterval(() => {
       void this.pollSurfaceFrameOnce();
@@ -1876,7 +2031,7 @@ export class StudioAppController {
   }
 
   private async pollSurfaceFrameOnce(): Promise<void> {
-    if (this.disposed || !this.client || !this.surfaceConnected || this.frameFetchInFlight) return;
+    if (this.disposed || !this.client || !this.surfaceConnected || this.disconnectPending || this.frameFetchInFlight) return;
     this.frameFetchInFlight = true;
     try {
       const capture = this.captureEpoch;

@@ -398,7 +398,8 @@ test('WingwalkBridgeClient rejects unhandled HTTP 202 gate on mutating RPCs', as
 
 test('MV3 background-core enforces strict sender.id, mutating ADMIN_ONLY_VERBS, STOP_LIVE_RECORDING, and /api/watch/event', async () => {
   const extId = 'abcdefghijklmnopqrstuvwxyzabcdef';
-  const store = new DurableSwSessionStore(makeMemStore());
+  const storage = makeMemStore();
+  const store = new DurableSwSessionStore(storage);
 
   // Missing (undefined) sender.id MUST fail closed!
   assert.throws(() => assertAuthorizedSender('GET_STATUS', {}, extId), /unauthorized extension/i);
@@ -427,9 +428,13 @@ test('MV3 background-core enforces strict sender.id, mutating ADMIN_ONLY_VERBS, 
     getBridgeUrl: async () => 'http://localhost:54321',
     setBridgeUrl: async () => {},
     probeBridge: async () => false,
-    callBridge: async (p: string) => {
+    callBridge: async (p: string, payload: Record<string, unknown>) => {
       calledPaths.push(p);
-      return { status: 200, ok: true, data: { ok: true, protocolVersion: 2, siteAllowed: true, bridgeId: 'bridge', watchId: 'rec_9' } };
+      if (p === '/api/watch/start') assert.equal(payload['sequenced'], true);
+      return { status: 200, ok: true, data: {
+        ok: true, protocolVersion: 2, siteAllowed: true, bridgeId: 'bridge', watchId: 'rec_9',
+        ackThrough: payload['clientSeq'], watchLive: true,
+      } };
     },
     runUnlock: async () => ({ token: 'tok', keyLabel: 'YK', site: 'project', bridgeId: 'bridge' }),
     stopOffscreenRecording: async (id: string, discard: boolean) => {
@@ -460,6 +465,7 @@ test('MV3 background-core enforces strict sender.id, mutating ADMIN_ONLY_VERBS, 
     {
       type: 'SUBMIT_WATCH', watchId: 'rec_9',
       payload: {
+        firstSeq: 1,
         events: [{ type: 'pointer_click', tMs: 10, x: 5, y: 6, button: 'left', modifiers: [], doubleClick: false }],
       },
     },
@@ -469,12 +475,37 @@ test('MV3 background-core enforces strict sender.id, mutating ADMIN_ONLY_VERBS, 
   assert.deepEqual(calledPaths, ['/api/health', '/api/watch/start', '/api/health', '/api/watch/event']);
   const event = { type: 'pointer_click', tMs: 20, x: 2, y: 3, button: 'left', modifiers: [], doubleClick: false };
   const partial = await dispatchExtensionMessage(
-    { type: 'SUBMIT_WATCH', watchId: 'rec_9', payload: { events: [event, { type: 'invalid' }, event] } },
+    { type: 'SUBMIT_WATCH', watchId: 'rec_9', payload: { firstSeq: 2, events: [event, { type: 'invalid' }, event] } },
     { id: extId, tab: { id: 9, url: 'https://app.example' } }, ctx);
   assert.deepEqual(partial, { ok: false, forwarded: 1 });
   await assert.rejects(dispatchExtensionMessage(
     { type: 'SUBMIT_WATCH', watchId: 'other', payload: { events: [event] } },
     { id: extId, tab: { id: 9, url: 'https://app.example' } }, ctx), /does not belong/);
+
+  const sender = { id: extId, tab: { id: 9, url: 'https://app.example' } };
+  await assert.rejects(dispatchExtensionMessage(
+    { type: 'SUBMIT_WATCH', watchId: 'rec_9', payload: { events: [event] } }, sender, ctx), /sequence/i);
+  await dispatchExtensionMessage({ type: 'WATCH_HEARTBEAT', watchId: 'rec_9' }, sender, ctx);
+  assert.equal(calledPaths.at(-1), '/api/watch/heartbeat');
+  await assert.rejects(dispatchExtensionMessage(
+    { type: 'WATCH_HEARTBEAT', watchId: 'rec_9' },
+    { ...sender, tab: { ...sender.tab, id: 10 } }, ctx), /does not belong/);
+
+  // Recreate the worker immediately after an accepted append and lose its reply.
+  const forwarded: number[] = [];
+  const restartWorker = () => ({
+    ...ctx, store: new DurableSwSessionStore(storage),
+    callBridge: async (path: string, payload: Record<string, unknown>) => {
+      forwarded.push(Number(payload['clientSeq']));
+      const res = await ctx.callBridge(path, payload);
+      if (forwarded.length === 1) throw new Error('Worker dropped before reply');
+      return res;
+    },
+  });
+  const batch = { type: 'SUBMIT_WATCH', watchId: 'rec_9', payload: { firstSeq: 3, events: [event, event] } };
+  assert.deepEqual(await dispatchExtensionMessage(batch, sender, restartWorker()), { ok: false, forwarded: 0 });
+  assert.deepEqual(await dispatchExtensionMessage(batch, sender, restartWorker()), { ok: true, forwarded: 2 });
+  assert.deepEqual(forwarded, [3, 3, 4]);
 
   // STOP_LIVE_RECORDING removes active recording and signals offscreen
   await store.putRecording({
@@ -502,6 +533,10 @@ test('MV3 background-core enforces strict sender.id, mutating ADMIN_ONLY_VERBS, 
   );
   assert.equal(await store.getRecording(9), null);
   const before = calledPaths.length;
+  const repeat = { type: 'PANIC_DISCARD_RECORDING', watchId: 'rec_9' };
+  assert.deepEqual(await dispatchExtensionMessage(repeat, sender, restartWorker()),
+    { stopped: true, discard: true, recordingId: 'rec_9' });
+  await assert.rejects(dispatchExtensionMessage(repeat, { ...sender, tab: { ...sender.tab, id: 10 } }, ctx), /does not belong/);
   await dispatchExtensionMessage({ type: 'SET_BRIDGE_URL', bridgeUrl: 'http://localhost:54323' }, { id: extId }, {
     ...ctx, setBridgeUrl: async () => {
       const state = await store.load();

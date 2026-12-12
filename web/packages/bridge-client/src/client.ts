@@ -41,6 +41,20 @@ export interface CaptureRegionResult {
   readonly sha256: string;
 }
 
+export interface UndoRecord {
+  readonly canonicalId: string;
+  readonly backupId: string;
+  readonly generation: number;
+  readonly createdAtMs: number;
+  readonly fileCount: number;
+  readonly patchSha256: string;
+}
+
+export interface UndoPage {
+  readonly backups: readonly UndoRecord[];
+  readonly next: string | null;
+}
+
 export interface StudioJob {
   readonly operationId: string;
   readonly kind: 'explain' | 'stage' | 'approve' | 'deploy';
@@ -48,6 +62,9 @@ export interface StudioJob {
   readonly phase: string;
   readonly cancellable: boolean;
   readonly updatedAtMs: number;
+  readonly actionSha256?: string;
+  readonly operatorOutcome?: 'executed' | 'not-executed';
+  readonly evidenceSha256?: string;
   readonly canonicalId?: string;
 }
 
@@ -60,6 +77,9 @@ function readJob(value: unknown): StudioJob {
       !['running', 'cancelling', 'cancelled', 'failed', 'interrupted', 'uncertain', 'succeeded'].includes(job.state) ||
       typeof job.phase !== 'string' || typeof job.cancellable !== 'boolean' ||
       !Number.isSafeInteger(job.updatedAtMs) ||
+      [job.actionSha256, job.evidenceSha256].some(digest =>
+        digest !== undefined && (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest))) ||
+      (job.operatorOutcome !== undefined && !['executed', 'not-executed'].includes(job.operatorOutcome)) ||
       (job.canonicalId != null && typeof job.canonicalId !== 'string')) {
     throw new Error('Invalid job record');
   }
@@ -145,6 +165,28 @@ export class WingwalkBridgeClient {
     }
     assertCompletedMutation(cancel ? 'Cancel job' : 'Load jobs', res);
     return res.data;
+  }
+
+  async listUndoHistory(after?: string): Promise<UndoPage> {
+    const token = await this.hooks.getSessionToken();
+    if (!token) throw new JobsUnauthorized('Unlock Studio to view undo history.');
+    const res = await this.transport.requestJson('/api/undo/history', after ? { after } : {}, { token });
+    if (res.status === 401 || res.status === 403) throw new JobsUnauthorized('History access expired.');
+    assertCompletedMutation('Load undo history', res);
+    const page = res.data as UndoPage | null;
+    if (!Array.isArray(page?.backups) || page.backups.length > 25 ||
+        (page.next !== null && (typeof page.next !== 'string' || !page.next ||
+          page.next !== page.backups.at(-1)?.backupId || page.next === after)) ||
+        page.backups.some((entry: UndoRecord) =>
+          !entry || typeof entry.canonicalId !== 'string' || !entry.canonicalId ||
+          typeof entry.backupId !== 'string' || !entry.backupId ||
+          !Number.isSafeInteger(entry.generation) || entry.generation < 0 ||
+          !Number.isSafeInteger(entry.createdAtMs) || entry.createdAtMs < 0 ||
+          !Number.isSafeInteger(entry.fileCount) || entry.fileCount < 1 ||
+          typeof entry.patchSha256 !== 'string')) {
+      throw new Error('Invalid undo history');
+    }
+    return page;
   }
 
   async listJobs(): Promise<StudioJob[]> {
@@ -239,9 +281,17 @@ export class WingwalkBridgeClient {
     return res.data;
   }
 
-  async revert(payload: { readonly canonicalId: string; readonly pageOrigin?: string }): Promise<unknown> {
+  async revert(payload: {
+    readonly canonicalId: string;
+    readonly pageOrigin?: string;
+    readonly backupId?: string;
+    readonly generation?: number;
+  }): Promise<unknown> {
     const res = await this.auth.callWithGateRetry('/api/revert', payload as Record<string, unknown>);
     assertCompletedMutation('Revert', res);
+    if (payload.backupId && (res.data as { reverted?: boolean } | null)?.reverted !== true) {
+      throw new Error('Undo outcome unknown. Refresh history and inspect the workspace.');
+    }
     return res.data;
   }
 
@@ -255,13 +305,20 @@ export class WingwalkBridgeClient {
     if (retry) retry.storage.setItem(key, operationId);
     else this.deployIds.set(key, operationId);
     const res = await this.auth.callWithGateRetry('/api/deploy', { ...payload, operationId });
-    assertCompletedMutation('Deploy', res);
-    const receipt = res.data as { deployed?: boolean; operationId?: string } | null;
-    if (receipt?.deployed !== true || receipt.operationId !== operationId) {
+    const receipt = res.data as {
+      offlineValidated?: boolean; networkEnabled?: boolean; operationId?: string; operationRetired?: boolean;
+    } | null;
+    const forget = () => {
+      if (retry?.storage.getItem(key) === operationId) retry.storage.removeItem(key);
+      if (this.deployIds.get(key) === operationId) this.deployIds.delete(key);
+    };
+    // An explicit, durable refusal permits a new attempt only on the next user action.
+    if (res.status === 403 && receipt?.operationRetired === true) forget();
+    assertCompletedMutation('Offline check', res);
+    if (receipt?.offlineValidated !== true || receipt.networkEnabled !== false || receipt.operationId !== operationId) {
       throw new Error('Deployment outcome is unknown. Check the target before trying again.');
     }
-    retry?.storage.removeItem(key);
-    this.deployIds.delete(key);
+    forget();
     return res.data;
   }
 
@@ -291,13 +348,13 @@ export class WingwalkBridgeClient {
   async startWatch(payload?: { readonly enableMic?: boolean }): Promise<Record<string, unknown>> {
     const res = await this.auth.callWithGateRetry(
       '/api/watch/start',
-      (payload ?? {}) as Record<string, unknown>
+      { ...payload, sequenced: true }
     );
     assertCompletedMutation('Watch start', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
-  async recordWatchEvent(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async recordWatchEvent(payload: Record<string, unknown> & { watchId: string; clientSeq: number }): Promise<Record<string, unknown>> {
     const res = await this.auth.callWithGateRetry('/api/watch/event', payload);
     assertCompletedMutation('Watch event', res);
     return (res.data ?? {}) as Record<string, unknown>;

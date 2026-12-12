@@ -278,7 +278,7 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        serde_json::json!({"watchId":watch["watchId"],"kind":"click","x":120,"y":80,"target":"#btn","tMs":0}).to_string().as_bytes(),
+        serde_json::json!({"watchId":watch["watchId"],"clientSeq":1,"kind":"click","x":120,"y":80,"target":"#btn","tMs":0}).to_string().as_bytes(),
     )
     .await;
     assert_eq!(st_we, 200, "watch event failed: {body_we}");
@@ -384,16 +384,50 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
     )
     .await;
     assert_eq!(force, 403);
-    // 4. /api/revert -> restores live workspace cleanly back to `1` via durable disk backup!
+    // The durable backup stays addressable after its transient session disappears.
+    let (deleted, _, msg) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/session/delete",
+        &headers,
+        br#"{"canonicalId":"session:studio-e2e"}"#,
+    )
+    .await;
+    assert_eq!(deleted, 200, "{msg}");
+    let (st, _, msg) = http_req(srv.addr(), "POST", "/api/undo/history", &headers, b"{}").await;
+    assert_eq!(st, 200, "{msg}");
+    let page: Value = serde_json::from_str(&msg).unwrap();
+    assert_eq!(page["backups"].as_array().unwrap().len(), 1);
+    assert!(page["next"].is_null());
+    let backup = &page["backups"][0];
+    assert_eq!(backup["patchSha256"], sha);
+    assert_eq!(backup["fileCount"], 1);
+    let undo = serde_json::json!({"canonicalId":"session:studio-e2e","backupId":backup["backupId"],"generation":backup["generation"]});
+    for (key, bad) in [
+        ("canonicalId", Value::from("session:wrong")),
+        (
+            "generation",
+            Value::from(backup["generation"].as_u64().unwrap() + 1),
+        ),
+    ] {
+        let mut stale = undo.clone();
+        stale[key] = bad;
+        let (st, _, msg) = http_req(
+            srv.addr(),
+            "POST",
+            "/api/revert",
+            &headers,
+            stale.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 403, "{msg}");
+    }
     let (st_rev, _, body_rev) = http_req(
         srv.addr(),
         "POST",
         "/api/revert",
-        &[
-            ("Authorization", &auth),
-            ("Content-Type", "application/json"),
-        ],
-        br#"{"canonicalId":"session:studio-e2e"}"#,
+        &headers,
+        undo.to_string().as_bytes(),
     )
     .await;
     assert_eq!(st_rev, 200, "revert failed: {body_rev}");
@@ -402,7 +436,114 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
         "pub fn v() -> u32 { 1 }\n"
     );
 
+    let (st, _, msg) = http_req(srv.addr(), "POST", "/api/undo/history", &headers, b"{}").await;
+    assert_eq!(st, 200, "{msg}");
+    let page: Value = serde_json::from_str(&msg).unwrap();
+    assert_eq!(page["backups"], serde_json::json!([]));
+
     srv.shutdown();
+}
+
+#[tokio::test]
+async fn retained_undo_survives_restart_session_eviction_and_conflicting_edits() {
+    use serde_json::json;
+    use wingwalk_bridge::{BridgeService, RequestContext};
+    let tmp = TempDir::new("undo-eviction");
+    let ws = tmp.path().join("ws");
+    let other = tmp.path().join("other");
+    fs::create_dir(&ws).unwrap();
+    fs::create_dir(&other).unwrap();
+    let profile = ProjectProfile::local("demo", "Demo", &ws, tmp.path().join("journal"));
+    let clock = Arc::new(MockClock::new(10_000));
+    let path = ws.join("file");
+    fs::write(&path, "original").unwrap();
+    let id = "session:evicted";
+    let select = |generation, backup_id: &str| json!({"canonicalId":id, "generation":generation, "backupId":backup_id});
+    let (first, second) = {
+        let mut actor = StudioActor::new(profile.clone(), clock.clone()).unwrap();
+        let journal = actor.workspace_mut().journal();
+        let apply = |generation, contents| {
+            clock.advance_ms(1);
+            let backup = journal
+                .create_streaming_backup(id, generation, &ws, &["file".into()], "patch")
+                .unwrap();
+            fs::write(&path, contents).unwrap();
+            journal.record_applied_state(&backup.backup_id).unwrap()
+        };
+        let first = apply(1, "one");
+        let second = apply(2, "two");
+        // Fill the active map with newer, distinct sessions and a foreign record.
+        let mut fixture = second.clone();
+        for n in 0..=256 {
+            fixture.backup_id = format!("bk-capacity-{n}");
+            fixture.session_id = format!("session:new-{n}");
+            fixture.created_at_ms += 1;
+            if n == 256 {
+                fixture.workspace_root = other.canonicalize().unwrap();
+            }
+            let dir = journal.backups_dir().join(&fixture.backup_id);
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec(&fixture).unwrap(),
+            )
+            .unwrap();
+        }
+        (select(1, &first.backup_id), select(2, &second.backup_id))
+    };
+    let mut restarted = StudioActor::new(profile, clock).unwrap();
+    assert!(
+        restarted
+            .workspace_mut()
+            .session_snapshot(&wingwalk_protocol::CanonicalProblemId::parse(id).unwrap())
+            .is_none()
+    );
+    let handle = StudioActorHandle::spawn(restarted, &tokio::runtime::Handle::current());
+    let service = handle.bridge_service();
+    let ctx = RequestContext {
+        capture_session: None,
+        caller_origin: "http://localhost".into(),
+        key_id: None,
+        site: Some("demo".into()),
+        mutations_enabled: true,
+        page_origin: None,
+    };
+    let mut request = json!({});
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        let page = service.undo_history(ctx.clone(), request).await.unwrap();
+        let records = page["backups"].as_array().unwrap();
+        assert!(records.len() <= 25);
+        for record in records {
+            assert!(ids.insert(record["backupId"].as_str().unwrap().to_owned()));
+        }
+        if page["next"].is_null() {
+            break;
+        }
+        request = json!({"after":page["next"]});
+    }
+    assert_eq!(ids.len(), 258);
+    assert!(!ids.contains("bk-capacity-256"));
+    assert!(ids.contains(first["backupId"].as_str().unwrap()));
+    let binding = |body| service.undo_context(ctx.clone(), body);
+    assert_ne!(
+        binding(first.clone()).await.unwrap().binding_digest(),
+        binding(second.clone()).await.unwrap().binding_digest()
+    );
+    let undo = |body| service.revert_repair(ctx.clone(), body, None);
+    assert!(undo(first.clone()).await.is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two");
+    undo(second.clone()).await.unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one");
+    assert!(binding(second.clone()).await.is_err());
+    assert!(
+        service
+            .undo_history(ctx.clone(), json!({"after":second["backupId"]}))
+            .await
+            .is_err()
+    );
+    undo(first).await.unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "original");
 }
 
 #[tokio::test]
@@ -689,6 +830,7 @@ async fn workspace_wingwalk_toml_allowed_extensions_are_honored_on_boot_and_prof
     .await;
     assert_eq!(st_sw, 200, "profile switch failed: {body_sw}");
     let sw_json: Value = serde_json::from_str(&body_sw).unwrap();
+    assert_eq!(sw_json["activeProfileId"], ProjectProfile::LOCAL_SITE);
     assert_eq!(
         sw_json["guardrails"]["allowedExtensions"],
         serde_json::json!(["py", "html"])
@@ -1324,7 +1466,7 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        serde_json::json!({"watchId":start["watchId"],"type":"totally_unknown_kind"})
+        serde_json::json!({"watchId":start["watchId"],"clientSeq":1,"type":"totally_unknown_kind"})
             .to_string()
             .as_bytes(),
     )
@@ -1339,7 +1481,7 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        serde_json::json!({"watchId":start["watchId"],"type":"frame_spike","dtMs":48.5,"fps":20.6,"severity":"jank"}).to_string().as_bytes(),
+        serde_json::json!({"watchId":start["watchId"],"clientSeq":1,"type":"frame_spike","dtMs":48.5,"fps":20.6,"severity":"jank"}).to_string().as_bytes(),
     )
     .await;
     assert_eq!(
@@ -1442,4 +1584,347 @@ fn startup_and_profile_switch_reject_unsafe_policy_and_unknown_schema() {
         ProjectProfile::try_local("unknown", "Future", temp.path(), temp.path().join("j")).is_err()
     );
     assert_eq!(actor.snapshot().profile_switch_count, 0);
+}
+
+#[tokio::test]
+async fn watch_handles_are_private_and_delivery_survives_lost_replies() {
+    use serde_json::json;
+    let tmp = TempDir::new("watch-acks");
+    let profile = ProjectProfile::local("watch", "Watch", tmp.path(), tmp.path().join("j"));
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let auth = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let other = "http://localhost:4457";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            allow_origins: vec![other.to_owned()],
+            bridge_token: SecretBytes::new(b"watch-session-token".to_vec()),
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        auth,
+    )
+    .await
+    .unwrap();
+    let addr = srv.addr();
+    let call = |path: &'static str, body: Value, other_session: bool, expected: u16| async move {
+        let mut h = vec![
+            ("Authorization", "Bearer watch-session-token"),
+            ("Content-Type", "application/json"),
+        ];
+        if other_session {
+            h.push(("Origin", other));
+        }
+        let (status, _, resp) = http_req(
+            addr,
+            if body.is_null() { "GET" } else { "POST" },
+            path,
+            &h,
+            body.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(status, expected, "{path}: {resp}");
+        serde_json::from_str::<Value>(&resp).unwrap()
+    };
+    let start = call("/api/watch/start", json!({}), false, 200).await;
+    let id = &start["watchId"];
+    let command = json!({"watchId":id});
+    let other_state = call("/api/studio/state", Value::Null, true, 200).await;
+    assert!(other_state["watchSensors"]["watchId"].is_null());
+    call("/api/watch/heartbeat", command.clone(), true, 403).await;
+    call("/api/watch/panic-discard", command.clone(), true, 403).await;
+    call("/api/watch/start", json!({}), false, 400).await;
+    let click = |n| json!({"watchId":id,"clientSeq":n,"kind":"click","x":2,"y":3,"tMs":0});
+    call(
+        "/api/watch/event",
+        json!({"watchId":id,"kind":"click","x":2,"y":3}),
+        false,
+        400,
+    )
+    .await;
+    let sent = call("/api/watch/event", click(1), false, 200).await;
+    let replay = call("/api/watch/event", click(1), false, 200).await;
+    assert_eq!(sent["seq"], replay["seq"]);
+    assert_eq!(replay["ackThrough"], 1);
+    let mut bad = click(1);
+    bad["x"] = json!(22);
+    call("/api/watch/event", bad, false, 400).await;
+    call("/api/watch/event", click(3), false, 400).await;
+    let restored = call("/api/studio/state", Value::Null, false, 200).await;
+    assert_eq!(&restored["watchSensors"]["watchId"], id);
+    assert_eq!(restored["watchSensors"]["ackThrough"], 1);
+    let next = call("/api/watch/event", click(2), false, 200).await;
+    assert_eq!(next["ackThrough"], 2);
+    clock.advance_ms(12_000);
+    call("/api/watch/heartbeat", command.clone(), false, 200).await;
+    clock.advance_ms(12_000);
+    let stop = call("/api/watch/stop", command.clone(), false, 200).await;
+    assert_eq!(stop["eventsCount"], 2);
+    assert_eq!(
+        call("/api/watch/stop", command.clone(), false, 200).await,
+        stop
+    );
+    call("/api/watch/panic-discard", command.clone(), false, 200).await;
+    call("/api/watch/start", json!({}), false, 200).await;
+    call("/api/watch/panic-discard", command, false, 200).await;
+    assert!(handle.snapshot_latest().watch_sensors.watch_live);
+    clock.advance_ms(15_001);
+    // State queries do not renew the controller's lease.
+    let expired = call("/api/studio/state", Value::Null, false, 200).await;
+    assert_eq!(expired["watchSensors"]["watchLive"], false);
+    call("/api/watch/start", json!({}), true, 200).await;
+    call("/api/auth/logout", json!({}), true, 200).await;
+    assert!(!handle.snapshot_latest().watch_sensors.watch_live);
+    srv.shutdown();
+}
+
+/// Sign an assertion with the disposable software key for each test unlock.
+/// The actual strict manager validates the counter, origin and session limits.
+#[cfg(unix)]
+fn capture_unlock(manager: &WebAuthnManager, key: &p256::ecdsa::SigningKey, count: u32) -> String {
+    use p256::ecdsa::{DerSignature, signature::Signer};
+    use wingwalk_auth::{ActionIntent, ChallengeIssueRequest, encode_b64url};
+    use wingwalk_core::crypto::{sha256, sha256_hex};
+    let origin = "http://localhost:4481";
+    let ch = manager
+        .issue_challenge(ChallengeIssueRequest {
+            intent: ActionIntent::SessionUnlock,
+            site: None,
+            canonical_id: None,
+            artifact_digest: None,
+            risk_tier: wingwalk_protocol::RiskTier::T1LocalSource,
+            summary: "Capture test".into(),
+            rp_id: "localhost".into(),
+            ceremony_origin: origin.into(),
+            caller_origin: origin.into(),
+            result_challenge_sha256_hex: Some(sha256_hex(b"disposable capture fixture")),
+        })
+        .unwrap();
+    let client=serde_json::json!({"type":"webauthn.get","challenge":ch.challenge_b64url,"origin":origin,"crossOrigin":false}).to_string();
+    let mut ad = sha256(b"localhost").to_vec();
+    ad.push(0x05);
+    ad.extend_from_slice(&count.to_be_bytes());
+    let sig: DerSignature = key.sign(&[ad.as_slice(), &sha256(client.as_bytes())].concat());
+    let done = manager
+        .complete_assertion(
+            &ch.request_id,
+            &encode_b64url(b"capture-test"),
+            &encode_b64url(&ad),
+            &encode_b64url(client.as_bytes()),
+            &encode_b64url(sig.as_bytes()),
+        )
+        .unwrap();
+    format!("Bearer {}", done.session_token.unwrap())
+}
+
+/// Isolate helper discovery in a child test process so this never mutates the
+/// test runner's environment or asks the OS for a real screen capture.
+#[cfg(unix)]
+#[tokio::test]
+async fn synthetic_helper_exits_on_owner_loss() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use wingwalk_auth::{EnrolledKey, encode_b64url, save_keys};
+    let tmp = TempDir::new("capture-lease");
+    let Ok(dir) = std::env::var("WW_SYNTHETIC_CAPTURE_DIR") else {
+        let png = tmp.path().join("test.png");
+        image::RgbaImage::new(2, 2).save(&png).unwrap();
+        let helper = tmp.path().join("synthetic-helper");
+        fs::write(
+            &helper,
+            r#"#!/bin/sh
+set -eu
+cd "$WW_SYNTHETIC_CAPTURE_DIR"
+echo $$ > pid
+echo "WWFRAME $(wc -c < test.png)"
+cat test.png
+exec /bin/sleep 30
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "synthetic_helper_exits_on_owner_loss",
+                "--nocapture",
+            ])
+            .env("WW_SYNTHETIC_CAPTURE_DIR", tmp.path())
+            .env("WINGWALK_HELPER_BIN", &helper)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    assert_eq!(
+        wingwalk_platform::locate_wingwalk_helper().unwrap(),
+        dir.join("synthetic-helper")
+    );
+    let keys = tmp.path().join("keys.toml");
+    let key = p256::ecdsa::SigningKey::from_slice(&[11; 32]).unwrap();
+    save_keys(
+        &keys,
+        &[EnrolledKey {
+            id: "capture".into(),
+            label: "Software fixture".into(),
+            credential_id_b64url: encode_b64url(b"capture-test"),
+            pubkey_sec1_hex: wingwalk_core::crypto::to_hex(
+                key.verifying_key().to_encoded_point(false).as_bytes(),
+            ),
+            aaguid_hex: "2fc0579f811347eab116bb5a8db9202a".into(),
+            sign_count: 0,
+            transports: vec!["usb".into()],
+            enrolled_at_utc: "2026-01-01T00:00:00Z".into(),
+            auth_tier: wingwalk_protocol::AuthTier::HardwareKeyStrict,
+            attestation_verified: true,
+            legacy_unattested: false,
+            attestation_cert_sha256: None,
+        }],
+    )
+    .unwrap();
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let profile = ProjectProfile::local("capture", "Capture", tmp.path(), tmp.path().join("j"));
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let manager = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Strict,
+                keys_path: keys,
+                session_ttl_secs: 60,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let origin = "http://localhost:4481";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            allow_origins: vec![origin.into()],
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        manager.clone(),
+    )
+    .await
+    .unwrap();
+    let addr = srv.addr();
+    let mut count = 0;
+    for stop in ["disconnect", "logout", "abandon", "expiry", "profile"] {
+        count += 1;
+        let token = capture_unlock(&manager, &key, count);
+        let headers = [
+            ("Origin", origin),
+            ("Authorization", &token),
+            ("Content-Type", "application/json"),
+        ];
+        if stop == "expiry" {
+            clock.advance_ms(55_000);
+        }
+        let (code, _, response) = http_req(
+            addr,
+            "POST",
+            "/api/surface/connect",
+            &headers,
+            br#"{"kind":"screen","nativeCapture":true}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "{response}");
+        let frame = || http_req_bytes(addr, "GET", "/api/surface/frame", &headers, b"");
+        for _ in 0..100 {
+            if frame().await.0 == 200 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(frame().await.0, 200, "{stop}");
+        let pid = fs::read_to_string(dir.join("pid"))
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        count += 1;
+        let second = capture_unlock(&manager, &key, count);
+        let outsider = [("Origin", origin), ("Authorization", second.as_str())];
+        assert_eq!(
+            http_req_bytes(addr, "GET", "/api/surface/frame", &outsider, b"")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            http_req(addr, "POST", "/api/surface/disconnect", &outsider, b"{}")
+                .await
+                .0,
+            403
+        );
+        assert!(handle.snapshot_latest().helper_browser_running);
+        match stop {
+            "disconnect" => assert_eq!(
+                http_req(addr, "POST", "/api/surface/disconnect", &headers, b"{}")
+                    .await
+                    .0,
+                200
+            ),
+            "logout" => assert_eq!(
+                http_req(addr, "POST", "/api/auth/logout", &headers, b"{}")
+                    .await
+                    .0,
+                200
+            ),
+            "profile" => {
+                handle
+                    .switch_profile(ProjectProfile::local(
+                        "next",
+                        "Next",
+                        tmp.path(),
+                        tmp.path().join("j2"),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                // A missing disconnect and an expired credential are both reaped
+                // on a quiet actor, without needing another client request.
+                clock.advance_ms(if stop == "expiry" { 5_001 } else { 15_001 });
+                for _ in 0..50 {
+                    if !handle.snapshot_latest().helper_browser_running {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            }
+        }
+        assert!(!handle.snapshot_latest().helper_browser_running, "{stop}");
+        assert!(
+            !Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "{stop}"
+        );
+        assert_eq!(
+            http_req_bytes(addr, "GET", "/api/surface/frame", &outsider, b"")
+                .await
+                .0,
+            204
+        );
+        assert!(handle.frame_slot().latest_ref().is_none());
+    }
+    srv.shutdown();
 }
