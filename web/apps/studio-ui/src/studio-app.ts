@@ -517,87 +517,87 @@ export interface MountStudioOptions {
  */
 export class StudioAppController {
   readonly shell: WingwalkStudioShell;
-  private readonly doc: Document;
-  private readonly origin: string;
-  private readonly fetchImpl: FetchLike;
-  private readonly openWindow: (url: string) => void;
+  readonly #doc: Document;
+  readonly #origin: string;
+  readonly #fetchImpl: FetchLike;
+  readonly #openWindow: (url: string) => void;
 
-  private config: StudioConfig | null = null;
-  private transport: LoopbackHttpTransport | null = null;
-  private client: WingwalkBridgeClient | null = null;
-  private sse: SseSubscription | null = null;
-  private sessionToken = '';
-  private sessionSite = '';
-  private watchId = '';
-  private watchClientSeq = 0;
-  private watchDelivery = Promise.resolve();
-  private watchHeartbeatAt = 0;
-  private watchProducer = false;
-  private stoppingWatch = false;
-  private pendingDiscard = '';
-  private discardRetryAt = 0;
-  private surfaceOwner = false;
-  private disconnectPending = false;
-  private mic: WatchMicrophone | null = null;
-  private starting = false;
-  private mutationPending = false;
-  private jobRequest = 0;
-  private jobPollBusy = false;
-  private pendingJobs = 0;
-  private activeJobs = false;
-  private undoRequest = 0;
-  private jobs: StudioJob[] | null = null;
-  private scopeEpoch = 0;
-  private captureEpoch = 0;
+  #config: StudioConfig | null = null;
+  #transport: LoopbackHttpTransport | null = null;
+  #client: WingwalkBridgeClient | null = null;
+  #sse: SseSubscription | null = null;
+  #sessionToken = '';
+  #sessionSite = '';
+  #watchId = '';
+  #watchClientSeq = 0;
+  #watchDelivery = Promise.resolve();
+  #watchHeartbeatAt = 0;
+  #watchProducer = false;
+  #stoppingWatch = false;
+  #pendingDiscard = '';
+  #discardRetryAt = 0;
+  #surfaceOwner = false;
+  #disconnectPending = false;
+  #mic: WatchMicrophone | null = null;
+  #starting = false;
+  #mutationPending = false;
+  #jobRequest = 0;
+  #jobPollBusy = false;
+  #pendingJobs = 0;
+  #activeJobs = false;
+  #undoRequest = 0;
+  #jobs: StudioJob[] | null = null;
+  #scopeEpoch = 0;
+  #captureEpoch = 0;
 
-  private sessions = new Map<string, NormalizedSessionRecord>();
-  private selectedId: string | null = null;
-  private watchEvents: StudioWatchItem[] = [];
-  private watchLive = false;
-  private micLive = false;
-  private micMuted = false;
-  private micEnabledForSession = false;
-  private watchStartedAtMs = 0;
-  private watchSeq = 0;
-  private sseConnected = false;
-  private connectionLabel = 'Connecting…';
-  private lastUpdatedMs = 0;
-  private lastErrorSummary = '';
-  private sseReconnectInfo = '';
-  private mutationsEnabled = false;
-  private autoTestInWorktree = false;
-  private isolatedWorktree = true;
-  private requireDiffApproval = true;
-  private requireSignedHead = false;
-  private allowedExtensions: string[] = [];
-  private webauthnMode = 'strict';
-  private enrolledKeys = 0;
-  private profileName = 'Wingwalk';
-  private workspacePath = '.';
-  private gitBranch = 'main';
-  private dirtyFiles = 0;
-  private detectedClis: string[] = [];
-  private surfaceConnected = false;
-  private surfaceKind: StudioSurfaceKind = 'screen';
-  private surfaceLabel = '';
-  private surfaceWidth = 0;
-  private surfaceHeight = 0;
-  private surfaceSeq = 0;
-  private surfaceFps = 0;
-  private surfaceDropped = 0;
-  private surfacePausedReason = '';
-  private surfaceConsecutiveErrors = 0;
-  private lastFrameTsMs = 0;
-  private framePollTimer: ReturnType<typeof setInterval> | null = null;
-  private frameFetchInFlight = false;
-  private watchTimer: ReturnType<typeof setInterval> | null = null;
-  private disposed = false;
+  #sessions = new Map<string, NormalizedSessionRecord>();
+  #selectedId: string | null = null;
+  #watchEvents: StudioWatchItem[] = [];
+  #watchLive = false;
+  #micLive = false;
+  #micMuted = false;
+  #micEnabledForSession = false;
+  #watchStartedAtMs = 0;
+  #watchSeq = 0;
+  #sseConnected = false;
+  #connectionLabel = 'Connecting…';
+  #lastUpdatedMs = 0;
+  #lastErrorSummary = '';
+  #sseReconnectInfo = '';
+  #mutationsEnabled = false;
+  #autoTestInWorktree = false;
+  #isolatedWorktree = true;
+  #requireDiffApproval = true;
+  #requireSignedHead = false;
+  #allowedExtensions: string[] = [];
+  #webauthnMode = 'strict';
+  #enrolledKeys = 0;
+  #profileName = 'Wingwalk';
+  #workspacePath = '.';
+  #gitBranch = 'main';
+  #dirtyFiles = 0;
+  #detectedClis: string[] = [];
+  #surfaceConnected = false;
+  #surfaceKind: StudioSurfaceKind = 'screen';
+  #surfaceLabel = '';
+  #surfaceWidth = 0;
+  #surfaceHeight = 0;
+  #surfaceSeq = 0;
+  #surfaceFps = 0;
+  #surfaceDropped = 0;
+  #surfacePausedReason = '';
+  #surfaceConsecutiveErrors = 0;
+  #lastFrameTsMs = 0;
+  #framePollTimer: ReturnType<typeof setInterval> | null = null;
+  #frameFetchInFlight = false;
+  #watchTimer: ReturnType<typeof setInterval> | null = null;
+  #disposed = false;
 
   constructor(opts: MountStudioOptions) {
-    this.doc = opts.doc;
-    this.origin = opts.origin;
-    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
-    this.openWindow =
+    this.#doc = opts.doc;
+    this.#origin = opts.origin;
+    this.#fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.#openWindow =
       opts.openWindow ??
       ((url: string) => {
         if (typeof window !== 'undefined' && typeof window.open === 'function') {
@@ -608,89 +608,89 @@ export class StudioAppController {
     this.shell = new WingwalkStudioShell(opts.doc, {
       onWorkspaceChange: (tab) => {
         if (tab === 'threads_diff') {
-          void this.refreshSessions();
+          void this.#refreshSessions();
         } else if (tab === 'project_guardrails') {
-          void this.refreshMetrics();
+          void this.#refreshMetrics();
         }
       },
-      onRetryConnection: () => void this.handleRetryConnection(),
-      onStartWatch: (opts) => void this.handleStartWatch(Boolean(opts?.enableMic)),
-      onRecordWatchEvent: (eventType, note) => void this.handleRecordWatchEvent(eventType, note),
-      onStopAndReview: () => void this.handleStopWatch(),
-      onPanicDiscard: () => void this.handlePanicDiscard(),
+      onRetryConnection: () => void this.#handleRetryConnection(),
+      onStartWatch: (opts) => void this.#handleStartWatch(Boolean(opts?.enableMic)),
+      onRecordWatchEvent: (eventType, note) => void this.#handleRecordWatchEvent(eventType, note),
+      onStopAndReview: () => void this.#handleStopWatch(),
+      onPanicDiscard: () => void this.#handlePanicDiscard(),
       onToggleMuteMic: () => {
-        if (!this.watchLive || !this.micEnabledForSession) {
-          this.micLive = false;
-          this.syncChrome();
+        if (!this.#watchLive || !this.#micEnabledForSession) {
+          this.#micLive = false;
+          this.#syncChrome();
           this.shell.showStatus(
             'Microphone capture is not active for this session. Enable "Include Mic" before starting Watch Me.',
             'info'
           );
           return;
         }
-        this.micMuted = !this.micMuted;
-        this.mic?.mute(this.micMuted);
-        this.syncChrome();
+        this.#micMuted = !this.#micMuted;
+        this.#mic?.mute(this.#micMuted);
+        this.#syncChrome();
         this.shell.showStatus(
-          this.micMuted ? 'Microphone muted.' : 'Microphone active.',
+          this.#micMuted ? 'Microphone muted.' : 'Microphone active.',
           'info'
         );
       },
       onScrubTimeMs: (tMs) => {
         this.shell.setScrubTimeMs(tMs);
       },
-      onSubmitExplain: (input) => void this.handleExplain(input),
-      onTranscribeVoiceFile: (file) => void this.handleTranscribeVoiceFile(file),
-      onSubmitQuestionAnswer: (answer) => void this.handleQuestionAnswer(answer),
-      onSelectSession: (id) => this.selectSession(id),
-      onDeleteSession: (id) => void this.handleDeleteSession(id),
-      onRefreshSessions: () => void this.refreshSessions(),
-      onRefreshJobs: () => void this.refreshJobs(),
-      onRefreshUndo: after => void this.refreshUndo(after),
-      onRestoreBackup: entry => void this.runMutation(() => this.restoreBackup(entry)),
-      onCancelJob: id => void this.cancelJob(id),
+      onSubmitExplain: (input) => void this.#handleExplain(input),
+      onTranscribeVoiceFile: (file) => void this.#handleTranscribeVoiceFile(file),
+      onSubmitQuestionAnswer: (answer) => void this.#handleQuestionAnswer(answer),
+      onSelectSession: (id) => this.#selectSession(id),
+      onDeleteSession: (id) => void this.#handleDeleteSession(id),
+      onRefreshSessions: () => void this.#refreshSessions(),
+      onRefreshJobs: () => void this.#refreshJobs(),
+      onRefreshUndo: after => void this.#refreshUndo(after),
+      onRestoreBackup: entry => void this.#runMutation(() => this.#restoreBackup(entry)),
+      onCancelJob: id => void this.#cancelJob(id),
       onStageRepair: () => {
-        const canonicalId = this.selectedId;
-        if (canonicalId) void this.runMutation(() => this.handleStageRepair({ canonicalId }));
+        const canonicalId = this.#selectedId;
+        if (canonicalId) void this.#runMutation(() => this.#handleStageRepair({ canonicalId }));
       },
-      onStageRepairForm: (input) => void this.runMutation(() => this.handleStageRepair(input)),
-      onApproveDiff: (...args) => void this.runMutation(() => this.handleApproveDiff(...args)),
-      onRejectDiff: () => void this.runMutation(() => this.handleRejectDiff()),
-      onRevertDiff: () => void this.runMutation(() => this.handleRevertDiff()),
-      onDeploy: () => void this.runMutation(() => this.handleDeploy()),
-      onSwitchProfile: (workspacePath, name) => void this.handleSwitchProfile(workspacePath, name),
-      onRefreshMetrics: () => void this.refreshMetrics(),
-      onConnectSurface: (input) => void this.handleConnectSurface(input),
-      onDisconnectSurface: () => void this.handleDisconnectSurface(),
-      onCaptureRegion: (region) => void this.handleCaptureRegion(region),
-      onSubmitAuthToken: (tok) => void this.applyManualToken(tok),
-      onOpenAuthCeremony: () => void this.unlock(),
-      onLock: () => void this.lock(),
+      onStageRepairForm: (input) => void this.#runMutation(() => this.#handleStageRepair(input)),
+      onApproveDiff: (...args) => void this.#runMutation(() => this.#handleApproveDiff(...args)),
+      onRejectDiff: () => void this.#runMutation(() => this.#handleRejectDiff()),
+      onRevertDiff: () => void this.#runMutation(() => this.#handleRevertDiff()),
+      onDeploy: () => void this.#runMutation(() => this.#handleDeploy()),
+      onSwitchProfile: (workspacePath, name) => void this.#handleSwitchProfile(workspacePath, name),
+      onRefreshMetrics: () => void this.#refreshMetrics(),
+      onConnectSurface: (input) => void this.#handleConnectSurface(input),
+      onDisconnectSurface: () => void this.#handleDisconnectSurface(),
+      onCaptureRegion: (region) => void this.#handleCaptureRegion(region),
+      onSubmitAuthToken: (tok) => void this.#applyManualToken(tok),
+      onOpenAuthCeremony: () => void this.#unlock(),
+      onLock: () => void this.#lock(),
       onEnrollKey: () => {
-        const auth = new URL(this.config?.authUrl || `${this.origin}/auth`);
-        this.openWindow(`${auth.origin}/auth?enroll=1`);
+        const auth = new URL(this.#config?.authUrl || `${this.#origin}/auth`);
+        this.#openWindow(`${auth.origin}/auth?enroll=1`);
       },
     });
 
     opts.root.replaceChildren(this.shell.root);
     this.shell.setTheme('dark');
-    this.syncChrome();
-    this.syncTargetStatus('Connecting…');
-    this.syncFreshness();
-    this.syncGuardrails();
+    this.#syncChrome();
+    this.#syncTargetStatus('Connecting…');
+    this.#syncFreshness();
+    this.#syncGuardrails();
     this.shell.updateMetrics(normalizeMetrics({}));
 
-    this.doc.addEventListener('keydown', this.handleGlobalKeydown);
-    this.watchTimer = setInterval(() => {
-      if (!this.jobPollBusy && (this.pendingJobs || this.activeJobs)) void this.refreshJobs();
-      if (this.watchLive) this.syncChrome();
-      if (this.watchLive && !this.stoppingWatch && Date.now() >= this.watchHeartbeatAt) void this.renewWatch();
-      if (this.pendingDiscard && Date.now() >= this.discardRetryAt) void this.confirmDiscard();
-      this.syncFreshness();
+    this.#doc.addEventListener('keydown', this.#handleGlobalKeydown);
+    this.#watchTimer = setInterval(() => {
+      if (!this.#jobPollBusy && (this.#pendingJobs || this.#activeJobs)) void this.#refreshJobs();
+      if (this.#watchLive) this.#syncChrome();
+      if (this.#watchLive && !this.#stoppingWatch && Date.now() >= this.#watchHeartbeatAt) void this.#renewWatch();
+      if (this.#pendingDiscard && Date.now() >= this.#discardRetryAt) void this.#confirmDiscard();
+      this.#syncFreshness();
     }, 1000);
   }
 
-  private readonly handleGlobalKeydown = (e: KeyboardEvent): void => {
+  readonly #handleGlobalKeydown = (e: KeyboardEvent): void => {
     if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
       this.shell.setWorkspace('cockpit');
@@ -700,7 +700,7 @@ export class StudioAppController {
 
   async start(): Promise<void> {
     try {
-      const cfgRes = await this.fetchImpl(`${this.origin}/studio-config.json`, {
+      const cfgRes = await this.#fetchImpl(`${this.#origin}/studio-config.json`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
       });
@@ -709,43 +709,43 @@ export class StudioAppController {
       }
       const cfgRaw = await cfgRes.json();
       const cfg = normalizeStudioConfig(cfgRaw);
-      this.config = cfg;
-      this.workspacePath = cfg.workspace;
-      if (cfg.webauthnMode) this.webauthnMode = cfg.webauthnMode;
-      if (typeof cfg.allowMutations === 'boolean') this.mutationsEnabled = cfg.allowMutations;
+      this.#config = cfg;
+      this.#workspacePath = cfg.workspace;
+      if (cfg.webauthnMode) this.#webauthnMode = cfg.webauthnMode;
+      if (typeof cfg.allowMutations === 'boolean') this.#mutationsEnabled = cfg.allowMutations;
       if (cfg.protocolVersion !== PROTOCOL_VERSION || !cfg.bridgeId) {
         throw new Error('Studio configuration is missing its bridge identity or protocol version.');
       }
 
-      this.transport = new LoopbackHttpTransport(cfg.bridgeUrl, this.fetchImpl);
-      this.client = new WingwalkBridgeClient(this.transport, {
-        getSessionToken: async () => this.sessionToken,
+      this.#transport = new LoopbackHttpTransport(cfg.bridgeUrl, this.#fetchImpl);
+      this.#client = new WingwalkBridgeClient(this.#transport, {
+        getSessionToken: async () => this.#sessionToken,
         setSessionToken: async (tok, site, bridgeId) => {
-          if (this.disposed || !this.transport || !site || bridgeId !== cfg.bridgeId) {
+          if (this.#disposed || !this.#transport || !site || bridgeId !== cfg.bridgeId) {
             throw new Error('Invalid or stale session scope.');
           }
-          this.transport.setSessionScope(tok, site);
-          await this.performHandshake(tok);
-          this.sessionToken = tok;
-          this.sessionSite = site;
+          this.#transport.setSessionScope(tok, site);
+          await this.#performHandshake(tok);
+          this.#sessionToken = tok;
+          this.#sessionSite = site;
         },
         openWebAuthnWindow: async (url, cid) => {
           const dest = new URL(url);
-          if (dest.origin !== new URL(cfg.authUrl || this.origin).origin ||
+          if (dest.origin !== new URL(cfg.authUrl || this.#origin).origin ||
               dest.pathname !== '/auth' || dest.searchParams.get('cid') !== cid) {
             throw new Error('Unexpected ceremony destination.');
           }
-          this.openWindow(url);
+          this.#openWindow(url);
           return {};
         },
         requestOobApprovalCode: async (gate) => window.prompt(gate.message),
       });
 
-      await this.performHandshake(cfg.bridgeToken ?? '');
-      this.sessionToken = cfg.bridgeToken ?? '';
-      if (!this.sessionToken) {
+      await this.#performHandshake(cfg.bridgeToken ?? '');
+      this.#sessionToken = cfg.bridgeToken ?? '';
+      if (!this.#sessionToken) {
         this.shell.setAuthRequired(true);
-        this.syncTargetStatus('Auth Required');
+        this.#syncTargetStatus('Auth Required');
         if (cfg.enrollmentRequired) {
           this.shell.showStatus(cfg.enrollmentReady
             ? `Enroll a security key with the code in ${cfg.enrollmentFile || 'the local file shown at launch'}. Then select WebAuthn Unlock.`
@@ -754,127 +754,127 @@ export class StudioAppController {
         }
         return;
       }
-      await this.refreshAll();
-      this.connectSse();
+      await this.#refreshAll();
+      this.#connectSse();
     } catch (err) {
       const msg = errorMessage(err);
-      this.lastErrorSummary = msg;
-      this.sseConnected = false;
-      this.syncTargetStatus('Offline');
-      this.syncFreshness();
+      this.#lastErrorSummary = msg;
+      this.#sseConnected = false;
+      this.#syncTargetStatus('Offline');
+      this.#syncFreshness();
       this.shell.showStatus(`Studio bootstrap failed: ${msg} — click Retry once bridge is running.`, 'error');
     }
   }
 
-  private async handleRetryConnection(): Promise<void> {
-    this.lastErrorSummary = '';
-    this.sseReconnectInfo = '';
-    this.syncTargetStatus('Reconnecting…');
-    this.syncFreshness();
-    if (!this.config || !this.transport) {
+  async #handleRetryConnection(): Promise<void> {
+    this.#lastErrorSummary = '';
+    this.#sseReconnectInfo = '';
+    this.#syncTargetStatus('Reconnecting…');
+    this.#syncFreshness();
+    if (!this.#config || !this.#transport) {
       await this.start();
       return;
     }
     try {
-      await this.performHandshake();
-      if (!this.sessionToken) {
+      await this.#performHandshake();
+      if (!this.#sessionToken) {
         this.shell.setAuthRequired(true);
-        this.syncTargetStatus('Auth Required');
+        this.#syncTargetStatus('Auth Required');
         return;
       }
-      await this.refreshAll();
-      this.connectSse();
-      if (this.surfaceConnected && this.surfacePausedReason) {
-        this.surfacePausedReason = '';
-        this.surfaceConsecutiveErrors = 0;
-        this.syncSurfaceUi();
-        this.startSurfacePolling();
+      await this.#refreshAll();
+      this.#connectSse();
+      if (this.#surfaceConnected && this.#surfacePausedReason) {
+        this.#surfacePausedReason = '';
+        this.#surfaceConsecutiveErrors = 0;
+        this.#syncSurfaceUi();
+        this.#startSurfacePolling();
       }
       this.shell.showStatus('Reconnected to Wingwalk bridge.', 'success');
     } catch (err) {
       const msg = errorMessage(err);
-      this.lastErrorSummary = msg;
-      this.syncTargetStatus('Offline');
-      this.syncFreshness();
+      this.#lastErrorSummary = msg;
+      this.#syncTargetStatus('Offline');
+      this.#syncFreshness();
       this.shell.showStatus(`Reconnect failed: ${msg}`, 'error');
     }
   }
 
-  private markSynced(): void {
-    this.lastUpdatedMs = Date.now();
-    this.lastErrorSummary = '';
-    this.syncFreshness();
+  #markSynced(): void {
+    this.#lastUpdatedMs = Date.now();
+    this.#lastErrorSummary = '';
+    this.#syncFreshness();
   }
 
-  private syncFreshness(): void {
-    if (this.sseReconnectInfo) {
-      this.shell.updateFreshness(this.sseReconnectInfo, true, true);
+  #syncFreshness(): void {
+    if (this.#sseReconnectInfo) {
+      this.shell.updateFreshness(this.#sseReconnectInfo, true, true);
       return;
     }
-    if (this.lastUpdatedMs === 0) {
+    if (this.#lastUpdatedMs === 0) {
       this.shell.updateFreshness(
-        this.lastErrorSummary ? 'Disconnected' : 'Syncing…',
-        Boolean(this.lastErrorSummary),
-        Boolean(this.lastErrorSummary)
+        this.#lastErrorSummary ? 'Disconnected' : 'Syncing…',
+        Boolean(this.#lastErrorSummary),
+        Boolean(this.#lastErrorSummary)
       );
       return;
     }
-    const ageSecs = Math.max(0, Math.floor((Date.now() - this.lastUpdatedMs) / 1000));
-    const stale = !this.sseConnected || ageSecs >= 30 || Boolean(this.lastErrorSummary);
-    const prefix = this.lastErrorSummary
+    const ageSecs = Math.max(0, Math.floor((Date.now() - this.#lastUpdatedMs) / 1000));
+    const stale = !this.#sseConnected || ageSecs >= 30 || Boolean(this.#lastErrorSummary);
+    const prefix = this.#lastErrorSummary
       ? 'Stale · error · '
-      : !this.sseConnected
+      : !this.#sseConnected
         ? 'Disconnected · '
         : '';
-    this.shell.updateFreshness(`${prefix}Updated ${ageSecs}s ago`, stale, !this.sseConnected || Boolean(this.lastErrorSummary));
+    this.shell.updateFreshness(`${prefix}Updated ${ageSecs}s ago`, stale, !this.#sseConnected || Boolean(this.#lastErrorSummary));
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this.#disposed) return;
+    this.#disposed = true;
     // Page teardown may drop this request. Stopping the polls also lets the
     // server expire the surface and any unrecovered Watch independently.
-    if (this.surfaceOwner && this.sessionToken) {
-      void this.transport?.requestJson('/api/surface/disconnect', {}, { token: this.sessionToken }).catch(() => {});
+    if (this.#surfaceOwner && this.#sessionToken) {
+      void this.#transport?.requestJson('/api/surface/disconnect', {}, { token: this.#sessionToken }).catch(() => {});
     }
-    this.clearJobs();
-    this.finishMic(true);
-    this.captureEpoch++;
-    this.stopSurfacePolling();
+    this.#clearJobs();
+    this.#finishMic(true);
+    this.#captureEpoch++;
+    this.#stopSurfacePolling();
     this.shell.setSurfaceFrameUrl(null);
-    this.sse?.close();
-    this.sse = null;
-    if (this.watchTimer) {
-      clearInterval(this.watchTimer);
-      this.watchTimer = null;
+    this.#sse?.close();
+    this.#sse = null;
+    if (this.#watchTimer) {
+      clearInterval(this.#watchTimer);
+      this.#watchTimer = null;
     }
-    this.doc.removeEventListener('keydown', this.handleGlobalKeydown);
+    this.#doc.removeEventListener('keydown', this.#handleGlobalKeydown);
   }
 
-  private async performHandshake(token = this.sessionToken): Promise<void> {
-    if (!this.transport || !this.config?.bridgeId) throw new Error('No configured bridge identity.');
+  async #performHandshake(token = this.#sessionToken): Promise<void> {
+    if (!this.#transport || !this.#config?.bridgeId) throw new Error('No configured bridge identity.');
     if (token) {
-      const proof = await this.transport.verifyBridgeHandshake(token, this.origin);
-      if (proof.bridgeId !== this.config.bridgeId) throw new Error('Bridge identity changed.');
+      const proof = await this.#transport.verifyBridgeHandshake(token, this.#origin);
+      if (proof.bridgeId !== this.#config.bridgeId) throw new Error('Bridge identity changed.');
       return;
     }
-    const res = await this.transport.requestJson(`/api/handshake?nonce=${randomHex(16)}`, undefined, { method: 'GET' });
+    const res = await this.#transport.requestJson(`/api/handshake?nonce=${randomHex(16)}`, undefined, { method: 'GET' });
     const data = asRec(res.data);
     if (!res.ok || data['protocolVersion'] !== PROTOCOL_VERSION ||
-        data['protocol'] !== 'wingwalk-bridge-v2' || data['bridgeId'] !== this.config.bridgeId) {
+        data['protocol'] !== 'wingwalk-bridge-v2' || data['bridgeId'] !== this.#config.bridgeId) {
       throw new Error('Missing or incompatible bridge identity.');
     }
   }
 
-  private async lock(): Promise<void> {
-    if (!this.transport || !this.sessionToken) return;
-    const transport = this.transport;
-    const token = this.sessionToken;
+  async #lock(): Promise<void> {
+    if (!this.#transport || !this.#sessionToken) return;
+    const transport = this.#transport;
+    const token = this.#sessionToken;
     // Logout synchronously releases owned producers. A panic discard would
     // also cancel work attached to a completed Watch.
-    const revokeTransport = new LoopbackHttpTransport(transport.origin, this.fetchImpl);
-    revokeTransport.setSessionScope(token, this.sessionSite);
-    this.clearScope();
+    const revokeTransport = new LoopbackHttpTransport(transport.origin, this.#fetchImpl);
+    revokeTransport.setSessionScope(token, this.#sessionSite);
+    this.#clearScope();
     try {
       const logout = await revokeTransport.requestJson('/api/auth/logout', {}, { token });
       if (!logout.ok) throw new Error();
@@ -884,396 +884,396 @@ export class StudioAppController {
     }
   }
 
-  private async unlock(): Promise<void> {
+  async #unlock(): Promise<void> {
     try {
-      if (!this.client) throw new Error('Connect to the bridge first.');
-      await this.performHandshake('');
-      await this.client.auth.unlockSession();
-      await this.refreshAll();
-      this.connectSse();
+      if (!this.#client) throw new Error('Connect to the bridge first.');
+      await this.#performHandshake('');
+      await this.#client.auth.unlockSession();
+      await this.#refreshAll();
+      this.#connectSse();
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async applyManualToken(token: string): Promise<void> {
+  async #applyManualToken(token: string): Promise<void> {
     try {
-      await this.performHandshake(token);
-      this.sessionToken = token;
-      await this.refreshAll();
-      this.connectSse();
+      await this.#performHandshake(token);
+      this.#sessionToken = token;
+      await this.#refreshAll();
+      this.#connectSse();
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private clearScope(): void {
-    this.scopeEpoch++;
-    this.clearJobs();
-    this.mutationPending = false;
+  #clearScope(): void {
+    this.#scopeEpoch++;
+    this.#clearJobs();
+    this.#mutationPending = false;
     this.shell.setExplainBusy(false);
     this.shell.showStatus('');
-    this.sse?.close();
-    this.sse = null;
-    this.sseConnected = false;
-    this.sessionToken = '';
-    this.sessionSite = '';
-    this.transport?.setSessionScope('', '');
-    this.pendingDiscard = '';
-    this.discardLocalCapture();
-    this.sessions.clear();
-    this.selectedId = null;
+    this.#sse?.close();
+    this.#sse = null;
+    this.#sseConnected = false;
+    this.#sessionToken = '';
+    this.#sessionSite = '';
+    this.#transport?.setSessionScope('', '');
+    this.#pendingDiscard = '';
+    this.#discardLocalCapture();
+    this.#sessions.clear();
+    this.#selectedId = null;
     this.shell.clearPrivateInputs();
     this.shell.updateMetrics(normalizeMetrics({}));
-    this.renderSessionsView();
-    this.syncTargetStatus('Auth Required');
+    this.#renderSessionsView();
+    this.#syncTargetStatus('Auth Required');
     this.shell.setAuthRequired(true);
   }
 
-  private connectSse(): void {
-    if (this.disposed || !this.transport || !this.sessionToken) return;
-    this.sse?.close();
-    this.sseConnected = false;
-    this.sseReconnectInfo = '';
-    this.syncTargetStatus('Connecting SSE…');
-    this.syncFreshness();
-    this.sse = this.transport.subscribeEvents('', {
-      token: this.sessionToken,
+  #connectSse(): void {
+    if (this.#disposed || !this.#transport || !this.#sessionToken) return;
+    this.#sse?.close();
+    this.#sseConnected = false;
+    this.#sseReconnectInfo = '';
+    this.#syncTargetStatus('Connecting SSE…');
+    this.#syncFreshness();
+    this.#sse = this.#transport.subscribeEvents('', {
+      token: this.#sessionToken,
       onOpen: () => {
-        this.sseConnected = true;
-        this.sseReconnectInfo = '';
-        this.markSynced();
-        this.syncTargetStatus('Live · SSE v2');
+        this.#sseConnected = true;
+        this.#sseReconnectInfo = '';
+        this.#markSynced();
+        this.#syncTargetStatus('Live · SSE v2');
       },
       onUpdate: () => {
-        this.sseConnected = true;
-        this.sseReconnectInfo = '';
-        this.markSynced();
-        this.syncTargetStatus('Live · SSE v2');
-        void this.refreshSessions();
-        void this.refreshStudioState();
+        this.#sseConnected = true;
+        this.#sseReconnectInfo = '';
+        this.#markSynced();
+        this.#syncTargetStatus('Live · SSE v2');
+        void this.#refreshSessions();
+        void this.#refreshStudioState();
       },
       onUnauthorized: () => {
-        this.clearScope();
-        this.syncTargetStatus('Auth Required');
-        this.syncFreshness();
+        this.#clearScope();
+        this.#syncTargetStatus('Auth Required');
+        this.#syncFreshness();
         this.shell.showStatus('Bridge session unauthorized — provide token or unlock via WebAuthn.', 'warn');
       },
       onError: (err) => {
-        this.sseConnected = false;
-        this.lastErrorSummary = err.message;
-        this.syncTargetStatus('Disconnected');
-        this.syncFreshness();
+        this.#sseConnected = false;
+        this.#lastErrorSummary = err.message;
+        this.#syncTargetStatus('Disconnected');
+        this.#syncFreshness();
       },
       onReconnecting: (attempt, delayMs) => {
-        this.sseConnected = false;
+        this.#sseConnected = false;
         const secs = Math.max(1, Math.round(delayMs / 1000));
-        this.sseReconnectInfo = `Reconnecting (#${attempt} in ${secs}s)`;
-        this.syncTargetStatus(`Reconnecting (#${attempt})`);
-        this.syncFreshness();
+        this.#sseReconnectInfo = `Reconnecting (#${attempt} in ${secs}s)`;
+        this.#syncTargetStatus(`Reconnecting (#${attempt})`);
+        this.#syncFreshness();
       },
       onClose: () => {
-        this.sseConnected = false;
-        this.syncTargetStatus('Disconnected');
-        this.syncFreshness();
+        this.#sseConnected = false;
+        this.#syncTargetStatus('Disconnected');
+        this.#syncFreshness();
       },
     });
   }
 
-  private async refreshAll(): Promise<void> {
+  async #refreshAll(): Promise<void> {
     await Promise.allSettled([
-      this.refreshHealth(),
-      this.refreshStudioState(),
-      this.refreshSessions(),
-      this.refreshJobs(),
-      this.refreshMetrics(),
+      this.#refreshHealth(),
+      this.#refreshStudioState(),
+      this.#refreshSessions(),
+      this.#refreshJobs(),
+      this.#refreshMetrics(),
     ]);
   }
 
-  private async refreshUndo(after?: string): Promise<void> {
-    if (!this.client || !this.sessionToken || this.disposed) return;
-    const request = ++this.undoRequest;
+  async #refreshUndo(after?: string): Promise<void> {
+    if (!this.#client || !this.#sessionToken || this.#disposed) return;
+    const request = ++this.#undoRequest;
     this.shell.renderUndo(null, false);
     try {
-      const page = await this.client.listUndoHistory(after);
-      if (!this.disposed && request === this.undoRequest) this.shell.renderUndo(page, this.mutationsEnabled);
+      const page = await this.#client.listUndoHistory(after);
+      if (!this.#disposed && request === this.#undoRequest) this.shell.renderUndo(page, this.#mutationsEnabled);
     } catch (err) {
-      if (this.disposed || request !== this.undoRequest) return;
-      if (err instanceof JobsUnauthorized) return this.clearScope();
+      if (this.#disposed || request !== this.#undoRequest) return;
+      if (err instanceof JobsUnauthorized) return this.#clearScope();
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async restoreBackup({ canonicalId, backupId, generation }: UndoRecord): Promise<void> {
-    if (!this.client || !this.mutationsEnabled || this.disposed) return;
-    const epoch = this.scopeEpoch;
+  async #restoreBackup({ canonicalId, backupId, generation }: UndoRecord): Promise<void> {
+    if (!this.#client || !this.#mutationsEnabled || this.#disposed) return;
+    const epoch = this.#scopeEpoch;
     try {
-      await this.client.revert({ canonicalId, backupId, generation });
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      await this.#client.revert({ canonicalId, backupId, generation });
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus('Restored backup ' + backupId + '.', 'success');
-      await Promise.all([this.refreshUndo(), this.refreshSessions()]);
+      await Promise.all([this.#refreshUndo(), this.#refreshSessions()]);
     } catch (err) {
-      if (!this.disposed && epoch === this.scopeEpoch) this.shell.showStatus(errorMessage(err), 'error');
+      if (!this.#disposed && epoch === this.#scopeEpoch) this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private clearJobs(): void {
-    this.undoRequest++;
-    this.jobRequest++;
-    this.pendingJobs = 0;
-    this.activeJobs = this.jobPollBusy = false;
-    this.jobs = null;
+  #clearJobs(): void {
+    this.#undoRequest++;
+    this.#jobRequest++;
+    this.#pendingJobs = 0;
+    this.#activeJobs = this.#jobPollBusy = false;
+    this.#jobs = null;
     this.shell.renderJobs(null);
   }
 
-  private async refreshJobs(): Promise<void> {
-    if (!this.client || !this.sessionToken || this.disposed) return;
-    const request = ++this.jobRequest;
-    this.jobPollBusy = true;
+  async #refreshJobs(): Promise<void> {
+    if (!this.#client || !this.#sessionToken || this.#disposed) return;
+    const request = ++this.#jobRequest;
+    this.#jobPollBusy = true;
     try {
-      const jobs = await this.client.listJobs();
-      if (request !== this.jobRequest) return;
+      const jobs = await this.#client.listJobs();
+      if (request !== this.#jobRequest) return;
       const active = jobs.some(job => job.state === 'running' || job.state === 'cancelling');
-      if (this.activeJobs && !active) void this.refreshSessions();
-      this.activeJobs = active;
-      if (JSON.stringify(this.jobs) !== JSON.stringify(jobs)) this.shell.renderJobs(jobs);
-      this.jobs = jobs;
+      if (this.#activeJobs && !active) void this.#refreshSessions();
+      this.#activeJobs = active;
+      if (JSON.stringify(this.#jobs) !== JSON.stringify(jobs)) this.shell.renderJobs(jobs);
+      this.#jobs = jobs;
     } catch (err) {
-      if (request !== this.jobRequest) return;
-      if (err instanceof JobsUnauthorized) return this.clearScope();
-      this.shell.renderJobs(this.jobs ?? [], true);
-      this.activeJobs = false;
-      this.jobs = null;
+      if (request !== this.#jobRequest) return;
+      if (err instanceof JobsUnauthorized) return this.#clearScope();
+      this.shell.renderJobs(this.#jobs ?? [], true);
+      this.#activeJobs = false;
+      this.#jobs = null;
     } finally {
-      if (request === this.jobRequest) this.jobPollBusy = false;
+      if (request === this.#jobRequest) this.#jobPollBusy = false;
     }
   }
 
-  private async cancelJob(id: string): Promise<void> {
-    if (!this.client || !this.sessionToken || this.disposed) return;
-    const epoch = this.scopeEpoch;
-    this.jobs = null;
+  async #cancelJob(id: string): Promise<void> {
+    if (!this.#client || !this.#sessionToken || this.#disposed) return;
+    const epoch = this.#scopeEpoch;
+    this.#jobs = null;
     try {
-      await this.client.cancelJob(id);
+      await this.#client.cancelJob(id);
     } catch (err) {
-      if (this.disposed || epoch !== this.scopeEpoch) return;
-      if (err instanceof JobsUnauthorized) return this.clearScope();
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
+      if (err instanceof JobsUnauthorized) return this.#clearScope();
       this.shell.showStatus(errorMessage(err), 'warn');
     }
-    if (epoch === this.scopeEpoch) await this.refreshJobs();
+    if (epoch === this.#scopeEpoch) await this.#refreshJobs();
   }
 
   // A network error only ends the HTTP request. Query the journal even on failure.
-  private async trackJob<T>(request: Promise<T>): Promise<T> {
-    const epoch = this.scopeEpoch;
-    this.pendingJobs++;
+  async #trackJob<T>(request: Promise<T>): Promise<T> {
+    const epoch = this.#scopeEpoch;
+    this.#pendingJobs++;
     try {
       return await request;
     } catch (err) {
       // A fast job can finish before the first poll and lose its HTTP response.
-      if (!this.disposed && epoch === this.scopeEpoch) void this.refreshSessions();
+      if (!this.#disposed && epoch === this.#scopeEpoch) void this.#refreshSessions();
       throw err;
     } finally {
-      if (!this.disposed && epoch === this.scopeEpoch) {
-        this.pendingJobs--;
-        void this.refreshJobs();
+      if (!this.#disposed && epoch === this.#scopeEpoch) {
+        this.#pendingJobs--;
+        void this.#refreshJobs();
       }
     }
   }
 
-  private async refreshHealth(): Promise<void> {
-    if (!this.transport) return;
+  async #refreshHealth(): Promise<void> {
+    if (!this.#transport) return;
     try {
-      const epoch = this.scopeEpoch;
-      const res = await this.transport.requestJson('/api/health', undefined, {
+      const epoch = this.#scopeEpoch;
+      const res = await this.#transport.requestJson('/api/health', undefined, {
         method: 'GET',
-        token: this.sessionToken,
+        token: this.#sessionToken,
       });
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       if (res.status === 401) {
-        this.clearScope();
-        this.syncTargetStatus('Auth Required');
-        this.syncFreshness();
+        this.#clearScope();
+        this.#syncTargetStatus('Auth Required');
+        this.#syncFreshness();
         return;
       }
       if (!res.ok) {
         const msg = `Health check failed (HTTP ${res.status})`;
-        this.lastErrorSummary = msg;
-        this.syncFreshness();
+        this.#lastErrorSummary = msg;
+        this.#syncFreshness();
         this.shell.showStatus(`${msg} — click Retry to reconnect.`, 'warn');
         return;
       }
       this.shell.setAuthRequired(false);
       const data = asRec(res.data);
-      this.mutationsEnabled = pickBool(data, this.mutationsEnabled, 'mutationsEnabled', 'mutations_enabled');
-      this.enrolledKeys = pickNum(data, this.enrolledKeys, 'enrolledKeys', 'enrolled_keys');
+      this.#mutationsEnabled = pickBool(data, this.#mutationsEnabled, 'mutationsEnabled', 'mutations_enabled');
+      this.#enrolledKeys = pickNum(data, this.#enrolledKeys, 'enrolledKeys', 'enrolled_keys');
       const wm = pickStr(data, 'webauthnMode', 'webauthn_mode');
-      if (wm) this.webauthnMode = wm;
+      if (wm) this.#webauthnMode = wm;
       const prof = pickStr(data, 'profile');
-      if (prof) this.profileName = prof;
+      if (prof) this.#profileName = prof;
       const repo = asRec(data['repo'] ?? data['workspace']);
       const wp = pickStr(repo, 'workspace_path', 'workspacePath');
-      if (wp) this.workspacePath = wp;
+      if (wp) this.#workspacePath = wp;
       const br = pickStr(repo, 'branch');
-      if (br) this.gitBranch = br;
-      this.dirtyFiles = pickNum(repo, this.dirtyFiles, 'dirty_files', 'dirtyFiles');
-      if (typeof repo['isolatedWorktree'] === 'boolean') this.isolatedWorktree = repo['isolatedWorktree'];
-      else if (typeof repo['isolated_worktree'] === 'boolean') this.isolatedWorktree = repo['isolated_worktree'];
+      if (br) this.#gitBranch = br;
+      this.#dirtyFiles = pickNum(repo, this.#dirtyFiles, 'dirty_files', 'dirtyFiles');
+      if (typeof repo['isolatedWorktree'] === 'boolean') this.#isolatedWorktree = repo['isolatedWorktree'];
+      else if (typeof repo['isolated_worktree'] === 'boolean') this.#isolatedWorktree = repo['isolated_worktree'];
       const repoExts = repo['allowedExtensions'] ?? repo['allowed_extensions'];
       if (Array.isArray(repoExts)) {
-        this.allowedExtensions = repoExts.filter((e): e is string => typeof e === 'string');
+        this.#allowedExtensions = repoExts.filter((e): e is string => typeof e === 'string');
       }
-      this.markSynced();
-      this.syncChrome();
-      this.syncTargetStatus(this.sseConnected ? 'Live · SSE v2' : 'Connected · HTTP');
-      this.syncGuardrails();
+      this.#markSynced();
+      this.#syncChrome();
+      this.#syncTargetStatus(this.#sseConnected ? 'Live · SSE v2' : 'Connected · HTTP');
+      this.#syncGuardrails();
     } catch (err) {
       const msg = errorMessage(err);
-      this.lastErrorSummary = msg;
-      this.syncTargetStatus('Offline');
-      this.syncFreshness();
+      this.#lastErrorSummary = msg;
+      this.#syncTargetStatus('Offline');
+      this.#syncFreshness();
       this.shell.showStatus(`Bridge health request failed: ${msg}`, 'error');
     }
   }
 
-  private async refreshStudioState(): Promise<void> {
-    if (!this.client) return;
+  async #refreshStudioState(): Promise<void> {
+    if (!this.#client) return;
     try {
-      const epoch = this.scopeEpoch;
-      const capture = this.captureEpoch;
-      const data = await this.client.getStudioState();
-      if (this.disposed || epoch !== this.scopeEpoch || capture !== this.captureEpoch) return;
+      const epoch = this.#scopeEpoch;
+      const capture = this.#captureEpoch;
+      const data = await this.#client.getStudioState();
+      if (this.#disposed || epoch !== this.#scopeEpoch || capture !== this.#captureEpoch) return;
       const profName = pickStr(data, 'active_profile_name', 'activeProfileName', 'profile');
-      if (profName) this.profileName = profName;
+      if (profName) this.#profileName = profName;
       const repo = asRec(data['repo_identity'] ?? data['repoIdentity'] ?? data['workspace']);
       const wp =
         pickStr(data, 'workspaceRoot', 'workspace_root', 'workspace_path', 'workspacePath', 'workspace') ||
         pickStr(repo, 'workspace_path', 'workspacePath');
-      if (wp) this.workspacePath = wp;
+      if (wp) this.#workspacePath = wp;
       const br = pickStr(repo, 'branch');
-      if (br) this.gitBranch = br;
-      this.dirtyFiles = pickNum(repo, this.dirtyFiles, 'dirty_files', 'dirtyFiles');
+      if (br) this.#gitBranch = br;
+      this.#dirtyFiles = pickNum(repo, this.#dirtyFiles, 'dirty_files', 'dirtyFiles');
       const sensors = asRec(data['watch_sensors'] ?? data['watchSensors']);
       const activeId = pickStr(sensors, 'watchId');
-      if (!this.pendingDiscard && !this.starting && !this.stoppingWatch) {
+      if (!this.#pendingDiscard && !this.#starting && !this.#stoppingWatch) {
         if (activeId && pickBool(sensors, false, 'watchLive', 'watch_live')) {
-          if (activeId !== this.watchId) {
+          if (activeId !== this.#watchId) {
             // Recover only the server-authorized handle. Never reopen a mic.
-            this.finishMic(true);
-            this.watchId = activeId;
-            this.watchProducer = false;
-            this.watchLive = true;
-            this.watchEvents = [];
-            this.watchSeq = 0;
-            this.watchClientSeq = 0;
+            this.#finishMic(true);
+            this.#watchId = activeId;
+            this.#watchProducer = false;
+            this.#watchLive = true;
+            this.#watchEvents = [];
+            this.#watchSeq = 0;
+            this.#watchClientSeq = 0;
             this.shell.renderWatchEvents([]);
             this.shell.setWatchAvailable(false);
           }
-          this.watchClientSeq = Math.max(this.watchClientSeq, pickNum(sensors, 0, 'ackThrough'));
-        } else if (this.watchLive) {
-          this.finishMic(true);
-          this.watchLive = false;
-          this.watchId = '';
+          this.#watchClientSeq = Math.max(this.#watchClientSeq, pickNum(sensors, 0, 'ackThrough'));
+        } else if (this.#watchLive) {
+          this.#finishMic(true);
+          this.#watchLive = false;
+          this.#watchId = '';
         }
       }
       const elapsedSecs = pickNum(sensors, -1, 'elapsedSecs', 'elapsed_secs');
-      if (this.watchLive && elapsedSecs >= 0) {
-        this.watchStartedAtMs = Date.now() - elapsedSecs * 1000;
+      if (this.#watchLive && elapsedSecs >= 0) {
+        this.#watchStartedAtMs = Date.now() - elapsedSecs * 1000;
       }
 
       const gr = asRec(data['guardrails']);
       if (Object.keys(gr).length > 0) {
-        this.autoTestInWorktree = pickBool(gr, this.autoTestInWorktree, 'autoTestInWorktree', 'auto_test_in_worktree');
-        this.isolatedWorktree = pickBool(gr, this.isolatedWorktree, 'isolatedWorktree', 'isolated_worktree');
-        this.requireDiffApproval = pickBool(gr, this.requireDiffApproval, 'requireDiffApproval', 'require_diff_approval');
-        this.requireSignedHead = pickBool(gr, this.requireSignedHead, 'requireSignedHead', 'require_signed_head');
-        this.mutationsEnabled = pickBool(gr, this.mutationsEnabled, 'mutationsEnabled', 'mutations_enabled');
+        this.#autoTestInWorktree = pickBool(gr, this.#autoTestInWorktree, 'autoTestInWorktree', 'auto_test_in_worktree');
+        this.#isolatedWorktree = pickBool(gr, this.#isolatedWorktree, 'isolatedWorktree', 'isolated_worktree');
+        this.#requireDiffApproval = pickBool(gr, this.#requireDiffApproval, 'requireDiffApproval', 'require_diff_approval');
+        this.#requireSignedHead = pickBool(gr, this.#requireSignedHead, 'requireSignedHead', 'require_signed_head');
+        this.#mutationsEnabled = pickBool(gr, this.#mutationsEnabled, 'mutationsEnabled', 'mutations_enabled');
         const grExts = gr['allowedExtensions'] ?? gr['allowed_extensions'];
         if (Array.isArray(grExts)) {
-          this.allowedExtensions = grExts.filter((e): e is string => typeof e === 'string');
+          this.#allowedExtensions = grExts.filter((e): e is string => typeof e === 'string');
         }
       }
       if (typeof data['mutationsEnabled'] === 'boolean') {
-        this.mutationsEnabled = data['mutationsEnabled'];
+        this.#mutationsEnabled = data['mutationsEnabled'];
       }
       const rawClis = data['detectedClis'] ?? data['detected_clis'];
       if (Array.isArray(rawClis)) {
-        this.detectedClis = rawClis.filter((c): c is string => typeof c === 'string');
-        this.shell.updateDetectedClis(this.detectedClis);
+        this.#detectedClis = rawClis.filter((c): c is string => typeof c === 'string');
+        this.shell.updateDetectedClis(this.#detectedClis);
       }
       const surf = asRec(data['activeSurface'] ?? data['active_surface']);
-      if (typeof surf['connected'] === 'boolean' && !this.pendingDiscard &&
-          (!this.disconnectPending || surf['kind'] === 'none')) {
+      if (typeof surf['connected'] === 'boolean' && !this.#pendingDiscard &&
+          (!this.#disconnectPending || surf['kind'] === 'none')) {
         if (surf['kind'] === 'none') {
-          this.disconnectPending = this.surfaceOwner = false;
-          this.surfacePausedReason = '';
+          this.#disconnectPending = this.#surfaceOwner = false;
+          this.#surfacePausedReason = '';
         }
-        this.surfaceConnected = surf['connected'] || surf['status'] === 'connecting' || surf['status'] === 'stalled';
+        this.#surfaceConnected = surf['connected'] || surf['status'] === 'connecting' || surf['status'] === 'stalled';
         const k = pickStr(surf, 'kind');
         if (k === 'screen' || k === 'browser' || k === 'ssh_pty' || k === 'device') {
-          this.surfaceKind = k;
+          this.#surfaceKind = k;
         }
-        this.surfaceLabel = pickStr(surf, 'label') || this.surfaceKind;
+        this.#surfaceLabel = pickStr(surf, 'label') || this.#surfaceKind;
         const surfStatus = pickStr(surf, 'status').toLowerCase();
         if (surfStatus === 'degraded' || surfStatus === 'error') {
-          this.surfacePausedReason = pickStr(surf, 'error', 'reason', 'warning') || surfStatus;
+          this.#surfacePausedReason = pickStr(surf, 'error', 'reason', 'warning') || surfStatus;
         } else if (surfStatus === 'connecting' || surfStatus === 'stalled') {
-          this.surfacePausedReason = surfStatus === 'connecting' ? 'waiting for first frame' : 'no recent frame';
+          this.#surfacePausedReason = surfStatus === 'connecting' ? 'waiting for first frame' : 'no recent frame';
           this.shell.setSurfaceFrameUrl(null);
-        } else if (this.surfaceConnected) {
-          this.surfacePausedReason = '';
+        } else if (this.#surfaceConnected) {
+          this.#surfacePausedReason = '';
         }
         const ft = asRec(surf['frameTelemetry'] ?? surf['frame_telemetry']);
-        this.surfaceDropped = pickNum(
+        this.#surfaceDropped = pickNum(
           ft,
-          this.surfaceDropped,
+          this.#surfaceDropped,
           'framesDropped',
           'frames_dropped',
           'dropped_frames',
           'droppedFrames'
         );
         const fpsX10 = pickNum(ft, -1, 'fpsX10', 'fps_x10');
-        if (fpsX10 >= 0) this.surfaceFps = fpsX10 / 10;
-        this.surfaceSeq = pickNum(ft, this.surfaceSeq, 'seq');
-        this.surfaceWidth = pickNum(ft, this.surfaceWidth, 'width');
-        this.surfaceHeight = pickNum(ft, this.surfaceHeight, 'height');
-        this.syncSurfaceUi();
-        if (this.surfaceConnected) this.startSurfacePolling();
-        else this.stopSurfacePolling();
+        if (fpsX10 >= 0) this.#surfaceFps = fpsX10 / 10;
+        this.#surfaceSeq = pickNum(ft, this.#surfaceSeq, 'seq');
+        this.#surfaceWidth = pickNum(ft, this.#surfaceWidth, 'width');
+        this.#surfaceHeight = pickNum(ft, this.#surfaceHeight, 'height');
+        this.#syncSurfaceUi();
+        if (this.#surfaceConnected) this.#startSurfacePolling();
+        else this.#stopSurfacePolling();
       }
-      this.markSynced();
-      this.syncChrome();
-      this.syncTargetStatus(this.sseConnected ? 'Live · SSE v2' : 'Connected · HTTP');
-      this.syncGuardrails();
+      this.#markSynced();
+      this.#syncChrome();
+      this.#syncTargetStatus(this.#sseConnected ? 'Live · SSE v2' : 'Connected · HTTP');
+      this.#syncGuardrails();
     } catch (err) {
       const msg = errorMessage(err);
       if (!msg.includes('HTTP 404')) {
-        this.lastErrorSummary = msg;
-        this.syncFreshness();
+        this.#lastErrorSummary = msg;
+        this.#syncFreshness();
         this.shell.showStatus(`Failed to refresh Studio state: ${msg}`, 'warn');
       }
     }
   }
 
-  private async refreshSessions(): Promise<void> {
-    if (!this.transport) return;
+  async #refreshSessions(): Promise<void> {
+    if (!this.#transport) return;
     try {
-      const epoch = this.scopeEpoch;
-      const res = await this.transport.requestJson('/api/sessions', undefined, {
+      const epoch = this.#scopeEpoch;
+      const res = await this.#transport.requestJson('/api/sessions', undefined, {
         method: 'GET',
-        token: this.sessionToken,
+        token: this.#sessionToken,
       });
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       if (res.status === 401) {
-        this.clearScope();
-        this.syncTargetStatus('Auth Required');
-        this.syncFreshness();
+        this.#clearScope();
+        this.#syncTargetStatus('Auth Required');
+        this.#syncFreshness();
         return;
       }
       if (!res.ok) {
         const msg = `Failed to load sessions (HTTP ${res.status})`;
-        this.lastErrorSummary = msg;
-        this.syncFreshness();
+        this.#lastErrorSummary = msg;
+        this.#syncFreshness();
         this.shell.showStatus(msg, 'warn');
         return;
       }
@@ -1284,7 +1284,7 @@ export class StudioAppController {
         const norm = normalizeSessionRecord(item);
         if (!norm) continue;
         // Preserve richer diagnosis & approval diff fields from previous explain/stage responses if list entry is compact
-        const prev = this.sessions.get(norm.canonicalId);
+        const prev = this.#sessions.get(norm.canonicalId);
         const keepDiag =
           prev && norm.session.diagnosis?.headline === prev.session.diagnosis?.headline &&
           norm.session.diagnosis?.whatHappened === prev.session.diagnosis?.whatHappened &&
@@ -1305,54 +1305,54 @@ export class StudioAppController {
           approval: keepApproval,
         });
       }
-      this.sessions = nextMap;
-      if (this.selectedId && !this.sessions.has(this.selectedId)) {
-        this.selectedId = null;
+      this.#sessions = nextMap;
+      if (this.#selectedId && !this.#sessions.has(this.#selectedId)) {
+        this.#selectedId = null;
       }
-      if (!this.selectedId && this.sessions.size > 0) {
-        this.selectedId = Array.from(this.sessions.keys())[0] ?? null;
+      if (!this.#selectedId && this.#sessions.size > 0) {
+        this.#selectedId = Array.from(this.#sessions.keys())[0] ?? null;
       }
-      this.markSynced();
-      this.renderSessionsView();
+      this.#markSynced();
+      this.#renderSessionsView();
     } catch (err) {
       const msg = errorMessage(err);
-      this.lastErrorSummary = msg;
-      this.syncFreshness();
+      this.#lastErrorSummary = msg;
+      this.#syncFreshness();
       this.shell.showStatus(`Session list request failed: ${msg}`, 'warn');
     }
   }
 
-  private async refreshMetrics(): Promise<void> {
-    if (!this.client) return;
+  async #refreshMetrics(): Promise<void> {
+    if (!this.#client) return;
     try {
-      const epoch = this.scopeEpoch;
-      const raw = await this.client.getMetrics();
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      const epoch = this.#scopeEpoch;
+      const raw = await this.#client.getMetrics();
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.updateMetrics(normalizeMetrics(raw));
-      this.markSynced();
+      this.#markSynced();
     } catch (err) {
       const msg = errorMessage(err);
       if (!msg.includes('HTTP 404')) {
-        this.lastErrorSummary = msg;
-        this.syncFreshness();
+        this.#lastErrorSummary = msg;
+        this.#syncFreshness();
         this.shell.showStatus(`Failed to refresh bridge metrics: ${msg}`, 'warn');
       }
     }
   }
 
-  private selectSession(canonicalId: string): void {
-    this.selectedId = canonicalId;
-    this.renderSessionsView();
+  #selectSession(canonicalId: string): void {
+    this.#selectedId = canonicalId;
+    this.#renderSessionsView();
   }
 
-  private renderSessionsView(): void {
-    const items = Array.from(this.sessions.values()).map((s) => s.listItem);
-    this.shell.renderSessions(items, this.selectedId, {
-      onSelectSession: (id) => this.selectSession(id),
-      onDeleteSession: (id) => void this.handleDeleteSession(id),
+  #renderSessionsView(): void {
+    const items = Array.from(this.#sessions.values()).map((s) => s.listItem);
+    this.shell.renderSessions(items, this.#selectedId, {
+      onSelectSession: (id) => this.#selectSession(id),
+      onDeleteSession: (id) => void this.#handleDeleteSession(id),
     });
-    const active = this.selectedId ? this.sessions.get(this.selectedId) ?? null : null;
-    this.shell.updateCouncil(active ? active.session : null, this.mutationsEnabled);
+    const active = this.#selectedId ? this.#sessions.get(this.#selectedId) ?? null : null;
+    this.shell.updateCouncil(active ? active.session : null, this.#mutationsEnabled);
     if (active?.approval && active.repair) {
       this.shell.updateApproval(active.approval, active.repair);
     } else if (active?.repair && active.repair.canRevert) {
@@ -1366,7 +1366,7 @@ export class StudioAppController {
         patchSha256: active.repair.patchSha256 ?? '',
         headline: active.session.title,
         summary: active.repair.statusLine,
-        workspacePath: this.workspacePath,
+        workspacePath: this.#workspacePath,
         files: [],
         riskFlags: [],
         murderboardBlocked: false,
@@ -1379,12 +1379,12 @@ export class StudioAppController {
     }
   }
 
-  private async handleExplain(input: ExplainFormInput): Promise<void> {
-    if (!this.client || !this.sessionToken) {
+  async #handleExplain(input: ExplainFormInput): Promise<void> {
+    if (!this.#client || !this.#sessionToken) {
       this.shell.showStatus('Unlock Studio first.', 'error');
       return;
     }
-    const epoch = this.scopeEpoch;
+    const epoch = this.#scopeEpoch;
     this.shell.setExplainBusy(true);
     try {
       const payload = {
@@ -1392,7 +1392,7 @@ export class StudioAppController {
         title: input.title,
         userPrompt: input.description,
         deliberation: input.deliberation,
-        ...(input.includeWatch && this.watchId && !this.watchLive ? { watchId: this.watchId } : {}),
+        ...(input.includeWatch && this.#watchId && !this.#watchLive ? { watchId: this.#watchId } : {}),
         ...(input.targetUrl ? { route: input.targetUrl } : {}),
         ...(input.selector ? { selector: input.selector } : {}),
         ...(input.attachment
@@ -1404,10 +1404,10 @@ export class StudioAppController {
             }
           : {}),
       };
-      const capture = this.captureEpoch;
-      const res = await this.trackJob(this.client.explain(payload));
-      if (capture !== this.captureEpoch && (payload['watchId'] || payload['mediaId'])) return;
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      const capture = this.#captureEpoch;
+      const res = await this.#trackJob(this.#client.explain(payload));
+      if (capture !== this.#captureEpoch && (payload['watchId'] || payload['mediaId'])) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       const data = asRec(res);
       const cid = pickStr(data, 'canonicalId', 'canonical_id');
       if (!cid) throw new Error('Explanation returned no canonical ID. Refresh the session list.');
@@ -1442,43 +1442,43 @@ export class StudioAppController {
           murderboardBlocked: Boolean(diagnosis?.murderboardBlocked),
         },
       };
-      this.sessions.set(cid, rec);
-      this.selectedId = cid;
+      this.#sessions.set(cid, rec);
+      this.#selectedId = cid;
       if (input.attachment) {
         this.shell.setCapturedRegionAttachment(null);
       }
-      this.renderSessionsView();
+      this.#renderSessionsView();
       this.shell.showStatus(`Council diagnosed session ${cid}.`, 'success');
-      void this.refreshSessions();
+      void this.#refreshSessions();
     } catch (err) {
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(errorMessage(err), 'error');
     } finally {
-      if (!this.disposed && epoch === this.scopeEpoch) this.shell.setExplainBusy(false);
+      if (!this.#disposed && epoch === this.#scopeEpoch) this.shell.setExplainBusy(false);
     }
   }
 
-  private async handleTranscribeVoiceFile(file: File): Promise<void> {
-    if (!this.client) {
+  async #handleTranscribeVoiceFile(file: File): Promise<void> {
+    if (!this.#client) {
       this.shell.showStatus('Bridge is not connected yet.', 'error');
       return;
     }
     this.shell.setVoiceBusy(true);
     try {
-      const epoch = this.scopeEpoch;
-      const capture = this.captureEpoch;
+      const epoch = this.#scopeEpoch;
+      const capture = this.#captureEpoch;
       const buf = await file.arrayBuffer();
-      if (this.disposed || epoch !== this.scopeEpoch || capture !== this.captureEpoch) return;
-      const uploaded = await this.client.uploadMedia(new Uint8Array(buf), 'audio/wav', file.name);
+      if (this.#disposed || epoch !== this.#scopeEpoch || capture !== this.#captureEpoch) return;
+      const uploaded = await this.#client.uploadMedia(new Uint8Array(buf), 'audio/wav', file.name);
       const mediaId = uploaded.mediaRefId || pickStr(asRec(uploaded), 'mediaId', 'media_id');
       if (!mediaId) {
         throw new Error('Bridge upload did not return a media reference ID.');
       }
-      if (this.disposed || epoch !== this.scopeEpoch || capture !== this.captureEpoch) return;
-      const stt = await this.client.transcribeVoice(mediaId);
-      if (capture !== this.captureEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch || capture !== this.#captureEpoch) return;
+      const stt = await this.#client.transcribeVoice(mediaId);
+      if (capture !== this.#captureEpoch) return;
       const text = pickStr(stt, 'text', 'transcript');
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       const warning = pickStr(stt, 'warning');
       if (text) {
         this.shell.appendTranscriptToExplain(text);
@@ -1499,39 +1499,39 @@ export class StudioAppController {
     }
   }
 
-  private async handleQuestionAnswer(answer: string): Promise<void> {
-    if (!this.selectedId) return;
-    await this.handleExplain({
-      canonicalId: this.selectedId,
-      title: `Follow-up for ${this.selectedId}`,
+  async #handleQuestionAnswer(answer: string): Promise<void> {
+    if (!this.#selectedId) return;
+    await this.#handleExplain({
+      canonicalId: this.#selectedId,
+      title: `Follow-up for ${this.#selectedId}`,
       description: answer,
       deliberation: 'collaborate',
     });
   }
 
-  private async runMutation(action: () => Promise<void>): Promise<void> {
-    if (!this.sessionToken) return;
-    const epoch = this.scopeEpoch;
-    if (this.mutationPending) {
+  async #runMutation(action: () => Promise<void>): Promise<void> {
+    if (!this.#sessionToken) return;
+    const epoch = this.#scopeEpoch;
+    if (this.#mutationPending) {
       this.shell.showStatus('Wait for the pending action to finish.', 'info');
       return;
     }
-    this.mutationPending = true;
+    this.#mutationPending = true;
     try {
       await action();
     } finally {
-      if (epoch === this.scopeEpoch) this.mutationPending = false;
+      if (epoch === this.#scopeEpoch) this.#mutationPending = false;
     }
   }
 
-  private async handleStageRepair(input: StageRepairFormInput): Promise<void> {
-    if (!this.client) return;
-    const epoch = this.scopeEpoch;
-    if (this.sessions.get(input.canonicalId)?.listItem.murderboardBlocked) {
+  async #handleStageRepair(input: StageRepairFormInput): Promise<void> {
+    if (!this.#client) return;
+    const epoch = this.#scopeEpoch;
+    if (this.#sessions.get(input.canonicalId)?.listItem.murderboardBlocked) {
       this.shell.showStatus('Resolve blocking objections before staging a repair.', 'warn');
       return;
     }
-    if (!input.filePath && this.config?.mode !== 'live') {
+    if (!input.filePath && this.#config?.mode !== 'live') {
       this.shell.setWorkspace('threads_diff');
       this.shell.showStatus('Simulation requires a relative file path and full replacement contents.', 'info');
       return;
@@ -1544,222 +1544,222 @@ export class StudioAppController {
           ? { edits: { [input.filePath]: input.fileContent ?? '' } }
           : {}),
       };
-      const raw = await this.trackJob(this.client.stageRepair(body));
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      const raw = await this.#trackJob(this.#client.stageRepair(body));
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       const data = asRec(raw);
       const normalized = normalizeSessionRecord({
         session_id: input.canonicalId,
         repair: { state: 'awaiting_approval', generation: data['generation'], approval_vm: data['approval'] ?? data },
       });
       if (!normalized?.approval?.patchSha256) throw new Error('No reviewable patch. Refresh the session.');
-      const previous = this.sessions.get(input.canonicalId);
-      this.sessions.set(input.canonicalId, {
+      const previous = this.#sessions.get(input.canonicalId);
+      this.#sessions.set(input.canonicalId, {
         ...normalized,
         session: previous?.session ?? normalized.session,
       });
-      this.selectedId = input.canonicalId;
+      this.#selectedId = input.canonicalId;
       this.shell.setWorkspace('threads_diff');
-      this.renderSessionsView();
+      this.#renderSessionsView();
       this.shell.showStatus(`Staged repair diff for ${input.canonicalId}.`, 'success');
-      void this.refreshSessions();
+      void this.#refreshSessions();
     } catch (err) {
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleApproveDiff(patchSha256: string, warningAck: boolean, typedPhrase: string, generation?: number): Promise<void> {
-    if (!this.client || !this.selectedId) return;
-    const epoch = this.scopeEpoch;
+  async #handleApproveDiff(patchSha256: string, warningAck: boolean, typedPhrase: string, generation?: number): Promise<void> {
+    if (!this.#client || !this.#selectedId) return;
+    const epoch = this.#scopeEpoch;
     try {
-      const approved = this.sessions.get(this.selectedId)?.approval;
+      const approved = this.#sessions.get(this.#selectedId)?.approval;
       if (!approved || approved.patchSha256 !== patchSha256 || approved.generation !== generation) {
         throw new Error('This patch changed. Refresh the session and review it again.');
       }
-      await this.trackJob(this.client.approveDiff({
-        canonicalId: this.selectedId, patchSha256, warningAck, typedPhrase,
+      await this.#trackJob(this.#client.approveDiff({
+        canonicalId: this.#selectedId, patchSha256, warningAck, typedPhrase,
         ...(generation !== undefined ? { generation } : {}),
       }));
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(`Approved & applied patch ${patchSha256.slice(0, 12)}…`, 'success');
-      await this.refreshSessions();
+      await this.#refreshSessions();
     } catch (err) {
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleRejectDiff(): Promise<void> {
-    if (!this.client || !this.selectedId) return;
+  async #handleRejectDiff(): Promise<void> {
+    if (!this.#client || !this.#selectedId) return;
     try {
-      await this.client.rejectDiff({
-        canonicalId: this.selectedId,
+      await this.#client.rejectDiff({
+        canonicalId: this.#selectedId,
         reason: 'Rejected in Wingwalk Studio',
       });
-      this.shell.showStatus(`Rejected staged patch for ${this.selectedId}.`, 'warn');
-      await this.refreshSessions();
+      this.shell.showStatus(`Rejected staged patch for ${this.#selectedId}.`, 'warn');
+      await this.#refreshSessions();
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleRevertDiff(): Promise<void> {
-    if (!this.client || !this.selectedId) return;
+  async #handleRevertDiff(): Promise<void> {
+    if (!this.#client || !this.#selectedId) return;
     try {
-      await this.client.revert({ canonicalId: this.selectedId });
-      this.shell.showStatus(`Reverted patch for ${this.selectedId} cleanly.`, 'success');
-      await this.refreshSessions();
+      await this.#client.revert({ canonicalId: this.#selectedId });
+      this.shell.showStatus(`Reverted patch for ${this.#selectedId} cleanly.`, 'success');
+      await this.#refreshSessions();
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleDeploy(): Promise<void> {
-    if (!this.client || !this.selectedId) return;
-    const epoch = this.scopeEpoch;
-    const canonicalId = this.selectedId;
+  async #handleDeploy(): Promise<void> {
+    if (!this.#client || !this.#selectedId) return;
+    const epoch = this.#scopeEpoch;
+    const canonicalId = this.#selectedId;
     try {
-      await this.trackJob(this.client.deploy(
+      await this.#trackJob(this.#client.deploy(
         { canonicalId },
-        { workspace: this.workspacePath, storage: window.sessionStorage }
+        { workspace: this.#workspacePath, storage: window.sessionStorage }
       ));
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(`Offline check completed for ${canonicalId}. No target was published.`, 'success');
     } catch (err) {
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleDeleteSession(canonicalId: string): Promise<void> {
-    if (!this.client) return;
+  async #handleDeleteSession(canonicalId: string): Promise<void> {
+    if (!this.#client) return;
     try {
-      await this.client.deleteSession(canonicalId);
-      this.sessions.delete(canonicalId);
-      if (this.selectedId === canonicalId) {
-        this.selectedId = Array.from(this.sessions.keys())[0] ?? null;
+      await this.#client.deleteSession(canonicalId);
+      this.#sessions.delete(canonicalId);
+      if (this.#selectedId === canonicalId) {
+        this.#selectedId = Array.from(this.#sessions.keys())[0] ?? null;
       }
-      this.renderSessionsView();
+      this.#renderSessionsView();
       this.shell.showStatus(`Deleted session ${canonicalId}.`, 'info');
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private finishMic(discard: boolean): File | null {
-    const file = this.mic?.close(discard) ?? null;
-    this.mic = null;
-    this.micLive = false;
-    this.micMuted = false;
-    this.micEnabledForSession = false;
+  #finishMic(discard: boolean): File | null {
+    const file = this.#mic?.close(discard) ?? null;
+    this.#mic = null;
+    this.#micLive = false;
+    this.#micMuted = false;
+    this.#micEnabledForSession = false;
     return file;
   }
 
-  private discardLocalCapture(): void {
-    this.captureEpoch++;
-    this.finishMic(true);
-    this.watchLive = false;
-    this.watchId = '';
-    this.watchDelivery = Promise.resolve();
-    this.watchClientSeq = 0;
-    this.stoppingWatch = this.surfaceOwner = this.disconnectPending = false;
-    this.watchEvents = [];
-    this.watchSeq = 0;
+  #discardLocalCapture(): void {
+    this.#captureEpoch++;
+    this.#finishMic(true);
+    this.#watchLive = false;
+    this.#watchId = '';
+    this.#watchDelivery = Promise.resolve();
+    this.#watchClientSeq = 0;
+    this.#stoppingWatch = this.#surfaceOwner = this.#disconnectPending = false;
+    this.#watchEvents = [];
+    this.#watchSeq = 0;
     this.shell.renderWatchEvents([]);
     this.shell.setWatchAvailable(false);
-    this.stopSurfacePolling();
-    this.surfaceConnected = false;
-    this.surfacePausedReason = '';
+    this.#stopSurfacePolling();
+    this.#surfaceConnected = false;
+    this.#surfacePausedReason = '';
     this.shell.setCapturedRegionAttachment(null);
     this.shell.setSurfaceFrameUrl(null);
-    this.syncSurfaceUi();
-    this.syncChrome();
+    this.#syncSurfaceUi();
+    this.#syncChrome();
   }
 
-  private async renewWatch(): Promise<void> {
-    const id = this.watchId;
-    if (!this.transport || !this.sessionToken || !id) return;
-    this.watchHeartbeatAt = Date.now() + 4_000;
+  async #renewWatch(): Promise<void> {
+    const id = this.#watchId;
+    if (!this.#transport || !this.#sessionToken || !id) return;
+    this.#watchHeartbeatAt = Date.now() + 4_000;
     // An open tab can recover and stop another tab's Watch under the same
     // session. Merely viewing its state must not keep the producer alive.
-    if (!this.watchProducer) return this.refreshStudioState();
+    if (!this.#watchProducer) return this.#refreshStudioState();
     try {
-      const res = await this.transport.requestJson('/api/watch/heartbeat', { watchId: id }, {
-        token: this.sessionToken, timeoutMs: 3_000,
+      const res = await this.#transport.requestJson('/api/watch/heartbeat', { watchId: id }, {
+        token: this.#sessionToken, timeoutMs: 3_000,
       });
       if (!res.ok || asRec(res.data)['watchLive'] !== true) throw new Error('Watch unavailable.');
     } catch {
-      if (this.disposed || this.watchId !== id || this.stoppingWatch || !this.watchLive) return;
-      this.finishMic(true);
-      this.watchLive = false;
-      this.watchId = '';
-      this.syncChrome();
+      if (this.#disposed || this.#watchId !== id || this.#stoppingWatch || !this.#watchLive) return;
+      this.#finishMic(true);
+      this.#watchLive = false;
+      this.#watchId = '';
+      this.#syncChrome();
       this.shell.showStatus('Watch lost contact. Local recording stopped. Refresh to check the bridge.', 'warn');
     }
   }
 
-  private async handleStartWatch(enableMic: boolean): Promise<void> {
-    if (!this.client || this.starting || this.watchLive || this.stoppingWatch) return;
-    if (this.pendingDiscard) {
-      await this.confirmDiscard();
-      if (this.pendingDiscard) return;
+  async #handleStartWatch(enableMic: boolean): Promise<void> {
+    if (!this.#client || this.#starting || this.#watchLive || this.#stoppingWatch) return;
+    if (this.#pendingDiscard) {
+      await this.#confirmDiscard();
+      if (this.#pendingDiscard) return;
     }
-    this.starting = true;
-    const epoch = this.captureEpoch;
+    this.#starting = true;
+    const epoch = this.#captureEpoch;
     try {
-      const res = await this.client.startWatch({ enableMic });
+      const res = await this.#client.startWatch({ enableMic });
       const id = pickStr(res, 'watchId');
       if (!id || res['watchLive'] !== true) throw new Error('Watch did not start.');
-      if (this.disposed || epoch !== this.captureEpoch) {
-        await this.client.stopWatch(id);
+      if (this.#disposed || epoch !== this.#captureEpoch) {
+        await this.#client.stopWatch(id);
         return;
       }
-      this.watchId = id;
-      this.watchLive = true;
-      this.watchClientSeq = 0;
-      this.watchProducer = true;
-      this.watchHeartbeatAt = Date.now() + 4_000;
+      this.#watchId = id;
+      this.#watchLive = true;
+      this.#watchClientSeq = 0;
+      this.#watchProducer = true;
+      this.#watchHeartbeatAt = Date.now() + 4_000;
       this.shell.setWatchAvailable(false);
-      this.micMuted = false;
-      this.watchStartedAtMs = Date.now();
-      this.watchEvents = [];
-      this.watchSeq = 0;
-      this.shell.renderWatchEvents(this.watchEvents);
-      this.syncChrome();
+      this.#micMuted = false;
+      this.#watchStartedAtMs = Date.now();
+      this.#watchEvents = [];
+      this.#watchSeq = 0;
+      this.shell.renderWatchEvents(this.#watchEvents);
+      this.#syncChrome();
       if (enableMic) {
-        const mic = await WatchMicrophone.open(() => void this.handleStopWatch());
-        if (this.disposed || this.stoppingWatch || !this.watchLive || epoch !== this.captureEpoch || this.watchId !== id) {
+        const mic = await WatchMicrophone.open(() => void this.#handleStopWatch());
+        if (this.#disposed || this.#stoppingWatch || !this.#watchLive || epoch !== this.#captureEpoch || this.#watchId !== id) {
           mic.close(true);
           return;
         }
-        this.mic = mic;
-        this.micEnabledForSession = true;
-        this.micLive = true;
-        this.syncChrome();
+        this.#mic = mic;
+        this.#micEnabledForSession = true;
+        this.#micLive = true;
+        this.#syncChrome();
       }
       this.shell.showStatus(
-        this.micLive ? 'Recording microphone for up to two minutes. Stop to transcribe on device.' : 'Watch is live with microphone off.',
+        this.#micLive ? 'Recording microphone for up to two minutes. Stop to transcribe on device.' : 'Watch is live with microphone off.',
         'success'
       );
     } catch (err) {
       const reason = errorMessage(err);
-      this.shell.showStatus(this.watchLive ? `Watch continues without microphone. ${reason}` : reason, 'error');
+      this.shell.showStatus(this.#watchLive ? `Watch continues without microphone. ${reason}` : reason, 'error');
     } finally {
-      this.starting = false;
-      if (!this.watchLive && !this.disposed && epoch === this.captureEpoch) void this.refreshStudioState();
+      this.#starting = false;
+      if (!this.#watchLive && !this.#disposed && epoch === this.#captureEpoch) void this.#refreshStudioState();
     }
   }
 
-  private handleRecordWatchEvent(eventType: string, note: string): Promise<void> {
-    if (!this.watchId || !this.watchLive || this.stoppingWatch) return Promise.resolve();
-    const watchId = this.watchId;
-    const tMs = Math.max(0, Date.now() - this.watchStartedAtMs);
-    this.watchDelivery = this.watchDelivery.then(() => this.deliverWatchEvent(watchId, eventType, note, tMs));
-    return this.watchDelivery;
+  #handleRecordWatchEvent(eventType: string, note: string): Promise<void> {
+    if (!this.#watchId || !this.#watchLive || this.#stoppingWatch) return Promise.resolve();
+    const watchId = this.#watchId;
+    const tMs = Math.max(0, Date.now() - this.#watchStartedAtMs);
+    this.#watchDelivery = this.#watchDelivery.then(() => this.#deliverWatchEvent(watchId, eventType, note, tMs));
+    return this.#watchDelivery;
   }
 
-  private async deliverWatchEvent(watchId: string, eventType: string, note: string, tMs: number): Promise<void> {
-    if (!this.client || watchId !== this.watchId || !this.watchLive || this.disposed) return;
+  async #deliverWatchEvent(watchId: string, eventType: string, note: string, tMs: number): Promise<void> {
+    if (!this.#client || watchId !== this.#watchId || !this.#watchLive || this.#disposed) return;
     try {
       const body: Record<string, unknown> =
         eventType === 'app_log'
@@ -1780,62 +1780,62 @@ export class StudioAppController {
                     targetText: note,
                     doubleClick: false,
                   };
-      const clientSeq = this.watchClientSeq + 1;
+      const clientSeq = this.#watchClientSeq + 1;
       const payload = { ...body, watchId, clientSeq };
-      const res = await this.client.recordWatchEvent(payload).catch(err => {
-        if (watchId !== this.watchId || !this.client || this.disposed) throw err;
-        return this.client.recordWatchEvent(payload);
+      const res = await this.#client.recordWatchEvent(payload).catch(err => {
+        if (watchId !== this.#watchId || !this.#client || this.#disposed) throw err;
+        return this.#client.recordWatchEvent(payload);
       });
-      if (watchId !== this.watchId || !this.watchLive || this.disposed) return;
+      if (watchId !== this.#watchId || !this.#watchLive || this.#disposed) return;
       if (pickNum(res, 0, 'ackThrough') < clientSeq) throw new Error('Watch event was not confirmed.');
-      this.watchClientSeq = clientSeq;
-      this.watchProducer = true;
-      this.watchSeq = pickNum(res, this.watchSeq + 1, 'seq');
-      this.watchEvents = [
-        ...this.watchEvents,
+      this.#watchClientSeq = clientSeq;
+      this.#watchProducer = true;
+      this.#watchSeq = pickNum(res, this.#watchSeq + 1, 'seq');
+      this.#watchEvents = [
+        ...this.#watchEvents,
         {
-          seq: this.watchSeq,
+          seq: this.#watchSeq,
           kind: eventType,
           summary: note,
           anomaly: pickBool(res, false, 'anomaly'),
           timestampMs: Date.now(),
         },
       ];
-      this.shell.renderWatchEvents(this.watchEvents);
-      this.shell.showStatus(`Recorded ${eventType} event #${this.watchSeq}.`, 'info');
+      this.shell.renderWatchEvents(this.#watchEvents);
+      this.shell.showStatus(`Recorded ${eventType} event #${this.#watchSeq}.`, 'info');
     } catch (err) {
-      if (watchId !== this.watchId || this.disposed) return;
+      if (watchId !== this.#watchId || this.#disposed) return;
       this.shell.showStatus(errorMessage(err), 'error');
-      await this.refreshStudioState();
+      await this.#refreshStudioState();
     }
   }
 
-  private async handleStopWatch(): Promise<void> {
-    if (!this.client || !this.watchLive || !this.watchId || this.stoppingWatch) return;
-    const watchId = this.watchId;
-    this.stoppingWatch = true;
-    const recording = this.finishMic(false);
-    this.syncChrome();
+  async #handleStopWatch(): Promise<void> {
+    if (!this.#client || !this.#watchLive || !this.#watchId || this.#stoppingWatch) return;
+    const watchId = this.#watchId;
+    this.#stoppingWatch = true;
+    const recording = this.#finishMic(false);
+    this.#syncChrome();
     try {
-      await this.watchDelivery;
-      if (this.watchId !== watchId || this.disposed) return;
-      const res = await this.client.stopWatch(watchId).catch(err => {
-        if (watchId !== this.watchId || !this.client || this.disposed) throw err;
-        return this.client.stopWatch(watchId);
+      await this.#watchDelivery;
+      if (this.#watchId !== watchId || this.#disposed) return;
+      const res = await this.#client.stopWatch(watchId).catch(err => {
+        if (watchId !== this.#watchId || !this.#client || this.#disposed) throw err;
+        return this.#client.stopWatch(watchId);
       });
-      if (this.watchId !== watchId || this.disposed) return;
-      this.watchLive = false;
-      this.syncChrome();
+      if (this.#watchId !== watchId || this.#disposed) return;
+      this.#watchLive = false;
+      this.#syncChrome();
       this.shell.setWatchAvailable(true);
       const anomalies = Array.isArray(res['anomalies']) ? res['anomalies'] : [];
       if (anomalies.length > 0) {
         for (const a of anomalies) {
           const ar = asRec(a);
-          this.watchSeq += 1;
-          this.watchEvents = [
-            ...this.watchEvents,
+          this.#watchSeq += 1;
+          this.#watchEvents = [
+            ...this.#watchEvents,
             {
-              seq: this.watchSeq,
+              seq: this.#watchSeq,
               kind: pickStr(ar, 'kind') || 'Anomaly',
               summary: pickStr(ar, 'summary', 'description') || 'Detected causal anomaly',
               anomaly: true,
@@ -1843,149 +1843,149 @@ export class StudioAppController {
             },
           ];
         }
-        this.shell.renderWatchEvents(this.watchEvents);
+        this.shell.renderWatchEvents(this.#watchEvents);
       }
       this.shell.showStatus('Watch stopped. Select the attachment in Explain to include this session.', 'info');
-      if (recording) await this.handleTranscribeVoiceFile(recording);
+      if (recording) await this.#handleTranscribeVoiceFile(recording);
     } catch (err) {
-      if (watchId === this.watchId && !this.disposed) {
+      if (watchId === this.#watchId && !this.#disposed) {
         this.shell.showStatus(`Watch stop unconfirmed. Retry Stop. ${errorMessage(err)}`, 'error');
       }
     } finally {
-      if (watchId === this.watchId) this.stoppingWatch = false;
+      if (watchId === this.#watchId) this.#stoppingWatch = false;
     }
   }
 
-  private async handlePanicDiscard(): Promise<void> {
-    const id = this.pendingDiscard || this.watchId;
+  async #handlePanicDiscard(): Promise<void> {
+    const id = this.#pendingDiscard || this.#watchId;
     this.shell.clearPrivateInputs();
-    if (!id) return this.handleDisconnectSurface();
-    this.pendingDiscard = id;
-    this.discardLocalCapture();
-    await this.confirmDiscard();
+    if (!id) return this.#handleDisconnectSurface();
+    this.#pendingDiscard = id;
+    this.#discardLocalCapture();
+    await this.#confirmDiscard();
   }
 
-  private async confirmDiscard(): Promise<void> {
-    const watchId = this.pendingDiscard;
-    if (!watchId || !this.transport || !this.sessionToken) return;
-    this.discardRetryAt = Date.now() + 4_000;
+  async #confirmDiscard(): Promise<void> {
+    const watchId = this.#pendingDiscard;
+    if (!watchId || !this.#transport || !this.#sessionToken) return;
+    this.#discardRetryAt = Date.now() + 4_000;
     try {
-      const res = await this.transport.requestJson('/api/watch/panic-discard', { watchId }, {
-        token: this.sessionToken, timeoutMs: 3_000,
+      const res = await this.#transport.requestJson('/api/watch/panic-discard', { watchId }, {
+        token: this.#sessionToken, timeoutMs: 3_000,
       });
-      if (this.disposed || this.pendingDiscard !== watchId) return;
-      if (res.status === 401) return this.clearScope();
+      if (this.#disposed || this.#pendingDiscard !== watchId) return;
+      if (res.status === 401) return this.#clearScope();
       if (!res.ok || asRec(res.data)['discarded'] !== true) throw new Error();
-      this.pendingDiscard = '';
+      this.#pendingDiscard = '';
       this.shell.showStatus('Watch stopped and current capture discarded.', 'warn');
-      await this.refreshSessions();
+      await this.#refreshSessions();
     } catch {
-      if (!this.disposed && this.pendingDiscard === watchId) {
+      if (!this.#disposed && this.#pendingDiscard === watchId) {
         this.shell.showStatus('Local collection stopped. Retrying discard until the bridge confirms.', 'warn');
       }
     }
   }
 
-  private async handleSwitchProfile(workspacePath: string, name?: string): Promise<void> {
-    if (!this.client) return;
+  async #handleSwitchProfile(workspacePath: string, name?: string): Promise<void> {
+    if (!this.#client) return;
     try {
-      await this.client.switchStudioProfile({
+      await this.#client.switchStudioProfile({
         workspacePath,
         ...(name ? { name } : {}),
       });
       // Discard all old UI, form and worker state, including late completions.
-      this.clearScope();
+      this.#clearScope();
       this.dispose();
       this.shell.showStatus('Workspace changed. Reconnect to unlock it.', 'info');
-      this.doc.defaultView?.location.reload();
+      this.#doc.defaultView?.location.reload();
     } catch (err) {
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleConnectSurface(input: StudioSurfaceConnectInput): Promise<void> {
-    if (!this.client) return;
+  async #handleConnectSurface(input: StudioSurfaceConnectInput): Promise<void> {
+    if (!this.#client) return;
     try {
-      if (this.pendingDiscard) return;
+      if (this.#pendingDiscard) return;
       const req = buildSurfaceConnectRequest(input);
-      this.disconnectPending = false;
-      this.stopSurfacePolling();
-      const capture = ++this.captureEpoch;
+      this.#disconnectPending = false;
+      this.#stopSurfacePolling();
+      const capture = ++this.#captureEpoch;
       this.shell.setSurfaceFrameUrl(null);
       this.shell.setCapturedRegionAttachment(null);
-      this.lastFrameTsMs = 0;
-      const res = await this.client.connectSurface(req);
+      this.#lastFrameTsMs = 0;
+      const res = await this.#client.connectSurface(req);
       const statusStr = pickStr(res, 'status').toLowerCase();
-      if (this.disposed || capture !== this.captureEpoch) return;
-      this.surfaceConnected = statusStr === 'connecting' || statusStr === 'live' || res['connected'] === true;
-      this.surfaceOwner = this.surfaceConnected;
-      this.surfaceKind = input.kind;
-      this.surfaceLabel = pickStr(res, 'label') || input.target || input.kind;
-      this.surfaceConsecutiveErrors = 0;
-      this.surfacePausedReason =
-        !this.surfaceConnected
+      if (this.#disposed || capture !== this.#captureEpoch) return;
+      this.#surfaceConnected = statusStr === 'connecting' || statusStr === 'live' || res['connected'] === true;
+      this.#surfaceOwner = this.#surfaceConnected;
+      this.#surfaceKind = input.kind;
+      this.#surfaceLabel = pickStr(res, 'label') || input.target || input.kind;
+      this.#surfaceConsecutiveErrors = 0;
+      this.#surfacePausedReason =
+        !this.#surfaceConnected
           ? pickStr(res, 'error', 'reason', 'warning') || statusStr
           : '';
       const ft = asRec(res['frameTelemetry'] ?? res['frame_telemetry']);
-      this.surfaceSeq = pickNum(ft, 0, 'seq');
-      this.surfaceWidth = pickNum(ft, 0, 'width');
-      this.surfaceHeight = pickNum(ft, 0, 'height');
-      this.surfaceDropped = pickNum(ft, 0, 'framesDropped', 'frames_dropped', 'dropped_frames');
+      this.#surfaceSeq = pickNum(ft, 0, 'seq');
+      this.#surfaceWidth = pickNum(ft, 0, 'width');
+      this.#surfaceHeight = pickNum(ft, 0, 'height');
+      this.#surfaceDropped = pickNum(ft, 0, 'framesDropped', 'frames_dropped', 'dropped_frames');
       const fpsX10 = pickNum(ft, 0, 'fpsX10', 'fps_x10');
-      this.surfaceFps = fpsX10 / 10;
-      this.syncSurfaceUi();
-      if (this.surfaceConnected && !this.surfacePausedReason) {
-        this.surfacePausedReason = 'waiting for first frame';
-        this.syncSurfaceUi();
-        this.startSurfacePolling();
-        this.shell.showStatus(`Waiting for ${input.kind} frames (${this.surfaceLabel}).`, 'info');
+      this.#surfaceFps = fpsX10 / 10;
+      this.#syncSurfaceUi();
+      if (this.#surfaceConnected && !this.#surfacePausedReason) {
+        this.#surfacePausedReason = 'waiting for first frame';
+        this.#syncSurfaceUi();
+        this.#startSurfacePolling();
+        this.shell.showStatus(`Waiting for ${input.kind} frames (${this.#surfaceLabel}).`, 'info');
       } else {
-        this.stopSurfacePolling();
+        this.#stopSurfacePolling();
         this.shell.showStatus(
-          `Surface ${input.kind} (${this.surfaceLabel}): ${this.surfacePausedReason || 'not live'}.`,
+          `Surface ${input.kind} (${this.#surfaceLabel}): ${this.#surfacePausedReason || 'not live'}.`,
           'warn'
         );
       }
     } catch (err) {
       // A rejected replacement can leave the previous helper running.
-      if (!this.disposed && this.sessionToken) await this.refreshStudioState();
+      if (!this.#disposed && this.#sessionToken) await this.#refreshStudioState();
       this.shell.showStatus(errorMessage(err), 'error');
     }
   }
 
-  private async handleDisconnectSurface(): Promise<void> {
-    const capture = ++this.captureEpoch;
-    this.disconnectPending = true;
-    this.stopSurfacePolling();
+  async #handleDisconnectSurface(): Promise<void> {
+    const capture = ++this.#captureEpoch;
+    this.#disconnectPending = true;
+    this.#stopSurfacePolling();
     this.shell.setCapturedRegionAttachment(null);
     this.shell.setSurfaceFrameUrl(null);
-    this.surfacePausedReason = 'waiting for disconnect acknowledgement';
-    this.syncSurfaceUi();
+    this.#surfacePausedReason = 'waiting for disconnect acknowledgement';
+    this.#syncSurfaceUi();
     try {
-      const result = await this.client?.disconnectSurface();
-      if (capture !== this.captureEpoch || this.disposed) return;
+      const result = await this.#client?.disconnectSurface();
+      if (capture !== this.#captureEpoch || this.#disposed) return;
       if (!result || result['connected'] !== false) throw new Error('No disconnect acknowledgement.');
-      this.surfaceConnected = this.surfaceOwner = this.disconnectPending = false;
-      this.surfacePausedReason = '';
-      this.surfaceConsecutiveErrors = 0;
-      this.surfaceWidth = this.surfaceHeight = this.surfaceSeq = this.surfaceFps = 0;
-      this.syncSurfaceUi();
+      this.#surfaceConnected = this.#surfaceOwner = this.#disconnectPending = false;
+      this.#surfacePausedReason = '';
+      this.#surfaceConsecutiveErrors = 0;
+      this.#surfaceWidth = this.#surfaceHeight = this.#surfaceSeq = this.#surfaceFps = 0;
+      this.#syncSurfaceUi();
       this.shell.showStatus('Disconnected target surface.', 'info');
     } catch (err) {
-      if (capture !== this.captureEpoch || this.disposed || !this.disconnectPending) return;
-      this.surfacePausedReason = 'disconnect unconfirmed, retry Disconnect';
-      this.syncSurfaceUi();
-      this.shell.showStatus(this.surfacePausedReason + '. ' + errorMessage(err), 'warn');
+      if (capture !== this.#captureEpoch || this.#disposed || !this.#disconnectPending) return;
+      this.#surfacePausedReason = 'disconnect unconfirmed, retry Disconnect';
+      this.#syncSurfaceUi();
+      this.shell.showStatus(this.#surfacePausedReason + '. ' + errorMessage(err), 'warn');
     }
   }
 
-  private async handleCaptureRegion(region: {
+  async #handleCaptureRegion(region: {
     readonly x: number;
     readonly y: number;
     readonly w: number;
     readonly h: number;
   }): Promise<void> {
-    if (!this.client) {
+    if (!this.#client) {
       this.shell.showStatus(
         'Connect to a live surface before capturing a region.',
         'info'
@@ -1993,11 +1993,11 @@ export class StudioAppController {
       return;
     }
     try {
-      const epoch = this.scopeEpoch;
-      const capture = this.captureEpoch;
-      const res = await this.client.captureRegion(region);
-      if (capture !== this.captureEpoch) return;
-      if (this.disposed || epoch !== this.scopeEpoch) return;
+      const epoch = this.#scopeEpoch;
+      const capture = this.#captureEpoch;
+      const res = await this.#client.captureRegion(region);
+      if (capture !== this.#captureEpoch) return;
+      if (this.#disposed || epoch !== this.#scopeEpoch) return;
       this.shell.setCapturedRegionAttachment({
         mediaId: res.mediaId,
         width: res.width,
@@ -2014,152 +2014,152 @@ export class StudioAppController {
     }
   }
 
-  private startSurfacePolling(): void {
-    if (this.disposed || this.framePollTimer || this.disconnectPending || !this.surfaceOwner) return;
-    void this.pollSurfaceFrameOnce();
-    this.framePollTimer = setInterval(() => {
-      void this.pollSurfaceFrameOnce();
+  #startSurfacePolling(): void {
+    if (this.#disposed || this.#framePollTimer || this.#disconnectPending || !this.#surfaceOwner) return;
+    void this.#pollSurfaceFrameOnce();
+    this.#framePollTimer = setInterval(() => {
+      void this.#pollSurfaceFrameOnce();
     }, 250);
   }
 
-  private stopSurfacePolling(): void {
-    if (this.framePollTimer) {
-      clearInterval(this.framePollTimer);
-      this.framePollTimer = null;
+  #stopSurfacePolling(): void {
+    if (this.#framePollTimer) {
+      clearInterval(this.#framePollTimer);
+      this.#framePollTimer = null;
     }
-    this.frameFetchInFlight = false;
+    this.#frameFetchInFlight = false;
   }
 
-  private async pollSurfaceFrameOnce(): Promise<void> {
-    if (this.disposed || !this.client || !this.surfaceConnected || this.disconnectPending || this.frameFetchInFlight) return;
-    this.frameFetchInFlight = true;
+  async #pollSurfaceFrameOnce(): Promise<void> {
+    if (this.#disposed || !this.#client || !this.#surfaceConnected || this.#disconnectPending || this.#frameFetchInFlight) return;
+    this.#frameFetchInFlight = true;
     try {
-      const capture = this.captureEpoch;
-      const frame = await this.client.fetchSurfaceFrame();
-      if (capture !== this.captureEpoch) return;
-      if (this.disposed || !this.surfaceConnected) return;
+      const capture = this.#captureEpoch;
+      const frame = await this.#client.fetchSurfaceFrame();
+      if (capture !== this.#captureEpoch) return;
+      if (this.#disposed || !this.#surfaceConnected) return;
       if (frame.status === 200) {
-        if (!this.lastFrameTsMs) this.shell.showStatus('Receiving live frames.', 'success');
-        this.surfaceConsecutiveErrors = 0;
-        this.surfacePausedReason = '';
+        if (!this.#lastFrameTsMs) this.shell.showStatus('Receiving live frames.', 'success');
+        this.#surfaceConsecutiveErrors = 0;
+        this.#surfacePausedReason = '';
         const now = Date.now();
-        if (this.lastFrameTsMs > 0 && frame.seq > this.surfaceSeq) {
-          const dt = Math.max(1, now - this.lastFrameTsMs);
-          this.surfaceFps = 1000 / dt;
+        if (this.#lastFrameTsMs > 0 && frame.seq > this.#surfaceSeq) {
+          const dt = Math.max(1, now - this.#lastFrameTsMs);
+          this.#surfaceFps = 1000 / dt;
         }
-        this.lastFrameTsMs = now;
-        this.surfaceSeq = frame.seq;
-        this.surfaceWidth = frame.width;
-        this.surfaceHeight = frame.height;
+        this.#lastFrameTsMs = now;
+        this.#surfaceSeq = frame.seq;
+        this.#surfaceWidth = frame.width;
+        this.#surfaceHeight = frame.height;
         if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
           const url = URL.createObjectURL(frame.blob);
           this.shell.setSurfaceFrameUrl(url);
         }
-        this.syncSurfaceUi();
+        this.#syncSurfaceUi();
       } else {
-        this.surfaceConsecutiveErrors = 0;
-        if (this.lastFrameTsMs > 0 && Date.now() - this.lastFrameTsMs > 2000) {
+        this.#surfaceConsecutiveErrors = 0;
+        if (this.#lastFrameTsMs > 0 && Date.now() - this.#lastFrameTsMs > 2000) {
           this.shell.setSurfaceFrameUrl(null);
-          this.surfacePausedReason = 'no recent frame';
-          this.surfaceFps = 0;
-          this.syncSurfaceUi();
+          this.#surfacePausedReason = 'no recent frame';
+          this.#surfaceFps = 0;
+          this.#syncSurfaceUi();
         }
       }
     } catch (err) {
       const msg = errorMessage(err);
       if (msg.includes('HTTP 401')) {
-        this.stopSurfacePolling();
-        this.clearScope();
-        this.surfacePausedReason = 'auth required';
-        this.surfaceFps = 0;
+        this.#stopSurfacePolling();
+        this.#clearScope();
+        this.#surfacePausedReason = 'auth required';
+        this.#surfaceFps = 0;
         this.shell.setAuthRequired(true);
-        this.syncTargetStatus('Auth Required');
-        this.syncSurfaceUi();
-        this.syncFreshness();
+        this.#syncTargetStatus('Auth Required');
+        this.#syncSurfaceUi();
+        this.#syncFreshness();
         return;
       }
-      this.surfaceConsecutiveErrors += 1;
-      if (this.surfaceConsecutiveErrors >= 3) {
-        this.stopSurfacePolling();
+      this.#surfaceConsecutiveErrors += 1;
+      if (this.#surfaceConsecutiveErrors >= 3) {
+        this.#stopSurfacePolling();
         this.shell.setSurfaceFrameUrl(null);
-        this.surfacePausedReason = 'stream paused — click Reconnect';
-        this.surfaceFps = 0;
-        this.syncSurfaceUi();
+        this.#surfacePausedReason = 'stream paused — click Reconnect';
+        this.#surfaceFps = 0;
+        this.#syncSurfaceUi();
         this.shell.showStatus(`Live surface frame poll paused: ${msg}`, 'warn');
       }
     } finally {
-      this.frameFetchInFlight = false;
+      this.#frameFetchInFlight = false;
     }
   }
 
-  private syncSurfaceUi(): void {
+  #syncSurfaceUi(): void {
     this.shell.updateSurfaceState({
-      connected: this.surfaceConnected,
-      kind: this.surfaceKind,
-      label: this.surfaceLabel,
-      width: this.surfaceWidth,
-      height: this.surfaceHeight,
-      seq: this.surfaceSeq,
-      fps: this.surfaceFps,
-      dropped: this.surfaceDropped,
-      ...(this.surfacePausedReason ? { pausedReason: this.surfacePausedReason } : {}),
+      connected: this.#surfaceConnected,
+      kind: this.#surfaceKind,
+      label: this.#surfaceLabel,
+      width: this.#surfaceWidth,
+      height: this.#surfaceHeight,
+      seq: this.#surfaceSeq,
+      fps: this.#surfaceFps,
+      dropped: this.#surfaceDropped,
+      ...(this.#surfacePausedReason ? { pausedReason: this.#surfacePausedReason } : {}),
     });
   }
 
-  private syncChrome(): void {
-    const mode = this.watchLive
-      ? this.micLive
+  #syncChrome(): void {
+    const mode = this.#watchLive
+      ? this.#micLive
         ? 'watch_speak'
         : 'watch'
-      : this.micLive
+      : this.#micLive
         ? 'speak'
         : 'idle';
-    const sim = (this.config?.mode ?? 'sim').toLowerCase() === 'sim';
+    const sim = (this.#config?.mode ?? 'sim').toLowerCase() === 'sim';
     this.shell.updateChrome({
       mode,
-      executionMode: this.mutationsEnabled ? 'worktree' : 'read_only',
-      targetLabel: this.profileName,
-      workspaceLabel: this.workspacePath,
-      micAvailable: this.micEnabledForSession,
-      micLive: this.micLive && !this.micMuted,
-      watchLive: this.watchLive,
+      executionMode: this.#mutationsEnabled ? 'worktree' : 'read_only',
+      targetLabel: this.#profileName,
+      workspaceLabel: this.#workspacePath,
+      micAvailable: this.#micEnabledForSession,
+      micLive: this.#micLive && !this.#micMuted,
+      watchLive: this.#watchLive,
       simulated: sim,
-      elapsedMs: this.watchLive ? Math.max(0, Date.now() - this.watchStartedAtMs) : 0,
+      elapsedMs: this.#watchLive ? Math.max(0, Date.now() - this.#watchStartedAtMs) : 0,
     });
   }
 
-  private syncTargetStatus(connectionLabel: string): void {
-    this.connectionLabel = connectionLabel;
-    const sim = (this.config?.mode ?? 'sim').toLowerCase() === 'sim';
+  #syncTargetStatus(connectionLabel: string): void {
+    this.#connectionLabel = connectionLabel;
+    const sim = (this.#config?.mode ?? 'sim').toLowerCase() === 'sim';
     const status: StudioTargetStatus = {
-      profileName: this.profileName,
-      workspacePath: this.workspacePath,
-      branch: this.gitBranch,
-      dirtyFiles: this.dirtyFiles,
+      profileName: this.#profileName,
+      workspacePath: this.#workspacePath,
+      branch: this.#gitBranch,
+      dirtyFiles: this.#dirtyFiles,
       modeLabel: sim ? 'SIM · WORKTREE' : 'LIVE · WORKTREE',
-      mutationsEnabled: this.mutationsEnabled,
-      connectionLabel: this.connectionLabel,
-      protocolVersion: this.config?.protocolVersion ?? PROTOCOL_VERSION,
-      watchLive: this.watchLive,
-      micLive: this.micLive && !this.micMuted,
-      sseConnected: this.sseConnected,
+      mutationsEnabled: this.#mutationsEnabled,
+      connectionLabel: this.#connectionLabel,
+      protocolVersion: this.#config?.protocolVersion ?? PROTOCOL_VERSION,
+      watchLive: this.#watchLive,
+      micLive: this.#micLive && !this.#micMuted,
+      sseConnected: this.#sseConnected,
     };
     this.shell.updateTargetStatus(status);
   }
 
-  private syncGuardrails(): void {
+  #syncGuardrails(): void {
     const view: StudioGuardrailsView = {
-      workspacePath: this.workspacePath,
-      profileName: this.profileName,
-      autoTestInWorktree: this.autoTestInWorktree,
-      isolatedWorktree: this.isolatedWorktree,
-      requireDiffApproval: this.requireDiffApproval,
-      requireSignedHead: this.requireSignedHead,
-      webauthnMode: this.webauthnMode,
-      allowMutations: this.mutationsEnabled,
-      ...(this.allowedExtensions.length > 0 ? { allowedExtensions: this.allowedExtensions } : {}),
-      enrolledKeys: this.enrolledKeys,
-      protocolVersion: this.config?.protocolVersion ?? PROTOCOL_VERSION,
+      workspacePath: this.#workspacePath,
+      profileName: this.#profileName,
+      autoTestInWorktree: this.#autoTestInWorktree,
+      isolatedWorktree: this.#isolatedWorktree,
+      requireDiffApproval: this.#requireDiffApproval,
+      requireSignedHead: this.#requireSignedHead,
+      webauthnMode: this.#webauthnMode,
+      allowMutations: this.#mutationsEnabled,
+      ...(this.#allowedExtensions.length > 0 ? { allowedExtensions: this.#allowedExtensions } : {}),
+      enrolledKeys: this.#enrolledKeys,
+      protocolVersion: this.#config?.protocolVersion ?? PROTOCOL_VERSION,
     };
     this.shell.updateGuardrails(view);
   }
