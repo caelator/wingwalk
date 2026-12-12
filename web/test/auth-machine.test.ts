@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   AuthGateMachine,
   JobsUnauthorized,
+  hmacSha256Hex,
+  sha256Hex,
   LoopbackHttpTransport,
   NativeMessagingTransport,
   WingwalkBridgeClient,
@@ -337,6 +339,31 @@ test('AuthGateMachine aborts immediately on expired challenge (HTTP 410)', async
     () => machine.callWithGateRetry('/api/deploy', { canonicalId: 'c1' }),
     /Challenge expired/
   );
+});
+
+test('extension handshake preserves Origin without disclosing the bearer or accepting a wrong-origin proof', async () => {
+  const token = 'temporary-session-token';
+  const extension = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+  const shell = 'http://localhost:55556';
+  for (const [origin, method] of [[extension, 'POST'], [shell, 'GET']] as const) {
+    let proofOrigin = origin;
+    const transport = new LoopbackHttpTransport('http://localhost:55555', async (url, init) => {
+      const query = new URL(String(url)).searchParams;
+      assert.equal(init?.method, method);
+      assert.equal(init?.redirect, 'error');
+      assert.equal(init?.body, undefined);
+      assert(!new Headers(init?.headers).has('authorization'));
+      assert(!String(url).includes(token));
+      assert.equal(query.get('sessionHint'), await sha256Hex(token));
+      assert.equal(query.get('site'), 'project');
+      const proof = await hmacSha256Hex(token, `wingwalk-server-proof:${query.get('nonce')}:${proofOrigin}`);
+      return Response.json({ protocolVersion: 2, protocol: 'wingwalk-bridge-v2', bridgeId: 'bridge', proof });
+    });
+    transport.setSessionScope(token, 'project');
+    assert.equal((await transport.verifyBridgeHandshake(token, origin)).bridgeId, 'bridge');
+    proofOrigin = origin === extension ? shell : extension;
+    await assert.rejects(transport.verifyBridgeHandshake(token, origin), /proof mismatch/);
+  }
 });
 
 test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary upload + 401 SSE abort', async () => {

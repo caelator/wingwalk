@@ -4,9 +4,11 @@
 
 use crate::error::{Result, StudioError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use wingwalk_core::config::{TargetKind, WingwalkConfig};
 use wingwalk_egui::{ExecutionMode, SafetyChromeState, WatchSensorState};
 use wingwalk_media::SurfaceTelemetry;
@@ -41,6 +43,17 @@ pub struct ProjectProfile {
 }
 
 impl ProjectProfile {
+    pub(crate) fn widget_origins(&self) -> Arc<BTreeSet<String>> {
+        Arc::new(
+            self.config
+                .sites
+                .iter()
+                .flat_map(|site| &site.origins)
+                .filter_map(|raw| wingwalk_protocol::validate_web_origin(raw).ok())
+                .collect(),
+        )
+    }
+
     /// Default site within each canonical project. Display names must never
     /// participate in credential or durable job identity.
     pub const LOCAL_SITE: &'static str = "default";
@@ -131,6 +144,7 @@ impl ProjectProfile {
 /// current Studio state in O(1) without ever calling `block_on` or contending on a `Mutex`.
 #[derive(Clone, Debug)]
 pub struct StudioSnapshot {
+    pub(crate) widget_origins: Arc<BTreeSet<String>>,
     pub active_profile_id: String,
     pub active_profile_name: String,
     pub active_tab: StudioTab,

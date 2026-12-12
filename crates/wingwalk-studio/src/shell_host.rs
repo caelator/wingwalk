@@ -17,6 +17,7 @@
 //! - Never loads or proxies untrusted third-party sites inside the privileged Studio shell;
 //!   external target web pages run out-of-process via `wingwalk-helper browser`.
 
+use crate::StudioSnapshot;
 use crate::error::{Result, StudioError};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -26,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 use wingwalk_bridge::http::{
     DEFAULT_WRITE_TIMEOUT, HttpRequestHead, PRE_AUTH_MAX_BODY_BYTES, linger_close_stream,
     read_bounded_body_with_timeout, read_request_head_with_timeout, validate_loopback_host_header,
@@ -39,9 +40,21 @@ use wingwalk_protocol::{PROTOCOL_HEADER, PROTOCOL_VERSION, validate_loopback_ori
 /// and shell hosts without a configured bridge origin.
 pub const STUDIO_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
-/// CSP header for `/widget-frame.html` and `/widget/*` (sandboxed cross-origin iframe target;
-/// allows framing by loopback host pages without inline scripts/styles).
+/// Only an approved embedding origin may frame a widget. Never expose the full
+/// project allowlist in a response or grant widget parents bridge API access.
 const WIDGET_FRAME_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+fn widget_csp(referer: Option<&str>, allowed: impl FnOnce(&str) -> bool) -> String {
+    // The host shim requests an origin-only Referer. It selects a candidate,
+    // while the browser enforces frame-ancestors on the actual parent chain.
+    let parent = referer
+        .and_then(|value| wingwalk_protocol::validate_web_origin(value).ok())
+        .filter(|origin| allowed(origin));
+    format!(
+        "{WIDGET_FRAME_CSP}; frame-ancestors {}",
+        parent.as_deref().unwrap_or("'none'")
+    )
+}
 
 const MAX_STATIC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SHELL_CONNECTIONS: usize = 128;
@@ -196,6 +209,7 @@ struct ShellState {
     widget_root: Option<PathBuf>,
     runtime_config: Option<StudioRuntimeConfig>,
     refresh: Option<RuntimeRefresh>,
+    snapshots: Option<watch::Receiver<StudioSnapshot>>,
     bridge_proxy_target: Option<(SocketAddr, String)>,
     shell_localhost_origin: String,
     studio_csp: String,
@@ -250,6 +264,18 @@ impl StudioShellHost {
         frame_slot: Arc<FrameSlot>,
         refresh: Option<RuntimeRefresh>,
     ) -> Result<Self> {
+        Self::start_with_project(listener, cfg, runtime_config, frame_slot, refresh, None).await
+    }
+
+    /// Read widget embedding policy from the active profile on every request.
+    pub async fn start_with_project(
+        listener: TcpListener,
+        cfg: StudioShellConfig,
+        runtime_config: Option<StudioRuntimeConfig>,
+        frame_slot: Arc<FrameSlot>,
+        refresh: Option<RuntimeRefresh>,
+        snapshots: Option<watch::Receiver<StudioSnapshot>>,
+    ) -> Result<Self> {
         let addr = listener.local_addr()?;
         if !addr.ip().is_loopback() {
             return Err(StudioError::Forbidden(format!(
@@ -289,6 +315,7 @@ impl StudioShellHost {
             widget_root: canon_widget,
             runtime_config,
             refresh,
+            snapshots,
             bridge_proxy_target,
             shell_localhost_origin,
             studio_csp,
@@ -568,6 +595,11 @@ async fn serve_asset_connection_with_timeout(
 
     // Sandboxed widget iframe route (`/widget-frame.html` and `/widget/*`).
     if path_only == "/widget-frame.html" || path_only.starts_with("/widget/") {
+        let csp = widget_csp(head.header("referer"), |origin| {
+            state.snapshots.as_ref().is_some_and(|rx| {
+                rx.has_changed().is_ok() && rx.borrow().widget_origins.contains(origin)
+            })
+        });
         let rel = if path_only == "/widget-frame.html" {
             "widget-frame.html".to_owned()
         } else {
@@ -584,17 +616,7 @@ async fn serve_asset_connection_with_timeout(
         if let Some(ref wr) = state.widget_root
             && let Some((mime, bytes)) = read_confined_asset_async(wr.clone(), rel.clone()).await
         {
-            return write_shell_response(
-                out,
-                200,
-                "OK",
-                mime,
-                &bytes,
-                is_head,
-                WIDGET_FRAME_CSP,
-                false,
-            )
-            .await;
+            return write_shell_response(out, 200, "OK", mime, &bytes, is_head, &csp, false).await;
         }
         if path_only == "/widget-frame.html" {
             return write_shell_response(
@@ -604,7 +626,7 @@ async fn serve_asset_connection_with_timeout(
                 "text/html; charset=utf-8",
                 FALLBACK_WIDGET_FRAME_HTML,
                 is_head,
-                WIDGET_FRAME_CSP,
+                &csp,
                 false,
             )
             .await;
@@ -616,7 +638,7 @@ async fn serve_asset_connection_with_timeout(
             "text/plain; charset=utf-8",
             b"Not Found",
             is_head,
-            WIDGET_FRAME_CSP,
+            &csp,
             false,
         )
         .await;
@@ -1133,6 +1155,26 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn widget_framing_is_scoped_to_a_single_validated_parent() {
+        let allowed = |origin: &str| origin == "http://localhost:4321";
+        assert!(
+            widget_csp(Some("http://localhost:4321/"), allowed)
+                .ends_with("frame-ancestors http://localhost:4321")
+        );
+        for value in [
+            None,
+            Some("http://localhost:4322/"),
+            Some("https://localhost:4321/"),
+        ] {
+            assert!(widget_csp(value, allowed).ends_with("frame-ancestors 'none'"));
+        }
+        assert!(
+            widget_csp(Some("https://example.org; frame-ancestors *"), |_| true)
+                .ends_with("frame-ancestors 'none'")
+        );
+    }
+
     #[tokio::test]
     async fn stalled_header_connection_returns_408_and_blocks_host_bypass_and_oversized_line() {
         let tmp = std::env::temp_dir().join(format!(
@@ -1147,6 +1189,7 @@ mod tests {
             widget_root: None,
             runtime_config: None,
             refresh: None,
+            snapshots: None,
             bridge_proxy_target: None,
             shell_localhost_origin: "http://localhost:1".into(),
             studio_csp: STUDIO_STRICT_CSP.to_owned(),

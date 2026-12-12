@@ -780,7 +780,8 @@ pub fn start_studio_stack(
                     allow_mutations: args.allow_mutations,
                     protocol_version: PROTOCOL_VERSION,
                 };
-                let shell = StudioShellHost::start_with_refresh(
+                let widget_snapshots = snapshots.clone();
+                let shell = StudioShellHost::start_with_project(
                     shell_listener,
                     StudioShellConfig {
                         bind_addr: shell_addr,
@@ -803,6 +804,7 @@ pub fn start_studio_stack(
                             cfg.enrollment_file = None;
                         }
                     })),
+                    Some(widget_snapshots),
                 )
                 .await?;
 

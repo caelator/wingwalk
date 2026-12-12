@@ -152,15 +152,19 @@ impl StudioCouncilEngine {
         req: ExplainRequest,
         ctrl: DeliberationControl,
     ) -> std::result::Result<DeliberationOutput, BridgeError> {
+        use wingwalk_council::CouncilError;
         match self {
-            Self::Sim(e) => e.explain(req, ctrl).await.map_err(|err| {
-                BridgeError::Internal(format!("council deliberation failed: {err}"))
-            }),
-            Self::Live(e) => e.explain(req, ctrl).await.map_err(|err| {
-                BridgeError::Internal(format!("council deliberation failed: {err}"))
-            }),
-            Self::LiveUnavailable(reason) => Err(BridgeError::ServiceUnavailable(reason.clone())),
+            Self::Sim(e) => e.explain(req, ctrl).await,
+            Self::Live(e) => e.explain(req, ctrl).await,
+            Self::LiveUnavailable(reason) => {
+                return Err(BridgeError::ServiceUnavailable(reason.clone()));
+            }
         }
+        .map_err(|err| match err {
+            CouncilError::PolicyViolation(_) => BridgeError::Forbidden(err.to_string()),
+            CouncilError::NoAvailableSeats => BridgeError::ServiceUnavailable(err.to_string()),
+            _ => BridgeError::Internal(format!("council deliberation failed: {err}")),
+        })
     }
 }
 
@@ -334,6 +338,7 @@ fn collect_initial_allowed_workspaces(profile: &ProjectProfile) -> Vec<PathBuf> 
 /// live [`WatchCausalGraph`], zero-copy [`FrameSlot`], out-of-process [`SupervisedChild`]
 /// helper browser, and optional [`SshMuxTransport`].
 pub struct StudioActor {
+    widget_origins: Arc<std::collections::BTreeSet<String>>,
     profile: ProjectProfile,
     allowed_workspaces: Vec<PathBuf>,
     workspace: WorkspaceActor,
@@ -411,6 +416,7 @@ impl StudioActor {
         let detected_clis = detect_installed_clis();
 
         Ok(Self {
+            widget_origins: initial_profile.widget_origins(),
             profile: initial_profile,
             allowed_workspaces,
             workspace,
@@ -542,6 +548,7 @@ impl StudioActor {
     #[must_use]
     pub fn snapshot(&self) -> StudioSnapshot {
         StudioSnapshot {
+            widget_origins: self.widget_origins.clone(),
             active_profile_id: self.profile.id.clone(),
             active_profile_name: self.profile.name.clone(),
             active_tab: self.active_tab,
@@ -709,6 +716,7 @@ impl StudioActor {
         self.allow_workspace(&next.workspace_root);
         self.verifying.clear();
         self.job_dir = job_dir;
+        self.widget_origins = next.widget_origins();
         self.profile = next;
         self.workspace = next_workspace;
         self.safety = next_safety;

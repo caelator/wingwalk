@@ -120,6 +120,7 @@ export function defineSandboxedWidgetElement(defaultBridgeOriginRaw?: string): v
       this.activeBridgeOrigin = resolvedOrigin;
       if (!this.iframe) {
         const iframe = document.createElement('iframe');
+        iframe.referrerPolicy = 'origin';
         iframe.src = `${resolvedOrigin}/widget-frame.html#${encodeURIComponent(location.origin)}`;
         iframe.addEventListener('load', () => iframe.contentWindow?.postMessage({
           channel: 'wingwalk-widget-v2', type: 'PAGE_CONTEXT', url: location.origin,

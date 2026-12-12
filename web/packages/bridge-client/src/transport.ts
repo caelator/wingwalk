@@ -371,7 +371,10 @@ export class LoopbackHttpTransport implements BridgeTransport {
     const res = await this.fetchImpl(
       `${this.baseUrl}/api/handshake?nonce=${nonce}${site ? `&sessionHint=${sessionHint}&site=${encodeURIComponent(site)}` : ''}`,
       {
-        method: 'GET', redirect: 'error', signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+        // Chromium omits Origin on host-permitted extension GETs. The
+        // session proof must be bound to the actual calling extension.
+        method: site && clientOrigin.startsWith('chrome-extension://') ? 'POST' : 'GET',
+        redirect: 'error', signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
         headers: { [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
       }
     );

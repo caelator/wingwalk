@@ -1452,9 +1452,18 @@ async fn dispatch_api(
         // Unauthenticated / Pre-Auth Routes (STRICT 16 KiB body cap!)
         // ------------------------------------------------------------------
         "/api/handshake" => {
-            if head.method != "GET" {
+            // Chromium can omit Origin on host-permitted extension GETs. Accept
+            // a bodyless POST only for an allowlisted extension's scoped proof.
+            // The CORS check above and the session match below remain mandatory.
+            let caller_origin = effective_caller_origin(rt, head);
+            let extension_proof = head.method == "POST"
+                && caller_origin.starts_with("chrome-extension://")
+                && head.content_length == 0
+                && head.query.contains_key("sessionHint")
+                && head.query.contains_key("site");
+            if head.method != "GET" && !extension_proof {
                 return Err(BridgeError::MethodNotAllowed(
-                    "/api/handshake requires GET".into(),
+                    "/api/handshake requires GET or a scoped extension POST".into(),
                 ));
             }
             let nonce = head
@@ -1473,7 +1482,6 @@ async fn dispatch_api(
                         "nonce query parameter must be 16..128 characters in [A-Za-z0-9_-]".into(),
                     )
                 })?;
-            let caller_origin = effective_caller_origin(rt, head);
             let site = head
                 .query
                 .get("site")
@@ -3547,6 +3555,7 @@ mod batch1_regression_tests {
         let cfg_boot = BridgeServerConfig {
             bridge_token: SecretBytes::new(token.as_bytes().to_vec()),
             auth_origin: Some("http://localhost:55555".into()),
+            extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
             enroll_bootstrap_token: Some("boot-secret-xyz".into()),
             max_preauth_concurrency: 1,
             max_api_concurrency: 4,
@@ -3721,6 +3730,32 @@ mod batch1_regression_tests {
         )
         .await;
         assert_eq!(st_dig, 400);
+
+        // A scoped extension POST must reach session verification. It must
+        // never fall back to static bridge proof, even when GatesOnly is set.
+        let extension = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let hint = "0".repeat(64);
+        let scope = format!("&site=auth-site&sessionHint={hint}");
+        for (origin, query, body, expected) in [
+            (extension, scope.as_str(), "", 401),
+            (extension, "", "", 405),
+            (extension, scope.as_str(), "{}", 405),
+            ("http://localhost:55555", scope.as_str(), "", 405),
+            (
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                scope.as_str(),
+                "",
+                403,
+            ),
+        ] {
+            let req = format!(
+                "POST /api/handshake?nonce=0123456789abcdef{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (status, reply) = simple_raw_http(srv.addr(), req.as_bytes()).await;
+            assert_eq!(status, expected, "{reply}");
+            assert!(reply.get("proof").is_none());
+        }
 
         // 5. HTTP parser hardening: obs-ws before `:`, `+5` Content-Length, duplicate Origin, `:` in nonce, `..` in /api/session?id=.
         for bad_req in [
