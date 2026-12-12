@@ -11,6 +11,8 @@ OPTIONS:
   --install-nmh <extension-id>  Install Chrome/Chromium/Brave/Arc Native Messaging Host
                                 manifest (com.walkthewing.wingwalk.json) pinned to the
                                 given 32-char Chrome extension ID (a-p).
+  --local-output <dir>          Stage an ad hoc test app in an empty directory.
+                                No installation, keychain lookup or submission.
   --distribution-output <dir>   Build a Developer ID candidate in an empty directory.
                                 No installation or notarization submission.
   --verify-distribution <app>   Verify signatures, hardened runtime, stapling and Gatekeeper.
@@ -25,13 +27,20 @@ EOF
 }
 
 NMH_EXTENSION_ID=""
-DISTRIBUTION_DIR=""
+OUTPUT_DIR=""
+PUBLIC_BUILD=false
 VERIFY_DIST=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --distribution-output|--verify-distribution)
+        --local-output|--distribution-output|--verify-distribution)
             [[ $# -ge 2 && -n "$2" ]] || { echo "error: $1 requires a path." >&2; exit 2; }
-            if [[ "$1" == --distribution-output ]]; then DISTRIBUTION_DIR="$2"; else VERIFY_DIST="$2"; fi
+            [[ -z "$OUTPUT_DIR$VERIFY_DIST" ]] || { echo "error: conflicting output or verification modes." >&2; exit 2; }
+            if [[ "$1" == --verify-distribution ]]; then
+                VERIFY_DIST="$2"
+            else
+                OUTPUT_DIR="$2"
+                if [[ "$1" == --distribution-output ]]; then PUBLIC_BUILD=true; fi
+            fi
             shift 2
             ;;
         --install-nmh)
@@ -78,17 +87,28 @@ verify_public_signatures() {
     done
 }
 
+verify_contents() {
+    node "$ROOT_DIR/scripts/check-macos-paths.mjs" "$1"
+    node "$ROOT_DIR/scripts/macos-notices.mjs" --check "$1/Contents/Resources/Notices"
+}
+
+if [[ -n "$NMH_EXTENSION_ID" && -n "$OUTPUT_DIR$VERIFY_DIST" ]]; then
+    echo "error: package and verification modes cannot install a native host." >&2
+    exit 2
+fi
 if [[ -n "$VERIFY_DIST" ]]; then
-    [[ -z "$NMH_EXTENSION_ID$DISTRIBUTION_DIR" ]] || { echo "error: verification cannot install or build." >&2; exit 2; }
     verify_public_signatures "$VERIFY_DIST"
+    verify_contents "$VERIFY_DIST"
     xcrun stapler validate "$VERIFY_DIST"
     spctl --assess --type execute --verbose=4 "$VERIFY_DIST"
     exit 0
 fi
-if [[ -n "$DISTRIBUTION_DIR" ]]; then
-    [[ -z "$NMH_EXTENSION_ID" && "${WINGWALK_CODESIGN_IDENTITY:-}" == "Developer ID Application: "* ]] ||
-        { echo "error: distribution requires an explicit Developer ID Application identity and no --install-nmh." >&2; exit 2; }
-    APP_BASE_DIR="$DISTRIBUTION_DIR"
+if [[ "$PUBLIC_BUILD" == true && "${WINGWALK_CODESIGN_IDENTITY:-}" != "Developer ID Application: "* ]]; then
+    echo "error: distribution requires an explicit Developer ID Application identity." >&2
+    exit 2
+fi
+if [[ -n "$OUTPUT_DIR" ]]; then
+    APP_BASE_DIR="$OUTPUT_DIR"
 fi
 mkdir -p "$APP_BASE_DIR"
 APP_BASE_DIR="$(cd "$APP_BASE_DIR" && pwd -P)"
@@ -100,10 +120,10 @@ if [[ ! -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] || ! command -v s
     exit 1
 fi
 
-if [[ -z "$DISTRIBUTION_DIR" ]]; then
+if [[ -z "$OUTPUT_DIR" ]]; then
     swift scripts/macos-install.swift --recover "$APP_BASE_DIR"
 elif [[ -n "$(find "$APP_BASE_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-    echo "error: distribution output directory must be empty." >&2
+    echo "error: package output directory must be empty." >&2
     exit 1
 fi
 
@@ -129,8 +149,9 @@ done
 (cd web && npm run build)
 node scripts/check-macos-assets.mjs web/dist "$APP_VERSION" > "$TMP_DIR/assets.json"
 
-echo "Building release Wingwalk binaries (wingwalk-app, wingwalk, wingwalk-nmh)..."
-CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --locked --release -p wingwalk-app -p wingwalk-cli -p wingwalk-nmh --bins
+echo "Building release Wingwalk binaries and Swift helper..."
+export CARGO_TARGET_DIR="${TARGET_DIR}"
+scripts/build-macos-binaries.sh
 
 ICON_SRC="${ROOT_DIR}/web/dist/extension/icons/icon-128.png"
 command -v sips >/dev/null && command -v iconutil >/dev/null ||
@@ -175,12 +196,7 @@ cp "${TARGET_DIR}/release/wingwalk-nmh" "${NMH_DST}"
 chmod 755 "${NMH_DST}"
 
 HELPER_DST="${STAGE_APP}/Contents/MacOS/wingwalk-helper"
-echo "Building native SwiftPM WingwalkHelper (Menu Bar, SCStream, WKWebView, VideoToolbox, On-Device STT, Process-Group)..."
-swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper"
-HELPER_BIN="${ROOT_DIR}/swift/WingwalkHelper/.build/release/wingwalk-helper"
-if [[ ! -f "${HELPER_BIN}" ]]; then
-    HELPER_BIN="$(swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper" --show-bin-path)/wingwalk-helper"
-fi
+HELPER_BIN="$(swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper" --show-bin-path)/wingwalk-helper"
 if [[ ! -f "${HELPER_BIN}" ]]; then
     echo "error: built wingwalk-helper binary not found after swift build." >&2
     exit 1
@@ -198,6 +214,7 @@ cp -R "${ROOT_DIR}/web/dist/widget" "${STAGE_APP}/Contents/Resources/widget"
 
 node scripts/check-macos-assets.mjs "$STAGE_APP/Contents/Resources" "$APP_VERSION" > "$STAGE_APP/Contents/Resources/web-assets.json"
 cmp "$TMP_DIR/assets.json" "$STAGE_APP/Contents/Resources/web-assets.json"
+node scripts/macos-notices.mjs "$STAGE_APP/Contents/Resources/Notices"
 
 printf 'APPL????' > "${STAGE_APP}/Contents/PkgInfo"
 
@@ -225,7 +242,7 @@ cat > "${STAGE_APP}/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSAccessibilityUsageDescription</key>
@@ -249,7 +266,9 @@ plutil -lint "${STAGE_APP}/Contents/Info.plist"
 
 # Resolve code-signing identity: explicit env -> "Wingwalk Local Dev" -> ad-hoc fallback with warning.
 SIGN_IDENTITY=""
-if [[ -n "${WINGWALK_CODESIGN_IDENTITY:-}" ]]; then
+if [[ -n "$OUTPUT_DIR" && "$PUBLIC_BUILD" == false ]]; then
+    SIGN_IDENTITY="-"
+elif [[ -n "${WINGWALK_CODESIGN_IDENTITY:-}" ]]; then
     SIGN_IDENTITY="${WINGWALK_CODESIGN_IDENTITY}"
 elif command -v security >/dev/null 2>&1 \
     && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"Wingwalk Local Dev"'; then
@@ -275,8 +294,9 @@ cat > "${ENTITLEMENTS_PLIST}" <<'ENTITLEMENTS'
 ENTITLEMENTS
 
 SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-if [[ -n "$DISTRIBUTION_DIR" ]]; then
-    SIGN_ARGS+=(--options runtime --timestamp)
+if [[ -n "$OUTPUT_DIR" ]]; then
+    SIGN_ARGS+=(--options runtime)
+    if [[ "$PUBLIC_BUILD" == true ]]; then SIGN_ARGS+=(--timestamp); fi
 fi
 echo "Inside-out code signing with identity '${SIGN_IDENTITY}'..."
 codesign "${SIGN_ARGS[@]}" --entitlements "${ENTITLEMENTS_PLIST}" "${HELPER_DST}"
@@ -290,12 +310,17 @@ codesign --verify --strict "${NMH_DST}"
 codesign --verify --strict "${CLI_DST}"
 codesign --verify --strict "${STAGE_APP}/Contents/MacOS/Wingwalk"
 codesign --verify --strict "${STAGE_APP}"
+verify_contents "$STAGE_APP"
 
-if [[ -n "$DISTRIBUTION_DIR" ]]; then
-    verify_public_signatures "$STAGE_APP"
+if [[ -n "$OUTPUT_DIR" ]]; then
+    if [[ "$PUBLIC_BUILD" == true ]]; then verify_public_signatures "$STAGE_APP"; fi
     [[ ! -e "$APP_BUNDLE" ]] || { echo "error: distribution path already exists." >&2; exit 1; }
     mv "$STAGE_APP" "$APP_BUNDLE"
-    echo "Signed candidate at $APP_BUNDLE. Notarization, stapling, Gatekeeper and clean-machine launch remain outstanding."
+    if [[ "$PUBLIC_BUILD" == true ]]; then
+        echo "Signed candidate at $APP_BUNDLE. Notarization, stapling, Gatekeeper and clean-machine launch remain outstanding."
+    else
+        echo "Ad hoc test build at $APP_BUNDLE. Do not distribute."
+    fi
     exit 0
 fi
 

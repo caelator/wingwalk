@@ -177,6 +177,8 @@ Startup and `wingwalk clean --workspace "$PROJECT"` reclaim recognized abandoned
 - macOS screen, browser and on-device speech require the built `wingwalk-helper` and the corresponding OS permissions. Use the packaged helper or set `WINGWALK_HELPER_BIN` to its trusted absolute path. Capture requires a current frame. Watch narration uses the microphone only after permission is granted. Review and explicitly attach the timeline to a diagnosis.
 - SSH screen capture requires an exact host, user and port match in a configured SSH site, a known host key, noninteractive authentication and `wingwalk-helper stream` available on the remote Mac. The feed is read-only. Device video requires an exact configured `frame_url` serving a supported fragmented MP4 stream. A static JPEG endpoint is insufficient.
 - For the extension, allowlist its ID in `[bridge].extension_ids` and the exact target origins in `[[sites]].origins`. Install matching native host manifests with `wingwalk nmh-install --extension-id <id> --binary <absolute-path-to-wingwalk-nmh>`. The host discovers the current ephemeral listener through the private launch descriptor. Extension Watch collects DOM events. Studio handles microphone recording.
+- Update the extension and Studio together. Chrome uses a bodyless POST for the extension's scoped handshake so Studio can verify its origin. Other clients continue to use GET.
+- To embed the widget, add the exact parent origin, including any non-default port, to the active project's `[[sites]].origins`. The bundled iframe requests an origin-only referrer. Studio denies embedding when that referrer is missing or unlisted. This setting does not grant API access.
 
 Preview migrations with `wingwalk migrate --dry-run` or `wingwalk migrate --workspace "$PROJECT" --dry-run`. For directory migration, resolve any reported invalid profile before retrying. Migration backups are kept in the config directory.
 
@@ -226,7 +228,13 @@ All verification runs locally via [`scripts/verify-local.sh`](scripts/verify-loc
 ./scripts/install-macos-app.sh --install-nmh <32-char-extension-id>
 ```
 
-Tier D checks the working tree with `wingwalk security audit`. A dirty tree blocks release even if content findings are zero. Include new sources, bundled asset inputs, rules and fixture hashes in the reviewed change. The normal installer is for local use. To prepare a public candidate, set `WINGWALK_CODESIGN_IDENTITY` to a Developer ID Application identity and use `--distribution-output <empty-directory>`. The distributor must separately notarize, staple and test a clean-machine launch. Use `--verify-distribution <Wingwalk.app>` to check the signed, stapled candidate locally.
+Tier D checks the working tree with `wingwalk security audit`. A dirty tree blocks release even if content findings are zero. Include new sources, bundled asset inputs, rules and fixture hashes in the reviewed change.
+
+On macOS, Tier D builds an ad hoc test app with the hardened runtime in a disposable directory. Set `WINGWALK_LOCAL_OUTPUT` to an empty directory outside the checkout to retain that app. For a packaging check alone, use `./scripts/install-macos-app.sh --local-output <empty-directory>`. Both modes leave installed apps, CLI tools and browser manifests untouched. Keep these test builds private.
+
+The installer remaps Rust and Swift paths, scans the signed package for local build paths and checks the [license inventory](scripts/notices/README.md) under `Contents/Resources/Notices`. To exercise an upgrade and rollback, run `node scripts/test-macos-upgrade.mjs previous.zip candidate.zip` with two trusted, checksum-verified archives containing `Wingwalk.app`. The test uses synthetic credentials and data in temporary directories. It tests the previous binary with its matching data snapshot.
+
+Public distribution remains a separate step. Set `WINGWALK_CODESIGN_IDENTITY` to a Developer ID Application identity and use `--distribution-output <empty-directory>`. Notarize and staple the candidate, package it, unpack the final ZIP and run `--verify-distribution <Wingwalk.app>` from the same revision and toolchain. Verify the download, first launch, permissions, upgrade and rollback on a clean Mac before release.
 
 ## License
 

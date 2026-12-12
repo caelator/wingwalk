@@ -40,6 +40,7 @@ Options:
 Environment:
   CARGO_TARGET_DIR       Shared Cargo build cache (default: <repo>/target)
   RUSTC_WRAPPER          Compiler cache wrapper (auto-uses sccache if installed)
+  WINGWALK_LOCAL_OUTPUT  Empty directory to retain the Tier D macOS test app (optional)
 EOF
 }
 
@@ -143,16 +144,37 @@ run_swift_tests() {
     fi
 }
 
-run_swift_release_build() {
-    if [[ "$(uname -s)" != "Darwin" ]]; then
-        return 0
+run_macos_package() (
+    local scratch dest bundle notices
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/ww-package.XXXXXX")"
+    trap 'rm -rf "$scratch"' EXIT
+    dest="${WINGWALK_LOCAL_OUTPUT:-$scratch/package}"
+    bundle="$dest/Wingwalk.app"
+    notices="$bundle/Contents/Resources/Notices"
+    node scripts/check-macos-assets.mjs web/dist "$(node -p "require('./web/package.json').version")" > "$scratch/assets.json"
+    scripts/install-macos-app.sh --local-output "$dest"
+    cmp "$scratch/assets.json" "$bundle/Contents/Resources/web-assets.json"
+
+    # Exercise the rejection paths without modifying the signed app.
+    printf '\0%s\0' "$ROOT_DIR/crates/example.rs" > "$scratch/leak"
+    if node scripts/check-macos-paths.mjs "$scratch/leak" > "$scratch/path.log" 2>&1; then
+        echo "FAIL: embedded local source path accepted" >&2
+        return 1
     fi
-    if [[ ! -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] || ! command -v swift >/dev/null 2>&1; then
-        echo "FAIL: swift toolchain is required on macOS for Tier ${TIER_UPPER} release build" >&2
-        exit 1
+    grep -q 'Embedded local build path' "$scratch/path.log"
+    cp -R "$notices" "$scratch/Notices"
+    printf 'tampered' >> "$scratch/Notices/THIRD-PARTY-NOTICES.txt"
+    if node scripts/macos-notices.mjs --check "$scratch/Notices" > "$scratch/notice.log" 2>&1; then
+        echo "FAIL: modified third-party notices accepted" >&2
+        return 1
     fi
-    swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper"
-}
+    grep -q 'Incorrect notice THIRD-PARTY-NOTICES.txt' "$scratch/notice.log"
+    if scripts/install-macos-app.sh --verify-distribution "$bundle" > "$scratch/verify.log" 2>&1; then
+        echo "FAIL: ad hoc test app accepted for public distribution" >&2
+        return 1
+    fi
+    grep -q 'expected timestamped Developer ID' "$scratch/verify.log"
+)
 
 run_chaosagent_ratchet() {
     if ! command -v chaosagent >/dev/null 2>&1; then
@@ -243,8 +265,11 @@ fi
 
 # ---- Tier D (release, kill-switch & clean-room hygiene) ----
 run_step "Release fail-closed kill-switch tests (wingwalk-egui + wingwalk)" bash -c 'cargo test --locked --release -p wingwalk-egui && cargo test --locked --release -p wingwalk --lib'
-run_step "Release canonical binaries build" cargo build --locked --release -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
-run_step "Swift helper release build" run_swift_release_build
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    run_step "Release Rust and Swift builds, staged app, path, notice and distribution checks" run_macos_package
+else
+    run_step "Release canonical binaries build" cargo build --locked --release -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
+fi
 run_step "Clean-room retirement checks" run_clean_room_hygiene
 if [[ "$(uname -s)" == "Darwin" ]]; then
     run_step "Reversible package replacement fixtures" bash scripts/test-macos-install.sh
