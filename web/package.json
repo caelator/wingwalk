@@ -10,6 +10,7 @@
     "generate:tokens": "node packages/design-tokens/src/generate.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "node scripts/build.mjs",
+    "build:site": "node scripts/build-site.mjs",
     "test": "node --test test/*.test.ts"
   },
   "devDependencies": {

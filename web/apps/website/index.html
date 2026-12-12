@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wingwalk — Fix UI bugs mid-flight</title>
+  <meta name="description" content="Point to a UI bug, compare diagnoses from your AI tools and review a proposed patch. Wingwalk tests the change in isolation before it touches your files.">
+  <meta name="theme-color" content="#faf8f1">
+  <meta property="og:title" content="Wingwalk — Fix UI bugs mid-flight">
+  <meta property="og:description" content="An open-source developer tool for going from a screenshot to a reviewed, tested patch.">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/svg+xml" href="media/wing.svg">
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap masthead">
+    <a class="brand" href="#top" aria-label="Wingwalk home">
+      <img src="media/wing.svg" width="49" height="36" alt="">Wingwalk
+    </a>
+    <button class="menu" aria-expanded="false" aria-controls="nav" hidden>Menu
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></svg>
+    </button>
+    <nav id="nav" aria-label="Main navigation">
+      <a href="#workflow">How it works</a>
+      <a href="#safeguards">Safeguards</a>
+      <a href="#start">Quickstart</a>
+      <a class="repo" href="https://github.com/caelator/wingwalk/tree/codex/wingwalk-0.2.1-rc2">
+        <svg viewBox="0 0 24 24" aria-hidden="true" class="solid"><path d="M12 .7A11.6 11.6 0 0 0 8.3 23.3c.59.1.8-.25.8-.56v-2.2c-3.26.71-3.95-1.39-3.95-1.39-.54-1.35-1.31-1.7-1.31-1.7-1.07-.73.08-.71.08-.71 1.19.08 1.81 1.21 1.81 1.21 1.06 1.8 2.76 1.27 3.43.97.1-.76.42-1.27.75-1.56-2.61-.3-5.35-1.31-5.35-5.81 0-1.29.46-2.34 1.2-3.16-.12-.3-.52-1.5.12-3.11 0 0 .98-.32 3.23 1.21a11.1 11.1 0 0 1 5.88 0c2.25-1.53 3.23-1.21 3.23-1.21.64 1.61.24 2.81.12 3.11.75.82 1.2 1.87 1.2 3.16 0 4.51-2.75 5.5-5.37 5.79.42.37.8 1.08.8 2.18v3.22c0 .32.22.68.81.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+        GitHub
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg>
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero wrap" aria-labelledby="headline">
+      <div class="pitch">
+        <a class="label release" href="https://github.com/caelator/wingwalk/blob/967b72f002fe72b7dbb949fa15e52fd74b9569df/RC2-REMEDIATION.md">
+          <span class="signal"></span> Open source <span class="slash">/</span> v0.2.1 RC2
+        </a>
+        <h1 id="headline">Fix UI bugs<br><em>mid-flight<span>.</span></em></h1>
+        <p>Point to a bug on screen. Wingwalk brings your AI tools together to diagnose it, propose a patch, and test the fix in isolation.</p>
+        <div class="actions">
+          <a href="#start" class="primary">Get started
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg>
+          </a>
+          <a class="secondary" href="#workflow">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path class="solid" d="M10 7.5v9l7-4.5z"/></svg>
+            See it in action
+          </a>
+        </div>
+      </div>
+      <div class="hero-art">
+        <img src="media/wingwalk.webp" width="1536" height="1024" fetchpriority="high" alt="A wing walker balances atop an orange biplane in flight, scarf streaming behind.">
+      </div>
+    </section>
+
+    <section class="workflow wrap" id="workflow" aria-labelledby="workflow-title">
+      <div class="steps">
+        <h2 id="workflow-title">How it works<span>.</span></h2>
+        <p class="intro">Follow a unit mismatch in the FlightDeck demo.</p>
+        <div class="step-list">
+          <div class="step current">
+            <h3><button aria-expanded="true" aria-controls="capture" data-image="select-area-dark" data-alt="A selection box frames the altitude unit mismatch in the FlightDeck demo."><span>01</span> Capture the bug</button></h3>
+            <p id="capture">Draw a box around the incorrect altitude reading. Wingwalk attaches that part of the screen to your question.</p>
+          </div>
+          <div class="step">
+            <h3><button aria-expanded="true" aria-controls="diagnose" data-image="callout-council-dark" data-alt="The AI council considers the conversion error and suggests removing a duplicate multiplier."><span>02</span> Compare diagnoses</button></h3>
+            <p id="diagnose">Your configured AI providers review the evidence. Here, they flag a conversion from meters to feet that ran twice.</p>
+          </div>
+          <div class="step">
+            <h3><button aria-expanded="true" aria-controls="check" data-image="repair-progress-dark" data-alt="The proposed conversion fix is staged and the configured tests and build are running."><span>03</span> Review and verify</button></h3>
+            <p id="check">Inspect the diff and the proposed commands. After approval, Wingwalk runs your checks on a separate copy before applying the fix.</p>
+          </div>
+          <div class="step">
+            <h3><button aria-expanded="true" aria-controls="track" data-image="background-pill-light" data-alt="FlightDeck remains available with a compact progress indicator in the bottom right."><span>04</span> Keep working</button></h3>
+            <p id="track">Return to your app while the job runs. Check progress in Studio, then use undo history if you need the previous files back.</p>
+          </div>
+        </div>
+      </div>
+      <figure class="demo">
+        <a id="expand" href="assets/select-area-dark.png" aria-label="Enlarge the selected screenshot">
+          <img id="preview" src="assets/select-area-dark.png" width="2560" height="1600" alt="A selection box frames the altitude unit mismatch in the FlightDeck demo.">
+          <span><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></span>
+        </a>
+        <figcaption>
+          <span class="label" aria-live="polite" id="caption">01 / 04 &nbsp; Capture the bug</span>
+          <div class="arrows" hidden>
+            <button aria-label="Previous step"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12H4m7-7-7 7 7 7"/></svg></button>
+            <button aria-label="Next step"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></svg></button>
+          </div>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="safety" id="safeguards" aria-labelledby="safety-title">
+      <div class="wrap">
+        <h2 id="safety-title">Safeguards<span>.</span></h2>
+        <div class="principles">
+          <article>
+            <svg aria-hidden="true" viewBox="0 0 32 32"><path d="M3 12V4h8m10 0h8v8m0 8v8h-8m-10 0H3v-8"/><circle cx="16" cy="16" r="6"/><circle cx="16" cy="16" r="2" class="solid"/></svg>
+            <h3>Capture has a time limit</h3>
+            <p>Locking Studio stops your capture. If the controller disappears, a 15-second lease expires and the helper shuts down.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true" viewBox="0 0 32 32"><path d="m16 2 12 5v8c0 7-6 12-12 15C10 27 4 22 4 15V7zM10 16l4 4 8-9"/></svg>
+            <h3>You approve the patch</h3>
+            <p>Studio starts in simulation with edits disabled. In live mode, you review each diff. If the project changes, the proposal needs a fresh review.</p>
+          </article>
+          <article>
+            <svg aria-hidden="true" viewBox="0 0 32 32"><path d="M4 13a13 13 0 1 1 2 11M4 4v9h9m3-5v9l6 3"/></svg>
+            <h3>Undo survives a restart</h3>
+            <p>Applied repairs have disk backups. Choose a version in Studio’s undo history. Conflicting edits stop a restore so you can review them first.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="start" class="wrap start" aria-labelledby="start-title">
+      <div>
+        <div class="label"><span class="signal"></span>Developer preview</div>
+        <h2 id="start-title">Get started<span>.</span></h2>
+        <p>Build the macOS release candidate from source with Rust 1.88+ and a recent Node.js version that runs TypeScript tests.</p>
+        <p>Then follow the setup guide to choose a workspace and enroll a security key. Connect live AI providers only after reviewing what evidence they will receive.</p>
+        <a class="guide" href="https://github.com/caelator/wingwalk/blob/967b72f002fe72b7dbb949fa15e52fd74b9569df/README.md#start-studio-from-source">Open setup guide <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="terminal">
+        <div class="terminal-bar"><span class="label">Terminal</span>
+          <button id="copy" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 4H5a2 2 0 0 0-2 2v10"/></svg><span aria-live="polite">Copy</span></button>
+        </div>
+        <pre tabindex="0" aria-label="Build commands"><code id="commands"><span>git clone</span> https://github.com/caelator/wingwalk.git
+<span>cd</span> wingwalk
+<span>git switch</span> --detach 967b72f002fe72b7dbb949fa15e52fd74b9569df
+<span>npm</span> --prefix web ci
+<span>npm</span> --prefix web run build
+<span>cargo</span> build --locked -p wingwalk-cli</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="media/wing.svg" width="42" height="30" alt="">Wingwalk</a>
+    <span>Open source under MIT or Apache 2.0</span>
+    <a href="https://github.com/caelator/wingwalk/tree/codex/wingwalk-0.2.1-rc2">GitHub ↗</a>
+    <a href="#top">Back to top ↑</a>
+  </footer>
+  <dialog aria-label="FlightDeck screenshot">
+    <div><button aria-label="Close screenshot">Close <span aria-hidden="true">×</span></button></div>
+    <img alt="">
+  </dialog>
+</body>
+</html>

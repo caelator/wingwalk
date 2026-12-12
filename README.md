@@ -207,6 +207,17 @@ Preview migrations with `wingwalk migrate --dry-run` or `wingwalk migrate --work
 
 ---
 
+## Build and preview the website
+
+From the repository root, build the public homepage and preview it at [localhost:8000](http://127.0.0.1:8000/).
+
+```bash
+npm --prefix web run build:site
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/dist-site
+```
+
+Edit [the website source](web/apps/website/) and rebuild to refresh the preview. The static output in `web/dist-site/` includes the product screenshots from `assets/`. Studio and the extension keep their own build in `web/dist/`.
+
 ## Local Verification
 
 All verification runs locally via [`scripts/verify-local.sh`](scripts/verify-local.sh) (zero hosted `.github/workflows/` CI; Tiers B–D fail closed when `chaosagent` or macOS `swift` is absent).
