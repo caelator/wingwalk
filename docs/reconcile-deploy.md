@@ -14,7 +14,7 @@ Save the following fields in `review.json`, replacing the example values. Use `e
 
 ```json
 {
-  "workspace": "/Users/operator/project",
+  "workspace": "/absolute/path/to/project",
   "operationId": "operation-1234567890",
   "actionSha256": "<64 hex digits from the unresolved job>",
   "artifactSha256": "<64 hex digits from execution.log>",
@@ -31,7 +31,7 @@ From the directory containing the two files, run the following command with the 
 
 ```sh
 wingwalk reconcile-deploy \
-  --workspace /Users/operator/project \
+  --workspace /absolute/path/to/project \
   --operation-id operation-1234567890 \
   --evidence review.json \
   --artifact execution.log
