@@ -112,6 +112,15 @@ struct Wwp2FramingTests {
         #expect(throws: Wwp2Error.truncatedPayload(expected: 100, actual: 10)) {
             _ = try Wwp2Codec.decodeSingle(encoded.prefix(Wwp2Constants.headerSize + 10))
         }
+
+        // Verify non-zero startIndex Data slice does not trap or misread payload length
+        var padded = Data([0xAA, 0xBB, 0xCC, 0xDD])
+        padded.append(encoded.prefix(Wwp2Constants.headerSize + 10))
+        let slice = padded[4...]
+        #expect(slice.startIndex == 4)
+        #expect(throws: Wwp2Error.truncatedPayload(expected: 100, actual: 10)) {
+            _ = try Wwp2Codec.decodeSingle(slice)
+        }
     }
 
     @Test("Unix Domain Socket 0o600 permissions & LOCAL_PEERCRED UID/PID verification")

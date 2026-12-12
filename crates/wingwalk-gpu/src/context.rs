@@ -53,6 +53,13 @@ impl GpuContext {
             .await
             .map_err(|e| GpuError::DeviceRequest(e.to_string()))?;
 
+        device.on_uncaptured_error(Box::new(|err| {
+            eprintln!("wingwalk-gpu uncaptured wgpu error: {err}");
+        }));
+        device.set_device_lost_callback(|reason, msg| {
+            eprintln!("wingwalk-gpu device lost ({reason:?}): {msg}");
+        });
+
         Ok(Self {
             device: Arc::new(device),
             queue: Arc::new(queue),

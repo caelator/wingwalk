@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::graph::{
-    CausalNode, WatchCausalGraph, is_error_level, is_failing_network, long_task_duration_ms,
-};
+use crate::graph::{CausalNode, WatchCausalGraph, is_error_level, long_task_duration_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use wingwalk_protocol::{AnomalyKind, DetectedAnomaly, Severity, WatchEventKind};
@@ -614,15 +612,13 @@ fn every_click_had_distinct_state_effect(
         let found = nodes[start_node_idx + 1..end_node_idx].iter().find(|n| {
             n.start_ms.saturating_sub(click_t) <= 400
                 && !used_effect_seqs.contains(&n.seq)
-                && matches!(
-                    n.kind,
-                    WatchEventKind::StateDiff { .. }
-                        | WatchEventKind::DomMutation {
-                            node_count: 1..,
-                            ..
-                        }
-                )
-                && !is_failing_network(n)
+                && match &n.kind {
+                    WatchEventKind::StateDiff { path, .. } => !is_heartbeat_state_path(path),
+                    WatchEventKind::DomMutation {
+                        node_count: 1.., ..
+                    } => true,
+                    _ => false,
+                }
         });
         match found {
             Some(eff) => {

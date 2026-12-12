@@ -49,9 +49,33 @@ pub struct PatchOutcome {
     pub model: Option<String>,
 }
 
+/// Maximum recursive CLI wrapper envelope unwrapping depth (prevents string-envelope stack overflow).
+const MAX_ENVELOPE_DEPTH: u8 = 3;
+/// Hard ceiling on JSON candidate parse attempts inside `extract_balanced_json_objects`.
+const MAX_BRACE_PARSE_ATTEMPTS: usize = 256;
+/// Hard ceiling on returned JSON objects from `extract_balanced_json_objects`.
+const MAX_EXTRACTED_OBJECTS: usize = 64;
+/// Hard ceiling on open-brace stack depth inside `extract_balanced_json_objects`.
+const MAX_BRACE_STACK_DEPTH: usize = 256;
+
 /// Extracts the most relevant JSON object from raw CLI/model stdout without breaking on Rust
 /// `{}` braces in prose, markdown fences, NDJSON streams, or CLI wrapper envelopes.
 pub fn extract_json_object(seat_id: &str, adapter: &CliAdapter, raw: &str) -> Result<Value> {
+    extract_json_object_inner(seat_id, adapter, raw, 0)
+}
+
+fn extract_json_object_inner(
+    seat_id: &str,
+    adapter: &CliAdapter,
+    raw: &str,
+    depth: u8,
+) -> Result<Value> {
+    if depth > MAX_ENVELOPE_DEPTH {
+        return Err(CouncilError::SchemaViolation {
+            seat_id: seat_id.to_owned(),
+            detail: format!("CLI envelope nesting exceeded depth limit ({MAX_ENVELOPE_DEPTH})"),
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CouncilError::SchemaViolation {
@@ -64,7 +88,7 @@ pub fn extract_json_object(seat_id: &str, adapter: &CliAdapter, raw: &str) -> Re
     if let Ok(v) = serde_json::from_str::<Value>(trimmed)
         && v.is_object()
     {
-        return unwrap_known_cli_envelope(seat_id, adapter, v, 0);
+        return unwrap_known_cli_envelope(seat_id, adapter, v, depth);
     }
 
     // 2. Scan NDJSON lines from bottom up for CLI envelope or target schema object.
@@ -76,15 +100,15 @@ pub fn extract_json_object(seat_id: &str, adapter: &CliAdapter, raw: &str) -> Re
             && v.is_object()
             && looks_like_envelope_or_payload(&v)
         {
-            return unwrap_known_cli_envelope(seat_id, adapter, v, 0);
+            return unwrap_known_cli_envelope(seat_id, adapter, v, depth);
         }
     }
 
-    // 3. Balanced-brace JSON extractor (immune to `fn foo() { ... }` prose before/after JSON!).
+    // 3. Single-pass bounded balanced-brace JSON extractor (O(N), immune to `{{{...` DoS!).
     let candidates = extract_balanced_json_objects(trimmed);
     for cand in candidates.into_iter().rev() {
         if looks_like_envelope_or_payload(&cand) {
-            return unwrap_known_cli_envelope(seat_id, adapter, cand, 0);
+            return unwrap_known_cli_envelope(seat_id, adapter, cand, depth);
         }
     }
 
@@ -115,8 +139,11 @@ fn unwrap_known_cli_envelope(
     v: Value,
     depth: u8,
 ) -> Result<Value> {
-    if depth >= 3 {
-        return Ok(v);
+    if depth >= MAX_ENVELOPE_DEPTH {
+        return Err(CouncilError::SchemaViolation {
+            seat_id: seat_id.to_owned(),
+            detail: format!("CLI envelope nesting exceeded depth limit ({MAX_ENVELOPE_DEPTH})"),
+        });
     }
     if v.get("is_error").and_then(Value::as_bool) == Some(true) {
         let msg = v
@@ -153,7 +180,7 @@ fn unwrap_known_cli_envelope(
     }
     for key in ["result", "response"] {
         if let Some(inner_str) = v.get(key).and_then(Value::as_str) {
-            return extract_json_object(seat_id, adapter, inner_str);
+            return extract_json_object_inner(seat_id, adapter, inner_str, depth + 1);
         }
         if let Some(inner_obj) = v.get(key)
             && inner_obj.is_object()
@@ -164,60 +191,66 @@ fn unwrap_known_cli_envelope(
     Ok(v)
 }
 
-/// Scans `input` using a proper JSON string/escape-aware balanced-brace state machine and parses
-/// every top-level balanced `{ ... }` substring that is valid JSON.
+/// Scans `input` in a single bounded `O(N)` pass using a JSON string/escape-aware stack of open
+/// `{` positions and parses balanced `{ ... }` spans that are valid JSON objects.
+///
+/// Immune to quadratic `{{{{...` backtracking DoS while still recovering valid JSON objects even
+/// after unmatched `{` braces in Rust/prose output.
 #[must_use]
 pub fn extract_balanced_json_objects(input: &str) -> Vec<Value> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
-    let mut i = 0usize;
+    let mut open_stack: Vec<usize> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut parse_attempts = 0usize;
 
-    while i < bytes.len() {
-        if bytes[i] != b'{' {
-            i += 1;
+    for (j, &b) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
             continue;
         }
-        let start = i;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut j = i;
-        while j < bytes.len() {
-            let b = bytes[j];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-            } else {
-                match b {
-                    b'"' => in_string = true,
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            if let Ok(v) = serde_json::from_str::<Value>(&input[start..=j])
-                                && v.is_object()
-                            {
-                                out.push(v);
-                                i = j + 1;
-                                break;
-                            }
-                            // Malformed brace block (e.g. Rust `fn foo() { bar }` prose) — advance past `{`.
-                            i = start + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
+        match b {
+            b'"' => {
+                if !open_stack.is_empty() {
+                    in_string = true;
                 }
             }
-            j += 1;
-        }
-        if depth > 0 {
-            i = start + 1;
+            b'{' => {
+                if open_stack.len() >= MAX_BRACE_STACK_DEPTH {
+                    open_stack.remove(0);
+                }
+                open_stack.push(j);
+            }
+            b'}' => {
+                let Some(start) = open_stack.pop() else {
+                    continue;
+                };
+                if parse_attempts >= MAX_BRACE_PARSE_ATTEMPTS {
+                    break;
+                }
+                // Only attempt JSON parse on outer candidates or slices containing a `:`.
+                let slice = &input[start..=j];
+                if !slice.contains(':') && slice.len() > 2 {
+                    continue;
+                }
+                parse_attempts += 1;
+                if let Ok(v) = serde_json::from_str::<Value>(slice)
+                    && v.is_object()
+                {
+                    if out.len() >= MAX_EXTRACTED_OBJECTS {
+                        out.remove(0);
+                    }
+                    out.push(v);
+                }
+            }
+            _ => {}
         }
     }
     out
@@ -506,25 +539,31 @@ pub fn parse_patch_outcome(
     })
 }
 
-/// Classifies a non-zero CLI exit into `RateLimited`, `AuthExpired`, or `CommandFailed`.
+/// Classifies a non-zero CLI exit into `RateLimited`, `AuthExpired`, or `CommandFailed`,
+/// inspecting BOTH `stderr` and `stdout` so warnings on `stderr` never hide API errors on `stdout`.
 #[must_use]
 pub fn classify_cli_failure(seat_id: &str, code: i32, stdout: &str, stderr: &str) -> CouncilError {
-    let combined = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
+    let err_t = stderr.trim();
+    let out_t = stdout.trim();
+    let merged = match (err_t.is_empty(), out_t.is_empty()) {
+        (false, false) => format!("{err_t}\n{out_t}"),
+        (false, true) => err_t.to_owned(),
+        (true, false) => out_t.to_owned(),
+        (true, true) => String::new(),
     };
-    let sanitized = sanitize_text(combined, 600);
-    let lc = sanitized.to_ascii_lowercase();
-    if is_rate_limit_signal(&lc) {
-        let retry_after_ms = parse_retry_after_ms(&lc).unwrap_or(60_000);
+    let sanitized = sanitize_text(&merged, 600);
+    let lc_err = sanitize_text(err_t, 1_200).to_ascii_lowercase();
+    let lc_out = sanitize_text(out_t, 1_200).to_ascii_lowercase();
+    let combined_lc = format!("{lc_err}\n{lc_out}");
+    if is_rate_limit_signal(&combined_lc) {
+        let retry_after_ms = parse_retry_after_ms(&combined_lc).unwrap_or(60_000);
         return CouncilError::RateLimited {
             seat_id: seat_id.to_owned(),
             retry_after_ms,
             detail: sanitized,
         };
     }
-    if is_auth_error_signal(&lc) {
+    if is_auth_error_signal(&combined_lc) {
         return CouncilError::AuthExpired {
             seat_id: seat_id.to_owned(),
             detail: sanitized,
@@ -559,8 +598,42 @@ fn classify_text_error(seat_id: &str, msg: &str) -> CouncilError {
     }
 }
 
+fn has_http_status_code(lc: &str, code: &str) -> bool {
+    for prefix in [
+        "http ",
+        "http/1.0 ",
+        "http/1.1 ",
+        "http/2 ",
+        "http/3 ",
+        "status ",
+        "status: ",
+        "status=",
+        "status_code=",
+        "status_code: ",
+        "statuscode: ",
+        "code ",
+        "code: ",
+        "code=",
+        "error ",
+        "error: ",
+    ] {
+        let needle = format!("{prefix}{code}");
+        let mut start = 0usize;
+        while let Some(rel) = lc[start..].find(&needle) {
+            let end = start + rel + needle.len();
+            let right_ok = end == lc.len() || !lc.as_bytes()[end].is_ascii_digit();
+            if right_ok {
+                return true;
+            }
+            start = end;
+        }
+    }
+    false
+}
+
 fn is_rate_limit_signal(lc: &str) -> bool {
-    lc.contains("429")
+    has_http_status_code(lc, "429")
+        || lc.contains("429 too many")
         || lc.contains("rate limit")
         || lc.contains("rate_limit")
         || lc.contains("too many requests")
@@ -569,7 +642,8 @@ fn is_rate_limit_signal(lc: &str) -> bool {
 }
 
 fn is_auth_error_signal(lc: &str) -> bool {
-    lc.contains("401")
+    has_http_status_code(lc, "401")
+        || lc.contains("401 unauthorized")
         || lc.contains("unauthorized")
         || lc.contains("invalid_api_key")
         || lc.contains("invalid api key")

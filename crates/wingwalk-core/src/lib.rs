@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Core foundation crate (`L0`) for Wingwalk.
+//! Core foundation crate (`L1`) for Wingwalk.
 //!
 //! Provides:
 //! - Audited cryptography (`sha2`, `hmac`, `hkdf`, `subtle`, `zeroize`, `OsRng`) in [`crypto`].

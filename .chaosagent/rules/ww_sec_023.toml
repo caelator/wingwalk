@@ -1,0 +1,38 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-023"
+
+[[rules]]
+id = "WW-SEC-023"
+title = "No wavPath arbitrary filesystem reads in voice transcription handlers"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'failed to read wavPath|wavPath failed RIFF|fs::(?:canonicalize|read|File::open)\s*\([^\n]*wav_path'
+require_file_matches = 'transcribe'
+skip_tests = true
+summary = "Reading arbitrary client-supplied wavPath filesystem paths inside the Studio voice transcription endpoint exposes a local file read oracle."
+remediation = "Reject wavPath with HTTP 400 and accept only pre-uploaded mediaId references stored via POST /api/media."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = """
+fn transcribe_voice(wav_path: &Path) {
+    let _ = fs::read(wav_path).map_err(|e| format!("failed to read wavPath: {e}"));
+}
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = """
+fn transcribe_voice(body: &Value) -> Result<(), String> {
+    if body.get("wavPath").is_some() {
+        return Err("wavPath is forbidden; upload via /api/media and pass mediaId".into());
+    }
+    Ok(())
+}
+"""

@@ -4,7 +4,8 @@ use crate::error::{CouncilError, Result};
 use crate::parser::classify_cli_failure;
 use crate::router::{
     AuthRequirement, CliAdapter, SeatSpec, adapter_capabilities, clamp_effort_for_capabilities,
-    find_executable, is_disallowed_custom_binary, is_executable_file,
+    find_executable, is_disallowed_custom_binary, is_disallowed_custom_binary_path,
+    is_executable_file,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use wingwalk_core::now_ms;
-use wingwalk_protocol::{SeatProgressEntry, SeatRunState};
+use wingwalk_protocol::{SeatProgressEntry, SeatRunState, sanitize_model_override};
 use wingwalk_sandbox::{
     AdapterSandboxExtra, EgressCredentialProxy, EgressProxyConfig, EphemeralSandbox, OsSandboxMode,
     SandboxContext, StreamingWatchdog, confined_ai_command, run_command_streaming, sanitize_text,
@@ -81,7 +82,14 @@ impl CliDiscovery {
     pub fn detect(real_home: Option<&Path>) -> Self {
         let mut bins = BTreeMap::new();
         for name in [
-            "claude", "codex", "gemini", "agy", "muse", "zcode", "grok", "opencode",
+            "claude",
+            "codex",
+            "gemini",
+            "agy-guard",
+            "muse",
+            "zcode",
+            "grok",
+            "opencode",
         ] {
             if let Some(p) = find_executable(name, real_home) {
                 bins.insert(name.to_owned(), p);
@@ -94,6 +102,15 @@ impl CliDiscovery {
     pub fn binary_for(&self, adapter: &CliAdapter) -> Option<&Path> {
         match adapter {
             CliAdapter::Custom(_) => None,
+            CliAdapter::Agy => self
+                .bins
+                .get("agy-guard")
+                .filter(|path| {
+                    path.file_name().is_some_and(|name| name == "agy-guard")
+                        && std::fs::canonicalize(path)
+                            .is_ok_and(|p| p.file_name().is_some_and(|n| n != "agy"))
+                })
+                .map(PathBuf::as_path),
             other => self.bins.get(other.label()).map(PathBuf::as_path),
         }
     }
@@ -114,6 +131,8 @@ pub fn build_cli_args_stdin_first(
     read_only: bool,
 ) -> (Vec<OsString>, Vec<u8>) {
     let caps = adapter_capabilities(adapter);
+    let clean_model = model.and_then(sanitize_model_override);
+    let model = clean_model.as_deref();
     let clamped_effort = clamp_effort_for_capabilities(effort, &caps);
     let existing_images: Vec<&PathBuf> = staged_images.iter().filter(|p| p.is_file()).collect();
     let image_dirs: BTreeSet<PathBuf> = existing_images
@@ -388,11 +407,15 @@ impl CliModelBackend {
                     return None;
                 }
                 let p = Path::new(name);
-                if is_executable_file(p) {
-                    Some(p.to_path_buf())
+                let resolved = if is_executable_file(p) {
+                    p.to_path_buf()
                 } else {
-                    find_executable(name, self.sandbox_ctx.real_home.as_deref())
+                    find_executable(name, self.sandbox_ctx.real_home.as_deref())?
+                };
+                if is_disallowed_custom_binary_path(&resolved) {
+                    return None;
                 }
+                Some(resolved)
             }
             other => self.discovery.binary_for(other).map(Path::to_path_buf),
         }
@@ -403,7 +426,18 @@ impl ModelBackend for CliModelBackend {
     fn available_seats(&self) -> Vec<SeatSpec> {
         self.seats
             .iter()
-            .filter(|s| s.enabled && self.resolve_seat_binary(&s.adapter).is_some())
+            .filter(|s| {
+                if !s.enabled {
+                    return false;
+                }
+                let caps = adapter_capabilities(&s.adapter);
+                if caps.auth_requirement == AuthRequirement::RequiresKeychainOptIn
+                    && !self.allow_keychain_opt_in
+                {
+                    return false;
+                }
+                self.resolve_seat_binary(&s.adapter).is_some()
+            })
             .cloned()
             .collect()
     }
@@ -433,13 +467,26 @@ impl ModelBackend for CliModelBackend {
             let bin = self
                 .resolve_seat_binary(&req.seat.adapter)
                 .ok_or(CouncilError::NoAvailableSeats)?;
+            if matches!(req.seat.adapter, CliAdapter::Custom(_))
+                && is_disallowed_custom_binary_path(&bin)
+            {
+                return Err(CouncilError::PolicyViolation(format!(
+                    "refusing disallowed symlinked custom adapter `{}`",
+                    bin.display()
+                )));
+            }
 
             let started = Instant::now();
             let started_ms = now_ms();
-            let cwd = req
-                .workspace_root
-                .filter(|p| p.is_dir())
-                .unwrap_or_else(|| req.sandbox.path());
+            let cwd = match req.workspace_root.filter(|p| p.is_dir()) {
+                Some(ws) => ws,
+                None if !req.read_only => {
+                    return Err(CouncilError::PolicyViolation(
+                        "workspace-write invocation requires an existing workspace_root".into(),
+                    ));
+                }
+                None => req.sandbox.path(),
+            };
 
             let (args, stdin_bytes) = build_cli_args_stdin_first(
                 &req.seat.adapter,
@@ -459,7 +506,9 @@ impl ModelBackend for CliModelBackend {
                 let proxy_url = format!("http://127.0.0.1:{}", proxy.port());
                 active_ctx = active_ctx.with_egress_proxy_port(proxy.port());
                 env_overrides.push(("HTTPS_PROXY".to_owned(), proxy_url.clone()));
-                env_overrides.push(("HTTP_PROXY".to_owned(), proxy_url));
+                env_overrides.push(("HTTP_PROXY".to_owned(), proxy_url.clone()));
+                env_overrides.push(("https_proxy".to_owned(), proxy_url.clone()));
+                env_overrides.push(("http_proxy".to_owned(), proxy_url));
                 env_overrides.push((
                     "WINGWALK_PROXY_TOKEN".to_owned(),
                     proxy.job_token_str().to_owned(),
@@ -469,6 +518,18 @@ impl ModelBackend for CliModelBackend {
                 None
             };
 
+            if self.egress_proxy_config.is_none()
+                && let Some(port) = active_ctx.egress_proxy_port
+            {
+                if active_ctx.blocked_bridge_ports.contains(&port) {
+                    return Err(CouncilError::PolicyViolation(
+                        "proxy and bridge ports overlap".into(),
+                    ));
+                }
+                for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+                    env_overrides.push((name.into(), format!("http://127.0.0.1:{port}")));
+                }
+            }
             let mut extra_read_dirs = Vec::new();
             if let Some(ws) = req.workspace_root.filter(|p| p.is_dir()) {
                 extra_read_dirs.push(ws.to_path_buf());
@@ -494,8 +555,9 @@ impl ModelBackend for CliModelBackend {
                 allow_keychain_read: caps.auth_requirement
                     == AuthRequirement::RequiresKeychainOptIn
                     && self.allow_keychain_opt_in,
-                force_isolated_home: self.egress_proxy_config.is_some(),
-                disable_network: false,
+                force_isolated_home: true,
+                disable_network: !cfg!(target_os = "macos")
+                    || active_ctx.egress_proxy_port.is_none(),
                 env_overrides: &env_overrides,
             };
 
@@ -525,7 +587,7 @@ impl ModelBackend for CliModelBackend {
             let cb_opt = req.on_progress.clone();
 
             let watchdog = StreamingWatchdog {
-                wall_timeout: req.timeout.max(Duration::from_secs(5)),
+                wall_timeout: req.timeout.max(Duration::from_millis(1)),
                 idle_warn: req.idle_warn.max(Duration::from_secs(2)),
                 heartbeat_interval: req.heartbeat_interval.max(Duration::from_millis(50)),
             };
@@ -565,11 +627,56 @@ impl ModelBackend for CliModelBackend {
             )
             .await;
 
+            let emit_terminal = |state: SeatRunState, bytes: usize, note: String| {
+                if let Some(ref cb) = req.on_progress {
+                    cb(SeatProgressEntry {
+                        seat_id: req.seat.id.clone(),
+                        office: req.office.to_owned(),
+                        adapter: req.seat.adapter.label().to_owned(),
+                        model: req.seat.display_model().map(ToOwned::to_owned),
+                        round: req.round,
+                        state,
+                        stance: None,
+                        started_at_ms: started_ms,
+                        last_activity_ms: now_ms(),
+                        bytes_received: bytes,
+                        last_note: sanitize_text(&note, 120),
+                    });
+                }
+            };
+
             match res {
                 Ok((code, stdout, stderr)) => {
-                    if code != 0 {
-                        return Err(classify_cli_failure(&req.seat.id, code, &stdout, &stderr));
+                    if req.seat.adapter == CliAdapter::Agy
+                        && (code == 78
+                            || stdout.contains("AGY_AUTH_BREAKER_OPEN")
+                            || stderr.contains("AGY_AUTH_BREAKER_OPEN"))
+                    {
+                        let err = CouncilError::AuthExpired {
+                            seat_id: req.seat.id.clone(),
+                            detail: "guarded authentication unavailable".into(),
+                        };
+                        emit_terminal(
+                            SeatRunState::Failed,
+                            stdout.len() + stderr.len(),
+                            err.to_string(),
+                        );
+                        return Err(err);
                     }
+                    if code != 0 {
+                        let err = classify_cli_failure(&req.seat.id, code, &stdout, &stderr);
+                        emit_terminal(
+                            SeatRunState::Failed,
+                            stdout.len() + stderr.len(),
+                            err.to_string(),
+                        );
+                        return Err(err);
+                    }
+                    emit_terminal(
+                        SeatRunState::Completed,
+                        stdout.len(),
+                        "Completed".to_owned(),
+                    );
                     Ok(ModelInvokeResponse {
                         raw_stdout: stdout,
                         raw_stderr: stderr,
@@ -577,12 +684,23 @@ impl ModelBackend for CliModelBackend {
                         resolved_model: req.seat.display_model().map(ToOwned::to_owned),
                     })
                 }
-                Err(wingwalk_sandbox::SandboxError::Canceled) => Err(CouncilError::Canceled),
-                Err(wingwalk_sandbox::SandboxError::Timeout(secs)) => Err(CouncilError::Timeout {
-                    seat_id: req.seat.id.clone(),
-                    elapsed_secs: secs,
-                }),
-                Err(other) => Err(CouncilError::Sandbox(other)),
+                Err(wingwalk_sandbox::SandboxError::Canceled) => {
+                    emit_terminal(SeatRunState::Canceled, 0, "Canceled".to_owned());
+                    Err(CouncilError::Canceled)
+                }
+                Err(wingwalk_sandbox::SandboxError::Timeout(secs)) => {
+                    let err = CouncilError::Timeout {
+                        seat_id: req.seat.id.clone(),
+                        elapsed_secs: secs,
+                    };
+                    emit_terminal(SeatRunState::Failed, 0, err.to_string());
+                    Err(err)
+                }
+                Err(other) => {
+                    let err = CouncilError::Sandbox(other);
+                    emit_terminal(SeatRunState::Failed, 0, err.to_string());
+                    Err(err)
+                }
             }
         })
     }
@@ -640,6 +758,7 @@ pub struct MockModelBackend {
     default_delay: Duration,
     /// Per `(seat_id, round)` scripted response overrides (round `0` matches any round).
     scripts: Arc<Mutex<MockScriptMap>>,
+    record: bool,
     recorded: Arc<Mutex<Vec<RecordedInvocation>>>,
     call_counter: Arc<AtomicUsize>,
 }
@@ -693,9 +812,16 @@ impl MockModelBackend {
             seats,
             default_delay: Duration::ZERO,
             scripts: Arc::new(Mutex::new(BTreeMap::new())),
+            record: true,
             recorded: Arc::new(Mutex::new(Vec::new())),
             call_counter: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[must_use]
+    pub const fn without_recording(mut self) -> Self {
+        self.record = false;
+        self
     }
 
     #[must_use]
@@ -756,8 +882,11 @@ impl ModelBackend for MockModelBackend {
                 return Err(CouncilError::Canceled);
             }
 
-            {
+            if self.record {
                 let mut rec = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+                if rec.len() >= 64 {
+                    rec.remove(0);
+                }
                 rec.push(RecordedInvocation {
                     seat_id: req.seat.id.clone(),
                     office: req.office.to_owned(),

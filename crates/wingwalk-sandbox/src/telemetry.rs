@@ -41,16 +41,39 @@ pub struct NonceFencedEnvelope {
     pub rendered: String,
 }
 
+fn neutralize_closing_tag_case_insensitive(input: &str) -> String {
+    const NEEDLE: &[u8] = b"</untrusted_telemetry";
+    let bytes = input.as_bytes();
+    let n = NEEDLE.len();
+    if bytes.len() < n {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut last = 0_usize;
+    let mut i = 0_usize;
+    while i + n <= bytes.len() {
+        if bytes[i] == b'<' && bytes[i..i + n].eq_ignore_ascii_case(NEEDLE) {
+            out.push_str(&input[last..i]);
+            out.push_str("<\\/UNTRUSTED_TELEMETRY");
+            i += n;
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
 /// Wraps arbitrary untrusted text inside `<UNTRUSTED_TELEMETRY label="..." nonce="...">...</UNTRUSTED_TELEMETRY>`
 /// using a fresh 128-bit cryptographic nonce per call.
 #[must_use]
 pub fn wrap_untrusted_telemetry(label: &str, body: &str, max_chars: usize) -> NonceFencedEnvelope {
     let nonce = random_hex(16);
     let safe_label = escape_xml_attr(label, 64);
-    let closing_tag = "</UNTRUSTED_TELEMETRY";
-    let cleaned = sanitize_text(body, max_chars)
-        .replace(closing_tag, "<\\/UNTRUSTED_TELEMETRY")
-        .replace(&nonce, "[redacted-nonce]");
+    let sanitized = sanitize_text(body, max_chars);
+    let cleaned =
+        neutralize_closing_tag_case_insensitive(&sanitized).replace(&nonce, "[redacted-nonce]");
     let rendered = format!(
         "<UNTRUSTED_TELEMETRY label=\"{safe_label}\" nonce=\"{nonce}\">\n\
          {cleaned}\n\

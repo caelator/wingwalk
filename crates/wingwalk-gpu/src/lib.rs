@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! GPU graphics, WGSL shader compositing, and async readback crate (`L2`) for Wingwalk.
+//! GPU graphics, WGSL shader compositing, and async readback crate (`L3`) for Wingwalk.
 
 pub mod compositor;
 pub mod context;
@@ -40,6 +40,14 @@ mod tests {
         // Video-range white: Y=235, Cb=128, Cr=128 -> RGB(255,255,255)
         let white = nv12_to_rgba_cpu(2, 2, &[235, 235, 235, 235], 2, &[128, 128], 2).unwrap();
         assert_eq!(&white[0..4], &[255, 255, 255, 255]);
+
+        // Odd width=1 with uv_stride=1 must fail cleanly instead of panicking OOB
+        assert!(nv12_to_rgba_cpu(1, 1, &[16], 1, &[128], 1).is_err());
+        // Odd width=3 requires uv_stride >= 4 (2 interleaved CbCr pairs)
+        assert!(nv12_to_rgba_cpu(3, 2, &[16; 6], 3, &[128; 3], 3).is_err());
+        let odd_ok = nv12_to_rgba_cpu(3, 2, &[235; 6], 3, &[128, 128, 128, 128], 4).unwrap();
+        assert_eq!(odd_ok.len(), 3 * 2 * 4);
+        assert_eq!(&odd_ok[8..12], &[255, 255, 255, 255]);
     }
 
     #[test]
@@ -83,10 +91,17 @@ mod tests {
             ctx.compile_wgsl("rgba_compositor", RGBA_COMPOSITOR_WGSL)
                 .expect("RGBA_COMPOSITOR_WGSL must pass naga validation");
 
-            // Confirm ReadbackRing allocates 2 slots cleanly
-            let ring = ReadbackRing::new(ctx, 128, 64).expect("ReadbackRing allocation");
+            // Confirm ReadbackRing allocates 2 slots cleanly and rejects out-of-range slots
+            let mut ring =
+                ReadbackRing::new(ctx.clone(), 128, 64).expect("ReadbackRing allocation");
             assert_eq!(ring.dimensions(), (128, 64));
             assert_eq!(ring.padded_row_bytes(), 512);
+            assert!(ring.read_slot_rgba(2).is_err());
+            assert!(ring.read_slot_rgba(0).is_err());
+            // Oversized 16384x16384 RGBA8 (1 GiB) exceeds default 256 MiB max_buffer_size
+            if ctx.device().limits().max_buffer_size < 16_384_u64 * 16_384_u64 * 4 {
+                assert!(ReadbackRing::new(ctx, 16_384, 16_384).is_err());
+            }
         }
     }
 }

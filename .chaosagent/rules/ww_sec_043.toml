@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-043"
+
+[[rules]]
+id = "WW-SEC-043"
+title = "Do not grant extension access solely from a page origin"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["ts", "tsx", "js", "mjs"]
+pattern = 'if\s*\(\s*pageOrigin\s*\)\s*\{?\s*(?:await\s+)?(?:ctx\.)?store\.allowOrigin\('
+skip_tests = true
+summary = "Unlocking a bridge cannot authorize an arbitrary page to collect or submit telemetry."
+remediation = "Check siteAllowed and bridge identity against the current workspace before granting access."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/apps/extension/src/background-core.ts"
+code = "if (pageOrigin) await ctx.store.allowOrigin(pageOrigin);"
+
+[[rules.tests.negative]]
+filename = "web/apps/extension/src/background-core.ts"
+code = "if (data.siteAllowed === true && pageOrigin) await ctx.store.allowOrigin(pageOrigin);"

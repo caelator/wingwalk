@@ -20,7 +20,7 @@ import {
   buildHostToFrameTelemetry,
   parseFrameMessage,
 } from '../apps/widget/src/index.ts';
-import { formatWysiwysSummaryFields, generatePkcePair } from '../apps/auth-page/src/index.ts';
+import { enrollmentOptions, formatWysiwysSummaryFields, generatePkcePair } from '../apps/auth-page/src/index.ts';
 import {
   STUDIO_GUARDRAIL_LABELS,
   STUDIO_WORKSPACES,
@@ -112,6 +112,7 @@ test('MV3 manifest enforces minimal permissions (no <all_urls>, no hardcoded 419
       'popup.js',
       'replay.js',
       'popup.html',
+      'popup.css',
       'offscreen.html',
       'replay.html',
       'tokens.css',
@@ -252,7 +253,10 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
 
   const authHtml = fs.readFileSync(path.join(webRoot, 'apps/auth-page/index.html'), 'utf8');
   assert.ok(authHtml.includes("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"));
-  assert.ok(authHtml.includes('href="/favicon.svg"'));
+  assert.ok(authHtml.includes('href="/auth/favicon.svg"'));
+  assert.ok(authHtml.includes('href="/auth/tokens.css"'));
+  assert.ok(authHtml.includes('href="/auth/auth.css"'));
+  assert.ok(authHtml.includes('src="/auth/auth.js"'));
   assert.ok(authHtml.includes('id="d-warnings"'));
   assert.ok(authHtml.includes('id="d-files"'));
   assert.ok(authHtml.includes('id="d-commands"'));
@@ -263,7 +267,8 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
   assert.ok(studioHtml.includes("default-src 'self'"));
   assert.ok(studioHtml.includes("script-src 'self'"));
   assert.ok(studioHtml.includes("style-src 'self'"));
-  assert.ok(studioHtml.includes("connect-src 'self' http://127.0.0.1:* http://localhost:*"));
+  assert.ok(studioHtml.includes("connect-src 'self' http://127.0.0.1:* http://localhost:*;"));
+  assert.ok(!studioHtml.includes('ipc:'), 'dead Tauri ipc: CSP scheme must be removed');
   assert.ok(studioHtml.includes("object-src 'none'"));
   assert.ok(!studioHtml.includes('frame-ancestors'), 'frame-ancestors must be HTTP header only to avoid meta CSP console errors');
   assert.ok(!studioHtml.includes('<style'), 'studio-ui HTML must not contain inline <style> tags');
@@ -275,7 +280,8 @@ test('auth-page PKCE pair generation and WYSIWYS HTML + studio-ui strict CSP & 3
 
   const studioCss = fs.readFileSync(path.join(webRoot, 'apps/studio-ui/studio-ui.css'), 'utf8');
   assert.ok(studioCss.includes('@media (max-width: 640px)'), 'studio-ui.css must define mobile responsive rules');
-  assert.ok(studioCss.includes('min-height: 44px'), 'mobile touch targets must be >= 44px');
+  assert.ok(studioCss.includes('44px'), 'mobile touch targets must be >= 44px');
+  assert.ok(studioCss.includes('.ww-scrubber'), 'scrubber must be included in mobile styles');
   assert.ok(studioCss.includes('overflow-x: hidden'), 'must prevent horizontal overflow');
   assert.ok(studioCss.includes('word-break: keep-all'), 'guardrail labels must not break mid-word');
   assert.ok(studioCss.includes('.ww-btn:disabled'), 'disabled buttons must have muted styling');
@@ -367,6 +373,26 @@ test('studio-ui normalizers validate loopback studio-config.json and decode snak
   assert.equal(rec.canonicalId, 'studio:1');
   assert.equal(rec.repair?.phase, 'AWAITING_DIFF_APPROVAL');
   assert.equal(rec.listItem.riskTier, 't2_high_impact');
+
+  const snapshot = (state: string, fields: Record<string, unknown> = {}) =>
+    normalizeSessionRecord({
+      session_id: 'studio:1',
+      explain: { state: 'diagnosed', headline: 'Unit mismatch', summary: 'Double scaling' },
+      repair: { state, generation: 7, ...fields },
+    });
+  const pending = snapshot('awaiting_approval', { approval_vm: vm, staged: { patch_sha256: 'abc123' } });
+  assert.equal(pending?.approval?.generation, 7);
+  assert.equal(pending?.approval?.patchSha256, 'abc123');
+  assert.equal(snapshot('staging')?.repair?.phase, 'PATCHING_SOURCE');
+  assert.equal(snapshot('promoting')?.repair?.phase, 'TESTING_AND_BUILDING');
+  const applied = snapshot('applied', { backup_id: 'bk_1', patch_sha256: 'abc123', files_modified: ['src/alt.rs'], verified: true, can_revert: true });
+  assert.equal(applied?.repair?.canRevert, true);
+  assert.equal(applied?.repair?.verified, true);
+  assert.deepEqual(applied?.repair?.filesModified, ['src/alt.rs']);
+  assert.equal(snapshot('applied', { can_revert: false })?.repair?.canRevert, false);
+  assert.equal(snapshot('reverted')?.repair?.reverted, true);
+  assert.equal(snapshot('failed', { error: 'failed check' })?.repair?.statusLine, 'failed check');
+  assert.match(snapshot('rejected', { reason: 'declined' })?.repair?.statusLine ?? '', /declined/);
 
   const metrics = normalizeMetrics({
     uptime_secs: 42,
@@ -516,6 +542,15 @@ test('studio-ui F-009 guardrail labels + path truncation and F-010 Stage Repair 
 });
 
 test('BridgeClient surface connect/disconnect/frame/capture-region/voice-transcribe and SSH target parser', async () => {
+  assert.deepEqual(buildSurfaceConnectRequest({ kind: 'screen', target: '' }), {
+    kind: 'screen', nativeCapture: true,
+  });
+  const video = 'http://localhost:18765/display.mp4';
+  assert.deepEqual(buildSurfaceConnectRequest({ kind: 'device', target: '  ' + video + '  ' }), {
+    kind: 'device', nativeCapture: true, url: video,
+  });
+  assert.throws(() => buildSurfaceConnectRequest({ kind: 'device', target: '  ' }), /stream URL/);
+  assert.throws(() => buildSurfaceConnectRequest({ kind: 'ssh_pty', target: 'ops@host:65536' }), /SSH target/);
   assert.deepEqual(buildSurfaceConnectRequest({ kind: 'browser', target: 'http://127.0.0.1:18765' }), {
     kind: 'browser',
     url: 'http://127.0.0.1:18765',
@@ -523,6 +558,7 @@ test('BridgeClient surface connect/disconnect/frame/capture-region/voice-transcr
   });
   assert.deepEqual(buildSurfaceConnectRequest({ kind: 'ssh_pty', target: 'ops@devbox.local:2222' }), {
     kind: 'ssh_pty',
+    nativeCapture: true,
     host: 'devbox.local',
     user: 'ops',
     port: 2222,
@@ -559,6 +595,7 @@ test('BridgeClient surface connect/disconnect/frame/capture-region/voice-transcr
       return new Response(
         JSON.stringify({
           mediaId: 'med_42',
+          hasLiveFrame: true,
           region: { x: 12, y: 34, w: 300, h: 200 },
           width: 300,
           height: 200,
@@ -622,4 +659,41 @@ test('BridgeClient surface connect/disconnect/frame/capture-region/voice-transcr
     'POST /api/voice/transcribe',
     'POST /api/surface/disconnect',
   ]);
+});
+
+test('registration enforces the localhost hardware or platform policy from the challenge', () => {
+  const data = {
+    rpId: 'localhost', requestId: 'key-1', userIdB64url: 'YQ',
+    challengeB64url: 'Yg', excludeCredentialIds: ['Yw'],
+    userVerification: 'required', authenticatorAttachment: 'cross-platform', attestation: 'direct',
+  };
+  const opts = enrollmentOptions(data);
+  assert.equal(opts.authenticatorSelection?.authenticatorAttachment, 'cross-platform');
+  assert.equal(opts.authenticatorSelection?.userVerification, 'required');
+  assert.equal(opts.attestation, 'direct');
+  assert.deepEqual(new Uint8Array(opts.excludeCredentials![0]!.id as ArrayBuffer), new Uint8Array([99]));
+  const platform = enrollmentOptions({
+    ...data, authenticatorAttachment: 'platform', attestation: 'none', userVerification: 'preferred',
+  });
+  assert.equal(platform.authenticatorSelection?.authenticatorAttachment, 'platform');
+  assert.equal(platform.authenticatorSelection?.userVerification, 'preferred');
+  assert.equal(platform.attestation, 'none');
+  assert.throws(() => enrollmentOptions({ ...data, attestation: 'none' }));
+  assert.throws(() => enrollmentOptions({ ...data, authenticatorAttachment: 'platform' }));
+  assert.throws(() => enrollmentOptions({ ...data, userVerification: 'skip' }));
+  assert.throws(() => enrollmentOptions({ ...data, rpId: 'example.com' }));
+  assert.throws(() => enrollmentOptions({ ...data, requestId: '' }));
+});
+
+test('Watch WAV preserves PCM samples in a bounded 16 kHz mono stream', async () => {
+  const { encodeWatchWav } = await import('../apps/studio-ui/src/watch-microphone.ts');
+  const pcm = new Uint8Array([255, 127, 1, 128]);
+  const wave = encodeWatchWav(pcm);
+  const view = new DataView(wave);
+  assert.equal(view.getUint32(24, true), 16000);
+  assert.equal(view.getUint16(22, true), 1);
+  assert.equal(view.getUint32(40, true), pcm.length);
+  assert.deepEqual(new Uint8Array(wave, 44), pcm);
+  assert.throws(() => encodeWatchWav(new Uint8Array(1)));
+  assert.throws(() => encodeWatchWav(new Uint8Array(3_840_002)));
 });

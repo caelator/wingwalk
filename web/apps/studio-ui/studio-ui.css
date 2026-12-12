@@ -183,6 +183,44 @@ body {
 }
 
 /* Status & Auth Banner */
+.ww-jobs-heading {
+  cursor: pointer;
+  color: var(--ww-text-primary);
+  padding-block: 4px;
+}
+
+.ww-job-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  max-height: min(32vh, 270px);
+  overflow: auto;
+}
+
+.ww-job {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-block: 8px;
+  border-top: 1px solid var(--ww-border-subtle);
+}
+
+.ww-job-info {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ww-job-title {
+  text-transform: capitalize;
+}
+
+.ww-job-warning {
+  color: var(--ww-warning-soft-fg);
+}
+
 .ww-banner {
   display: flex;
   flex-wrap: wrap;
@@ -631,6 +669,51 @@ body {
   background: var(--ww-accent-soft);
 }
 
+.ww-list-item.scrub-active {
+  border-color: var(--ww-info);
+  background: var(--ww-info-soft);
+  color: var(--ww-info-soft-fg);
+}
+
+.ww-freshness {
+  font-family: var(--ww-font-mono);
+  font-size: 11px;
+  color: var(--ww-text-muted);
+}
+
+.ww-freshness.stale {
+  color: var(--ww-warning-soft-fg);
+}
+
+.ww-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ww-text-secondary);
+  cursor: pointer;
+}
+
+.ww-voice-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ww-space-2, 8px);
+}
+
+.ww-file-input {
+  max-width: 240px;
+  font-size: 12px;
+  color: var(--ww-text-secondary);
+}
+
+.ww-scrubber-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ww-space-2, 8px);
+  min-width: 0;
+}
+
 /* Unified Diff Viewer (strictly contained horizontal scroll!) */
 .ww-diff {
   margin: 0;
@@ -689,9 +772,17 @@ body {
   .ww-select,
   .ww-drawer input[type='text'],
   .ww-card input[type='text'],
-  .ww-session-btn {
-    min-height: 44px;
-    min-width: 44px;
+  .ww-session-btn,
+  .ww-checkbox-row,
+  .ww-scrubber {
+    min-height: var(--ww-target-touch, 44px);
+    min-width: var(--ww-target-touch, 44px);
+  }
+
+  .ww-studio-shell input[type='checkbox'] {
+    width: 22px;
+    height: 22px;
+    flex-shrink: 0;
   }
 
   .ww-tablist {

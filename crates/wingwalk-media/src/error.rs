@@ -24,8 +24,6 @@ pub enum MediaError {
     PolicyViolation(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("image error: {0}")]
-    Image(#[from] image::ImageError),
 }
 
 pub type Result<T> = std::result::Result<T, MediaError>;

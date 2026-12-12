@@ -33,6 +33,16 @@ for tool in openssl security; do
     fi
 done
 
+if [[ "${CERT_NAME}" == *$'\n'* || "${CERT_NAME}" == *$'\r'* || -z "${CERT_NAME}" ]]; then
+    echo "error: CERT_NAME must be non-empty and must not contain newline characters." >&2
+    exit 2
+fi
+
+if [[ ! "${CERT_DAYS}" =~ ^[0-9]+$ ]] || [[ "${CERT_DAYS}" -lt 1 ]]; then
+    echo "error: CERT_DAYS must be a positive integer." >&2
+    exit 2
+fi
+
 if security find-identity -v -p codesigning "${KEYCHAIN_PATH}" 2>/dev/null | grep -Fq "\"${CERT_NAME}\""; then
     echo "Local code-signing identity \"${CERT_NAME}\" already exists in ${KEYCHAIN_PATH}."
     echo "Use it with:"
@@ -51,7 +61,11 @@ OPENSSL_CFG="${TMP_DIR}/codesign.cnf"
 KEY_FILE="${TMP_DIR}/key.pem"
 CERT_FILE="${TMP_DIR}/cert.pem"
 P12_FILE="${TMP_DIR}/identity.p12"
+P12_PASS_FILE="${TMP_DIR}/p12.pass"
 P12_PASS="$(openssl rand -hex 24)"
+umask 077
+printf '%s' "${P12_PASS}" > "${P12_PASS_FILE}"
+chmod 600 "${P12_PASS_FILE}"
 
 cat > "${OPENSSL_CFG}" <<EOF
 [ req ]
@@ -78,31 +92,35 @@ openssl req -x509 -newkey rsa:2048 -nodes \
     -config "${OPENSSL_CFG}" >/dev/null 2>&1
 
 # Export PKCS#12 using macOS-compatible legacy/standard cipher flags.
+# Read passphrase strictly from a 0600 temp file (never -passout pass:... in argv / ps).
 if openssl pkcs12 -help 2>&1 | grep -Fq -- "-legacy"; then
     openssl pkcs12 -export -legacy \
         -inkey "${KEY_FILE}" \
         -in "${CERT_FILE}" \
         -out "${P12_FILE}" \
-        -passout "pass:${P12_PASS}" >/dev/null 2>&1
+        -passout "file:${P12_PASS_FILE}" >/dev/null 2>&1
 else
     openssl pkcs12 -export \
         -inkey "${KEY_FILE}" \
         -in "${CERT_FILE}" \
         -out "${P12_FILE}" \
-        -passout "pass:${P12_PASS}" >/dev/null 2>&1
+        -passout "file:${P12_PASS_FILE}" >/dev/null 2>&1
 fi
 
 echo "Importing \"${CERT_NAME}\" into ${KEYCHAIN_PATH}..."
-security import "${P12_FILE}" \
-    -k "${KEYCHAIN_PATH}" \
-    -P "${P12_PASS}" \
-    -T /usr/bin/codesign \
-    -T /usr/bin/security >/dev/null
+# Feed `import` via `security -i` stdin so the PKCS#12 passphrase never appears in argv / ps.
+{
+    printf 'import "%s" -k "%s" -P "%s" -T /usr/bin/codesign -T /usr/bin/security\n' \
+        "${P12_FILE//\"/\\\"}" \
+        "${KEYCHAIN_PATH//\"/\\\"}" \
+        "${P12_PASS}"
+} | security -i >/dev/null
 
 echo "Marking \"${CERT_NAME}\" trusted for Code Signing (macOS may prompt for your login password)..."
 if ! security add-trusted-cert -p codeSign -k "${KEYCHAIN_PATH}" "${CERT_FILE}"; then
-    echo "warning: automatic trust update was canceled or failed." >&2
-    echo "Open Keychain Access -> login -> Certificates -> double-click \"${CERT_NAME}\" -> Trust -> Code Signing -> Always Trust." >&2
+    echo "error: automatic trust update was canceled or failed (fail-closed)." >&2
+    echo "hint: re-run and approve the login keychain prompt, or open Keychain Access -> login -> Certificates -> double-click \"${CERT_NAME}\" -> Trust -> Code Signing -> Always Trust." >&2
+    exit 1
 fi
 
 echo ""

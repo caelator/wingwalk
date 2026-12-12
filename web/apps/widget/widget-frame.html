@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Wingwalk Assistant</title>
+  <link rel="stylesheet" href="/widget/frame.css">
+</head>
+<body>
+  <button id="toggle" type="button" aria-controls="panel" aria-expanded="false" aria-label="Open Wingwalk" disabled>W</button>
+  <main id="panel" hidden>
+    <strong>Wingwalk</strong>
+    <p id="site"></p>
+    <label>What happened?<textarea id="note" rows="4" maxlength="500"></textarea></label>
+    <p>Review this draft in Studio before sending. Leave out secrets.</p>
+    <a id="open" target="_blank" rel="noopener noreferrer">Review in Studio</a>
+  </main>
+  <script type="module" src="/widget/frame.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 [package]
 name = "wingwalk-cli"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -13,17 +13,19 @@ workspace = true
 [[bin]]
 name = "wingwalk"
 path = "src/main.rs"
+# The public facade already owns target/doc/wingwalk. Document the CLI library.
+doc = false
 
 [dependencies]
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "signal"] }
 toml = "0.8"
-wingwalk-app = { path = "../wingwalk-app" }
-wingwalk-auth = { path = "../wingwalk-auth" }
-wingwalk-bridge = { path = "../wingwalk-bridge" }
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-nmh = { path = "../wingwalk-nmh" }
-wingwalk-repair = { path = "../wingwalk-repair" }
-wingwalk-sandbox = { path = "../wingwalk-sandbox" }
-wingwalk-studio = { path = "../wingwalk-studio" }
+wingwalk-app = { version = "0.2.1", path = "../wingwalk-app" }
+wingwalk-auth = { version = "0.2.1", path = "../wingwalk-auth" }
+wingwalk-bridge = { version = "0.2.1", path = "../wingwalk-bridge" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-nmh = { version = "0.2.1", path = "../wingwalk-nmh" }
+wingwalk-repair = { version = "0.2.1", path = "../wingwalk-repair" }
+wingwalk-sandbox = { version = "0.2.1", path = "../wingwalk-sandbox" }
+wingwalk-studio = { version = "0.2.1", path = "../wingwalk-studio" }

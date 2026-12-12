@@ -15,7 +15,7 @@ use wingwalk_core::crypto::{SecretBytes, random_hex};
 use wingwalk_protocol::WatchEventKind;
 use wingwalk_studio::{
     ProjectProfile, STUDIO_STRICT_CSP, StudioActor, StudioActorHandle, StudioRuntimeConfig,
-    StudioShellConfig, StudioShellHost, StudioTab,
+    StudioShellConfig, StudioShellHost, StudioTab, studio_csp_for_bridge,
 };
 
 struct TempDir(PathBuf);
@@ -92,6 +92,8 @@ async fn profile_switch_immediately_stops_active_mic_watch_and_helper_browser() 
 
     // Start Watch Me + live mic + supervised helper child.
     let _watch_id = handle.start_watch(true).await.unwrap();
+    assert!(!handle.snapshot_latest().watch_sensors.mic_live);
+    handle.set_mic_state(true, false).await.unwrap();
     let _seq = handle
         .record_watch_event(WatchEventKind::Scroll { dx: 0.0, dy: 40.0 })
         .await
@@ -179,7 +181,7 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        br#"{"canonicalId":"session:studio-e2e","title":"Fix version","userPrompt":"bump to 2"}"#,
+        br#"{"canonicalId":"session:studio-e2e","deliberation":"murderboard","title":"Fix version","userPrompt":"bump to 2"}"#,
     )
     .await;
     assert_eq!(st_exp, 200, "explain failed: {body_exp}");
@@ -188,6 +190,57 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
     assert_eq!(exp_json["mode"], "sim");
     assert_eq!(exp_json["seatNotes"].as_array().unwrap().len(), 3);
     assert!(exp_json["diagnosis"].is_object());
+
+    let job_body = serde_json::json!({"operationId":exp_json["operationId"]}).to_string();
+    let job_headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    assert_eq!(
+        http_req(srv.addr(), "POST", "/api/jobs", &[], b"{}")
+            .await
+            .0,
+        401
+    );
+    let (status, _, job) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/jobs",
+        &job_headers,
+        job_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200, "{job}");
+    let info: Value = serde_json::from_str(&job).unwrap();
+    assert_eq!(info["state"], "succeeded");
+    assert_eq!(info["kind"], "explain");
+    assert_eq!(info["cancellable"], false);
+    assert!(!job.contains("bump to 2"));
+    let (status, _, expired) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/jobs/cancel",
+        &job_headers,
+        job_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_str::<Value>(&expired).unwrap()["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        http_req(
+            srv.addr(),
+            "POST",
+            "/api/explain",
+            &job_headers,
+            job_body.as_bytes()
+        )
+        .await
+        .0,
+        400
+    );
 
     // 1b. /api/studio/state, /api/watch/*, and /api/metrics round-trip!
     let (st_state, _, body_state) = http_req(
@@ -215,6 +268,8 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
     .await;
     assert_eq!(st_ws, 200, "watch start failed: {body_ws}");
 
+    let watch = serde_json::from_str::<Value>(&body_ws).unwrap();
+    assert_eq!(watch["micLive"], false);
     let (st_we, _, body_we) = http_req(
         srv.addr(),
         "POST",
@@ -223,7 +278,7 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        br##"{"kind":"click","x":120,"y":80,"target":"#btn"}"##,
+        serde_json::json!({"watchId":watch["watchId"],"kind":"click","x":120,"y":80,"target":"#btn","tMs":0}).to_string().as_bytes(),
     )
     .await;
     assert_eq!(st_we, 200, "watch event failed: {body_we}");
@@ -236,7 +291,7 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
         ],
-        b"{}",
+        body_ws.as_bytes(),
     )
     .await;
     assert_eq!(st_wstop, 200, "watch stop failed: {body_wstop}");
@@ -272,6 +327,35 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
         "pub fn v() -> u32 { 1 }\n"
     );
 
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let (missing, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair/approve",
+        &headers,
+        br#"{"canonicalId":"session:studio-e2e"}"#,
+    )
+    .await;
+    assert_eq!(missing, 400);
+    let stale =
+        serde_json::json!({"canonicalId":"session:studio-e2e","patchSha256":sha,"generation":0});
+    let (status, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair/approve",
+        &headers,
+        stale.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(
+        fs::read_to_string(ws.join("src/lib.rs"))
+            .unwrap()
+            .contains("{ 1 }")
+    );
     // 3. /api/repair/approve -> atomically promotes to live workspace with disk backup
     let approve_body = format!(r#"{{"canonicalId":"session:studio-e2e","patchSha256":"{sha}"}}"#);
     let (st_app, _, body_app) = http_req(
@@ -291,6 +375,15 @@ async fn studio_bridge_service_runs_end_to_end_stage_approve_and_undo_with_works
         "pub fn v() -> u32 { 2 }\n"
     );
 
+    let (force, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/revert",
+        &headers,
+        br#"{"canonicalId":"session:studio-e2e","force":true}"#,
+    )
+    .await;
+    assert_eq!(force, 403);
     // 4. /api/revert -> restores live workspace cleanly back to `1` via durable disk backup!
     let (st_rev, _, body_rev) = http_req(
         srv.addr(),
@@ -332,6 +425,7 @@ async fn studio_shell_host_enforces_strict_csp_loopback_and_blocks_traversal() {
                 bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
                 studio_ui_root: ui_dir.clone(),
                 auth_page_root: Some(auth_dir.clone()),
+                widget_root: None,
             },
             Arc::clone(&slot),
         )
@@ -344,10 +438,15 @@ async fn studio_shell_host_enforces_strict_csp_loopback_and_blocks_traversal() {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             studio_ui_root: ui_dir,
             auth_page_root: Some(auth_dir),
+            widget_root: None,
         },
         Some(StudioRuntimeConfig {
+            bridge_id: "test-bridge".into(),
+            enrollment_required: false,
+            enrollment_ready: true,
+            enrollment_file: None,
             bridge_url: "http://127.0.0.1:49152".into(),
-            auth_url: "http://127.0.0.1:49153/auth".into(),
+            auth_url: "http://localhost:49153/auth".into(),
             mode: "sim".into(),
             webauthn_mode: "strict".into(),
             dev_token: None,
@@ -360,50 +459,66 @@ async fn studio_shell_host_enforces_strict_csp_loopback_and_blocks_traversal() {
     .await
     .unwrap();
 
-    // 0. /studio-config.json exposes runtime discovery payload with strict CSP!
+    let expected_csp = studio_csp_for_bridge(Some("http://127.0.0.1:49152"));
+    assert!(!STUDIO_STRICT_CSP.contains("127.0.0.1:*"));
+    assert!(!expected_csp.contains('*'));
+
+    // 0. /studio-config.json exposes runtime discovery payload with pinned strict CSP!
     let (st_cfg, hdr_cfg, body_cfg) =
         http_req(host.addr(), "GET", "/studio-config.json", &[], b"").await;
     assert_eq!(st_cfg, 200);
-    assert!(hdr_cfg.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(hdr_cfg.contains(&format!("Content-Security-Policy: {expected_csp}")));
+    assert!(hdr_cfg.contains("Cross-Origin-Resource-Policy: same-origin"));
     let cfg_json: Value = serde_json::from_str(&body_cfg).unwrap();
     assert_eq!(cfg_json["bridgeUrl"], "http://127.0.0.1:49152");
     assert_eq!(cfg_json["protocolVersion"], 2);
     assert!(cfg_json.get("devToken").is_none());
 
-    // 1. Studio index serves with strict CSP + nosniff + DENY!
+    // 1. Studio index serves with pinned strict CSP + nosniff + DENY!
     let (st_idx, hdr_idx, body_idx) = http_req(host.addr(), "GET", "/", &[], b"").await;
     assert_eq!(st_idx, 200);
     assert!(body_idx.contains("Studio"));
-    assert!(hdr_idx.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(hdr_idx.contains(&format!("Content-Security-Policy: {expected_csp}")));
     assert!(hdr_idx.contains("X-Frame-Options: DENY"));
     assert!(hdr_idx.contains("X-Content-Type-Options: nosniff"));
 
-    // 2. /auth route serves auth-page bundle with strict CSP.
+    // 2. /auth route serves auth-page bundle with connect-src 'self' strict CSP.
     let (st_auth, hdr_auth, body_auth) =
         http_req(host.addr(), "GET", "/auth?cid=abc", &[], b"").await;
     assert_eq!(st_auth, 200);
     assert!(body_auth.contains("Auth"));
-    assert!(hdr_auth.contains("Content-Security-Policy: default-src 'self'"));
+    assert!(hdr_auth.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+
+    // 2b. /widget-frame.html serves safe zero-inline fallback HTML.
+    let (st_wf, hdr_wf, body_wf) =
+        http_req(host.addr(), "GET", "/widget-frame.html", &[], b"").await;
+    assert_eq!(st_wf, 200);
+    assert!(hdr_wf.contains("Cross-Origin-Resource-Policy: cross-origin"));
+    assert!(!body_wf.contains("<script"));
+    assert!(!body_wf.contains("<style"));
 
     // 3. Path traversal (`/../secret.txt`) MUST be blocked 403!
     let (st_trav, _, _) = http_req(host.addr(), "GET", "/../secret.txt", &[], b"").await;
     assert_eq!(st_trav, 403);
 
-    // 4. DNS-rebinding Host (`evil.com`) MUST be blocked 403!
+    // 4. DNS-rebinding Host (`evil.com`, `[::1].evil.com`) MUST be blocked 403!
     let (st_host, _, _) = http_req(host.addr(), "GET", "/", &[("Host", "evil.com")], b"").await;
     assert_eq!(st_host, 403);
+    let (st_v6_host, _, _) =
+        http_req(host.addr(), "GET", "/", &[("Host", "[::1].evil.com")], b"").await;
+    assert_eq!(st_v6_host, 403);
 
     // 5. Built-in /favicon.ico and /favicon.svg return 200 OK with strict CSP (0 console 404s!).
     let (st_ico, hdr_ico, body_ico) = http_req(host.addr(), "GET", "/favicon.ico", &[], b"").await;
     assert_eq!(st_ico, 200);
     assert!(hdr_ico.contains("Content-Type: image/x-icon"));
-    assert!(hdr_ico.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(hdr_ico.contains(&format!("Content-Security-Policy: {expected_csp}")));
     assert!(!body_ico.is_empty());
 
     let (st_svg, hdr_svg, body_svg) = http_req(host.addr(), "GET", "/favicon.svg", &[], b"").await;
     assert_eq!(st_svg, 200);
     assert!(hdr_svg.contains("Content-Type: image/svg+xml"));
-    assert!(hdr_svg.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    assert!(hdr_svg.contains(&format!("Content-Security-Policy: {expected_csp}")));
     assert!(body_svg.contains("<svg"));
 
     host.shutdown();
@@ -515,12 +630,52 @@ async fn workspace_wingwalk_toml_allowed_extensions_are_honored_on_boot_and_prof
     .await;
     assert_eq!(st_md, 400, "unlisted .md must still be rejected: {body_md}");
 
-    // 4. Switching profile via `POST /api/studio/profile` loads `<ws_b>/wingwalk.toml`!
+    // 4. Un-allowlisted workspace switch MUST fail closed with 403 Forbidden!
     let switch_body = serde_json::json!({
         "workspace": ws_b.display().to_string(),
         "name": "Workspace B"
     })
     .to_string();
+    let (st_sw_denied, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/studio/profile",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        switch_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        st_sw_denied, 403,
+        "un-allowlisted workspace switch must be rejected with 403"
+    );
+
+    // Explicitly allow ws_b, verify traversal profile id is rejected with 400, then switch cleanly.
+    handle.allow_workspace(&ws_b).await.unwrap();
+    let bad_id_body = serde_json::json!({
+        "id": "../evil",
+        "workspace": ws_b.display().to_string(),
+        "name": "Evil"
+    })
+    .to_string();
+    let (st_bad_id, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/studio/profile",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        bad_id_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        st_bad_id, 400,
+        "traversal profile id must be rejected with 400"
+    );
+
     let (st_sw, _, body_sw) = http_req(
         srv.addr(),
         "POST",
@@ -785,7 +940,7 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     assert_eq!(st_idle, 204, "idle frame must return 204: {hdr_idle}");
     assert!(bytes_idle.is_empty());
 
-    // 3. Headless `POST /api/surface/capture-region` before any frame -> 200 with `hasLiveFrame: false`.
+    // 3. Headless `POST /api/surface/capture-region` before any frame must fail without storing a placeholder.
     let (st_cap0, _, body_cap0) = http_req(
         srv.addr(),
         "POST",
@@ -797,13 +952,10 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
         br#"{"x":10,"y":20,"w":100,"h":50}"#,
     )
     .await;
-    assert_eq!(st_cap0, 200, "headless capture failed: {body_cap0}");
-    let cap0_json: Value = serde_json::from_str(&body_cap0).unwrap();
-    assert_eq!(cap0_json["hasLiveFrame"], false);
-    assert!(cap0_json["mediaId"].as_str().unwrap().starts_with("media-"));
-    let captured_png_media_id = cap0_json["mediaId"].as_str().unwrap().to_owned();
+    assert_eq!(st_cap0, 503, "{body_cap0}");
+    assert!(!body_cap0.contains("mediaId"));
 
-    // 4. `POST /api/surface/connect`: screen, ssh_pty, device, invalid kind (400), SSRF metadata (403).
+    // 4. `POST /api/surface/connect`: truthful `slot_only` (`connected: false`) before live frames arrive!
     let (st_scr, _, body_scr) = http_req(
         srv.addr(),
         "POST",
@@ -817,7 +969,8 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_scr, 200, "screen connect failed: {body_scr}");
     let scr_json: Value = serde_json::from_str(&body_scr).unwrap();
-    assert_eq!(scr_json["connected"], true);
+    assert_eq!(scr_json["connected"], false);
+    assert_eq!(scr_json["status"], "slot_only");
     assert_eq!(scr_json["kind"], "screen");
     assert_eq!(scr_json["label"], "Main Display");
 
@@ -834,7 +987,8 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_ssh, 200, "ssh_pty connect failed: {body_ssh}");
     let ssh_json: Value = serde_json::from_str(&body_ssh).unwrap();
-    assert_eq!(ssh_json["connected"], true);
+    assert_eq!(ssh_json["connected"], false);
+    assert_eq!(ssh_json["status"], "slot_only");
     assert_eq!(ssh_json["kind"], "ssh_pty");
     assert_eq!(ssh_json["target"], "dev@192.0.2.10:2222");
 
@@ -851,9 +1005,28 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_dev, 200, "device connect failed: {body_dev}");
     let dev_json: Value = serde_json::from_str(&body_dev).unwrap();
-    assert_eq!(dev_json["connected"], true);
+    assert_eq!(dev_json["connected"], false);
+    assert_eq!(dev_json["status"], "slot_only");
     assert_eq!(dev_json["kind"], "device");
 
+    // Native sources require the operator's exact configured target, even for local feeds.
+    for target in [
+        serde_json::json!({"kind":"ssh_pty","host":"example.invalid","nativeCapture":true}),
+        serde_json::json!({"kind":"device","url":"http://127.0.0.1:18765/frame","nativeCapture":true}),
+    ] {
+        let (status, _, _) = http_req(
+            srv.addr(),
+            "POST",
+            "/api/surface/connect",
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            target.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 403);
+    }
     let (st_bad_kind, _, _) = http_req(
         srv.addr(),
         "POST",
@@ -867,18 +1040,27 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_bad_kind, 400);
 
-    let (st_ssrf, _, _) = http_req(
-        srv.addr(),
-        "POST",
-        "/api/surface/connect",
-        &[
-            ("Authorization", &auth),
-            ("Content-Type", "application/json"),
-        ],
-        br#"{"kind":"device","url":"http://169.254.169.254/latest/meta-data"}"#,
-    )
-    .await;
-    assert_eq!(st_ssrf, 403);
+    for ssrf_url in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://2852039166/latest/meta-data",
+        "http://0xa9fea9fe/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/latest/meta-data",
+        "http://100.100.100.200/latest/meta-data",
+    ] {
+        let body = serde_json::json!({ "kind": "device", "url": ssrf_url }).to_string();
+        let (st_ssrf, _, _) = http_req(
+            srv.addr(),
+            "POST",
+            "/api/surface/connect",
+            &[
+                ("Authorization", &auth),
+                ("Content-Type", "application/json"),
+            ],
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(st_ssrf, 403, "SSRF guard must block `{ssrf_url}` with 403");
+    }
 
     // 5. Push a real 16x12 RGBA frame into `FrameSlot` -> `GET /api/surface/frame` returns 200 image/png!
     let rgba = [56u8, 189, 248, 255].repeat(16 * 12);
@@ -894,6 +1076,20 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
         .unwrap(),
     );
     handle.frame_slot().push(frame);
+
+    // Once a live frame arrives, activeSurface flips truthfully to connected=true, status="live".
+    let (st_live, _, body_live) = http_req(
+        srv.addr(),
+        "GET",
+        "/api/studio/state",
+        &[("Authorization", &auth)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_live, 200);
+    let live_json: Value = serde_json::from_str(&body_live).unwrap();
+    assert_eq!(live_json["activeSurface"]["connected"], true);
+    assert_eq!(live_json["activeSurface"]["status"], "live");
 
     let (st_frame, hdr_frame, png_bytes) = http_req_bytes(
         srv.addr(),
@@ -936,6 +1132,7 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_cap1, 200, "live capture-region failed: {body_cap1}");
     let cap1_json: Value = serde_json::from_str(&body_cap1).unwrap();
+    let captured_png_media_id = cap1_json["mediaId"].as_str().unwrap().to_owned();
     assert_eq!(cap1_json["hasLiveFrame"], true);
     assert_eq!(cap1_json["width"], 8);
     assert_eq!(cap1_json["height"], 6);
@@ -955,6 +1152,30 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_bad_reg, 400);
 
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let mut incidents = Vec::new();
+    for _ in 0..2 {
+        let body = serde_json::json!({"mediaId":captured_png_media_id,"userPrompt":"explain this frame","deliberation":"parallel"});
+        let (status, _, result) = http_req(
+            srv.addr(),
+            "POST",
+            "/api/explain",
+            &headers,
+            body.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200, "{result}");
+        incidents.push(
+            serde_json::from_str::<Value>(&result).unwrap()["canonicalId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    assert_ne!(incidents[0], incidents[1]);
     // 7. `POST /api/surface/disconnect` tears down surface cleanly.
     let (st_disc, _, body_disc) = http_req(
         srv.addr(),
@@ -971,6 +1192,7 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     let disc_json: Value = serde_json::from_str(&body_disc).unwrap();
     assert_eq!(disc_json["connected"], false);
     assert_eq!(disc_json["kind"], "none");
+    assert!(handle.frame_slot().latest_ref().is_none());
 
     // 8. `POST /api/voice/transcribe` fails closed on missing/unknown/non-WAV mediaId.
     let (st_v_missing, _, _) = http_req(
@@ -1013,5 +1235,211 @@ async fn step2_surface_viewport_capture_detected_clis_and_voice_fail_closed() {
     .await;
     assert_eq!(st_v_png, 400);
 
+    let (status, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/session/delete",
+        &headers,
+        serde_json::json!({"canonicalId":incidents[0]})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let body = serde_json::json!({"mediaId":captured_png_media_id});
+    let (status, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/explain",
+        &headers,
+        body.to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "deleted evidence must no longer be retrievable"
+    );
+
+    // Raw filesystem path parameter MUST be rejected (removed in v0.2.1).
+    let (st_v_path, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"wavPath":"/etc/passwd"}"#,
+    )
+    .await;
+    assert_eq!(st_v_path, 400);
+
+    // 9. `POST /api/deploy` without configured `repair.deploy_cmd` returns 501 Not Implemented.
+    let (st_dep, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/deploy",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_dep, 501);
+
+    // 10. `POST /api/watch/event` rejects inactive watch (400) and unknown event types (400).
+    let (st_we_inactive, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/event",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"type":"scroll","dx":0,"dy":10}"#,
+    )
+    .await;
+    assert_eq!(st_we_inactive, 400);
+
+    let (st_wstart, _, start_json) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/start",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"enableMic":false}"#,
+    )
+    .await;
+    assert_eq!(st_wstart, 200);
+
+    let start = serde_json::from_str::<Value>(&start_json).unwrap();
+    let (st_we_unknown, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/event",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        serde_json::json!({"watchId":start["watchId"],"type":"totally_unknown_kind"})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st_we_unknown, 400);
+
+    let (st_we_ts, _, body_we_ts) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/watch/event",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        serde_json::json!({"watchId":start["watchId"],"type":"frame_spike","dtMs":48.5,"fps":20.6,"severity":"jank"}).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        st_we_ts, 200,
+        "canonical TS frame_spike failed: {body_we_ts}"
+    );
+    let we_json: Value = serde_json::from_str(&body_we_ts).unwrap();
+    assert!(we_json.get("elapsedSecs").is_some());
+
     srv.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_config_and_symlink_staged_repair_fail_closed() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("symlink-fail-closed");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let outside_toml = tmp.path().join("outside.toml");
+    fs::write(&outside_toml, "schema_version = 2\n").unwrap();
+    symlink(&outside_toml, ws.join("wingwalk.toml")).unwrap();
+
+    // Symlinked wingwalk.toml must fail closed in try_local AND StudioActor::new.
+    assert!(ProjectProfile::try_local("sym", "Sym", &ws, tmp.path().join("j-sym")).is_err());
+    let profile_err = ProjectProfile::local("sym", "Sym", &ws, tmp.path().join("j-sym"));
+    assert!(profile_err.config_error.is_some());
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    assert!(StudioActor::new(profile_err, clock.clone()).is_err());
+
+    // Symlink target inside workspace must be rejected when staging an edit.
+    let ws2 = tmp.path().join("ws2");
+    fs::create_dir_all(ws2.join("src")).unwrap();
+    let outside_secret = tmp.path().join("outside.rs");
+    fs::write(&outside_secret, "// untouched\n").unwrap();
+    symlink(&outside_secret, ws2.join("src/link.rs")).unwrap();
+
+    let p2 = ProjectProfile::try_local("sym2", "Sym2", &ws2, tmp.path().join("j2")).unwrap();
+    let actor = StudioActor::new(p2, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let tok = "symlink-stage-token";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            bridge_token: SecretBytes::new(tok.as_bytes().to_vec()),
+            allow_mutations: true,
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let auth = format!("Bearer {tok}");
+    let (st_link, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:sym-escape","edits":{"src/link.rs":"// pwned\n"}}"#,
+    )
+    .await;
+    assert_eq!(st_link, 403);
+    assert_eq!(
+        fs::read_to_string(&outside_secret).unwrap(),
+        "// untouched\n"
+    );
+    srv.shutdown();
+}
+
+#[test]
+fn startup_and_profile_switch_reject_unsafe_policy_and_unknown_schema() {
+    let temp = TempDir::new("policy");
+    let p = ProjectProfile::local("safe", "Safe", temp.path(), temp.path().join("journal"));
+    let clock = Arc::new(MockClock::new(42));
+    let mut actor = StudioActor::new(p.clone(), clock.clone()).unwrap();
+    let mut bad = p.clone();
+    bad.config.repair.isolated_worktree = false;
+    assert!(StudioActor::new(bad.clone(), clock).is_err());
+    assert!(actor.switch_profile(bad).is_err());
+    let mut auth_change = p;
+    auth_change.config.webauthn.mode = WebAuthnMode::Off;
+    assert!(actor.switch_profile(auth_change).is_err());
+    fs::write(temp.path().join("wingwalk.toml"), "schema_version=99").unwrap();
+    assert!(
+        ProjectProfile::try_local("unknown", "Future", temp.path(), temp.path().join("j")).is_err()
+    );
+    assert_eq!(actor.snapshot().profile_switch_count, 0);
 }

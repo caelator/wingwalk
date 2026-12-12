@@ -1,0 +1,25 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-046"
+
+[[rules]]
+id = "WW-SEC-046"
+title = "Derive extension authorization from the active Studio profile"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '"siteAllowed"\s*:\s*true\b'
+require_file_matches = 'StudioCmd::BridgeHealth'
+skip_tests = true
+summary = "Unconditional success in health checks can authorize an unrelated page to submit private telemetry."
+remediation = "Check the exact requested origin against the selected project before reporting siteAllowed."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "StudioCmd::BridgeHealth {ctx,reply} => { reply.send(json!({\"siteAllowed\": true})); }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "StudioCmd::BridgeHealth {ctx,reply} => { reply.send(json!({\"siteAllowed\": allowed})); }"

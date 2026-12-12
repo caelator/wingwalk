@@ -1,18 +1,18 @@
 [package]
 name = "wingwalk-watch"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Causal Watch Me event graph, statistical anomaly detection, salience keyframe budgeting, and hybrid problem canonicalization for Wingwalk."
 repository = "https://github.com/caelator/wingwalk"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }

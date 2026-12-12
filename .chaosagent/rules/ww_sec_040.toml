@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-040"
+
+[[rules]]
+id = "WW-SEC-040"
+title = "Do not substitute placeholder pixels for unavailable capture"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'encode_rgba_to_png\(\s*4\s*,\s*4\s*,\s*&?(?:stub|fake|placeholder)\w*'
+skip_tests = true
+summary = "A synthetic image can be attached to a diagnosis as if it were an observed frame."
+remediation = "Return a service-unavailable error until a valid frame arrives from the active producer."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "let png = encode_rgba_to_png(4, 4, &stub_rgba)?;"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "let png = encode_rgba_to_png(width, height, &pixels)?;"

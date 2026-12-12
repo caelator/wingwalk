@@ -61,16 +61,45 @@ fn style_widget(w: &mut egui::style::WidgetVisuals, bg: Rgb, fg: Rgb, border: Rg
     w.bg_stroke = Stroke::new(bw, rgb(border));
 }
 
-/// Builds a token-driven `egui::Style` scoped to Wingwalk panels without mutating host globals.
+#[derive(Clone)]
+struct CachedScopedStyle {
+    key: (ThemeKind, bool),
+    base_ptr: usize,
+    style: std::sync::Arc<egui::Style>,
+}
+
+/// Builds (and caches per-`Context`) a token-driven `egui::Style` scoped to Wingwalk panels
+/// without mutating host globals or cloning `egui::Style` every frame.
 #[must_use]
 pub fn scoped_style(
     ctx: &egui::Context,
     theme: ThemeKind,
     reduced_motion: bool,
 ) -> std::sync::Arc<egui::Style> {
-    let mut style = (*ctx.style()).clone();
+    let base = ctx.style();
+    let base_ptr = std::sync::Arc::as_ptr(&base) as usize;
+    let key = (theme, reduced_motion);
+    let cache_id = egui::Id::new("wingwalk_cached_scoped_style");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<CachedScopedStyle>(cache_id))
+        && cached.key == key
+        && cached.base_ptr == base_ptr
+    {
+        return cached.style;
+    }
+    let mut style = (*base).clone();
     populate_style(&mut style, theme, reduced_motion);
-    std::sync::Arc::new(style)
+    let arc = std::sync::Arc::new(style);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            cache_id,
+            CachedScopedStyle {
+                key,
+                base_ptr,
+                style: std::sync::Arc::clone(&arc),
+            },
+        );
+    });
+    arc
 }
 
 /// Applies `wingwalk-tokens` visuals globally to an `egui::Context` (opt-in for standalone hosts).

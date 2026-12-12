@@ -27,9 +27,19 @@ impl Severity {
 }
 
 /// Validated canonical problem / session identifier.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct CanonicalProblemId(String);
+
+impl<'de> Deserialize<'de> for CanonicalProblemId {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl CanonicalProblemId {
     pub(crate) fn new_unchecked(raw: String) -> Self {
@@ -109,9 +119,9 @@ impl DeliberationMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MurderboardVerdict {
-    #[default]
     Approve,
     Amend,
+    #[default]
     Kill,
 }
 

@@ -1,0 +1,32 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-045"
+
+[[rules]]
+id = "WW-SEC-045"
+title = "Route automated Antigravity launches through the guarded client"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '(?:Command::new\(\s*|(?:Self|CliAdapter)::Agy\s*=>\s*)"(?:[^"]*/)?agy(?:\.exe)?"'
+skip_tests = true
+summary = "Bypassing the guarded client skips fleet credential isolation and auth breaker handling."
+remediation = "Resolve agy-guard and stop immediately on breaker exit or diagnostic."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-council/src/router.rs"
+code = "Self::Agy => \"agy\","
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-council/src/router.rs"
+code = "let command = Command::new(\"/usr/local/bin/agy\");"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-council/src/router.rs"
+code = "Self::Agy => \"agy-guard\","
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-council/src/router.rs"
+code = "let command = Command::new(\"/usr/local/bin/agy-guard\");"

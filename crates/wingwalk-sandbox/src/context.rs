@@ -3,7 +3,7 @@
 use crate::error::{Result, SandboxError};
 use crate::fs_private::{ensure_private_dir, home_dir};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::process::Command;
 
 /// Injected, zero-global-state sandbox configuration passed explicitly into every confined
@@ -18,6 +18,9 @@ pub struct SandboxContext {
     pub egress_proxy_port: Option<u16>,
     /// Whether verify/build commands are allowed outbound network access (default `false`).
     pub allow_verify_network: bool,
+    /// Explicit Cargo target directory permitted for verify/build sandboxes (replaces reading
+    /// unvalidated global `CARGO_TARGET_DIR` inside profile builders).
+    pub cargo_target_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxContext {
@@ -27,6 +30,7 @@ impl Default for SandboxContext {
             real_home: home_dir(),
             egress_proxy_port: None,
             allow_verify_network: false,
+            cargo_target_dir: None,
         }
     }
 }
@@ -67,6 +71,13 @@ impl SandboxContext {
     #[must_use]
     pub const fn with_verify_network(mut self, allow: bool) -> Self {
         self.allow_verify_network = allow;
+        self
+    }
+
+    /// Configures an explicit Cargo target directory allowed for verify/build confinement.
+    #[must_use]
+    pub fn with_cargo_target_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.cargo_target_dir = dir;
         self
     }
 }
@@ -115,7 +126,56 @@ pub fn validate_sandbox_path(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Validates an `adapter_config_dir` relative subpath under `$HOME`.
+///
+/// Rejects empty strings, control characters, absolute paths, `.` and `..` components so an
+/// adapter config path can never traverse outside `$HOME` or widen access to all of `$HOME`.
+pub fn validate_adapter_config_dir(cfg_rel: &str) -> Result<PathBuf> {
+    if cfg_rel.is_empty()
+        || cfg_rel.contains('\0')
+        || cfg_rel.contains('\n')
+        || cfg_rel.contains('\r')
+        || cfg_rel.starts_with('/')
+        || cfg_rel.starts_with('\\')
+    {
+        return Err(SandboxError::PolicyViolation(format!(
+            "invalid adapter_config_dir `{cfg_rel}`"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    let mut normal_count = 0_usize;
+    for comp in Path::new(cfg_rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return Err(SandboxError::PolicyViolation(format!(
+                        "empty component in adapter_config_dir `{cfg_rel}`"
+                    )));
+                }
+                clean.push(seg);
+                normal_count += 1;
+            }
+            Component::ParentDir
+            | Component::CurDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(SandboxError::PolicyViolation(format!(
+                    "disallowed path traversal component in adapter_config_dir `{cfg_rel}`"
+                )));
+            }
+        }
+    }
+    if normal_count == 0 {
+        return Err(SandboxError::PolicyViolation(format!(
+            "adapter_config_dir `{cfg_rel}` resolved to empty path"
+        )));
+    }
+    Ok(clean)
+}
+
 /// Builds a sanitized `PATH` containing standard system and user toolchain directories.
+///
+/// Rejects relative `PATH` entries (such as `.`) and entries containing control characters.
 #[must_use]
 pub fn build_safe_path_env(real_home: Option<&Path>) -> String {
     let mut path_parts: Vec<String> = vec![
@@ -124,13 +184,19 @@ pub fn build_safe_path_env(real_home: Option<&Path>) -> String {
         "/usr/bin".to_owned(),
         "/bin".to_owned(),
     ];
-    if let Some(home) = real_home {
+    if let Some(home) = real_home
+        && home.is_absolute()
+    {
         path_parts.push(home.join(".local/bin").to_string_lossy().into_owned());
         path_parts.push(home.join(".cargo/bin").to_string_lossy().into_owned());
     }
     if let Ok(existing) = std::env::var("PATH") {
         for seg in existing.split(':') {
-            if !seg.is_empty() && !path_parts.iter().any(|p| p == seg) {
+            if !seg.is_empty()
+                && !seg.bytes().any(|b| b.is_ascii_control())
+                && Path::new(seg).is_absolute()
+                && !path_parts.iter().any(|p| p == seg)
+            {
                 path_parts.push(seg.to_owned());
             }
         }
@@ -138,18 +204,25 @@ pub fn build_safe_path_env(real_home: Option<&Path>) -> String {
     path_parts.join(":")
 }
 
-/// Constructs a `tokio::process::Command` with a scrubbed environment pointing `HOME`,
-/// `XDG_CONFIG_HOME`, and `TMPDIR` at explicit isolated directories.
-pub fn scrubbed_command_with_home(
+pub(crate) struct ScrubbedCommandOptions<'a> {
+    pub env_home: &'a Path,
+    pub xdg_config_home: &'a Path,
+    pub isolated_tmp: &'a Path,
+    pub real_home: Option<&'a Path>,
+    pub ensure_home_private: bool,
+    pub strip_no_proxy: bool,
+}
+
+pub(crate) fn scrubbed_command_internal(
     bin: &Path,
     cwd: &Path,
-    isolated_home: &Path,
-    isolated_tmp: &Path,
-    real_home: Option<&Path>,
+    opts: &ScrubbedCommandOptions<'_>,
 ) -> Result<Command> {
-    ensure_private_dir(isolated_home)?;
-    ensure_private_dir(&isolated_home.join(".config"))?;
-    ensure_private_dir(isolated_tmp)?;
+    if opts.ensure_home_private {
+        ensure_private_dir(opts.env_home)?;
+    }
+    ensure_private_dir(opts.xdg_config_home)?;
+    ensure_private_dir(opts.isolated_tmp)?;
 
     let mut cmd = Command::new(bin);
     cmd.current_dir(cwd);
@@ -166,16 +239,43 @@ pub fn scrubbed_command_with_home(
         "NO_PROXY",
         "no_proxy",
     ] {
+        if opts.strip_no_proxy && (key == "NO_PROXY" || key == "no_proxy") {
+            continue;
+        }
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
         }
     }
 
-    cmd.env("HOME", isolated_home);
-    cmd.env("XDG_CONFIG_HOME", isolated_home.join(".config"));
-    cmd.env("TMPDIR", isolated_tmp);
-    cmd.env("PATH", build_safe_path_env(real_home));
+    cmd.env("HOME", opts.env_home);
+    cmd.env("XDG_CONFIG_HOME", opts.xdg_config_home);
+    cmd.env("TMPDIR", opts.isolated_tmp);
+    cmd.env("PATH", build_safe_path_env(opts.real_home));
     Ok(cmd)
+}
+
+/// Constructs a `tokio::process::Command` with a scrubbed environment pointing `HOME`,
+/// `XDG_CONFIG_HOME`, and `TMPDIR` at explicit isolated directories.
+pub fn scrubbed_command_with_home(
+    bin: &Path,
+    cwd: &Path,
+    isolated_home: &Path,
+    isolated_tmp: &Path,
+    real_home: Option<&Path>,
+) -> Result<Command> {
+    let xdg = isolated_home.join(".config");
+    scrubbed_command_internal(
+        bin,
+        cwd,
+        &ScrubbedCommandOptions {
+            env_home: isolated_home,
+            xdg_config_home: &xdg,
+            isolated_tmp,
+            real_home,
+            ensure_home_private: true,
+            strip_no_proxy: false,
+        },
+    )
 }
 
 /// Constructs a scrubbed `tokio::process::Command` for build/verify runners (`cargo`, `npm`, `pytest`)

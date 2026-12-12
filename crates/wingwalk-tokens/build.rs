@@ -151,26 +151,33 @@ impl<'a> Parser<'a> {
 
     fn parse_str(&mut self) -> String {
         self.expect(b'"');
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             match b {
-                b'"' => return out,
+                b'"' => {
+                    return String::from_utf8(out)
+                        .unwrap_or_else(|e| panic!("invalid UTF-8 in JSON string: {e}"));
+                }
                 b'\\' => {
+                    assert!(
+                        self.pos < self.bytes.len(),
+                        "unterminated JSON escape sequence at EOF"
+                    );
                     let esc = self.bytes[self.pos];
                     self.pos += 1;
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => out.push(b'"'),
+                        b'\\' => out.push(b'\\'),
+                        b'/' => out.push(b'/'),
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
                         other => panic!("unsupported JSON escape `\\{}`", other as char),
                     }
                 }
-                other => out.push(other as char),
+                other => out.push(other),
             }
         }
         panic!("unterminated JSON string");
@@ -310,15 +317,34 @@ fn emit_type_style(out: &mut String, name: &str, obj: &JsonVal) {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let tokens_path = manifest_dir
+    let workspace_tokens = manifest_dir
         .join("..")
         .join("..")
         .join("design")
         .join("tokens.json");
-    println!("cargo:rerun-if-changed={}", tokens_path.display());
+    let packaged_tokens = manifest_dir.join("tokens.json");
 
-    let raw = fs::read_to_string(&tokens_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", tokens_path.display()));
+    let raw = if workspace_tokens.is_file() {
+        println!("cargo:rerun-if-changed={}", workspace_tokens.display());
+        let ws_raw = fs::read_to_string(&workspace_tokens)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", workspace_tokens.display()));
+        if packaged_tokens.is_file() {
+            println!("cargo:rerun-if-changed={}", packaged_tokens.display());
+            let pkg_raw = fs::read_to_string(&packaged_tokens)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", packaged_tokens.display()));
+            assert!(
+                ws_raw == pkg_raw,
+                "{} has drifted from {}; copy design/tokens.json to crates/wingwalk-tokens/tokens.json",
+                packaged_tokens.display(),
+                workspace_tokens.display()
+            );
+        }
+        ws_raw
+    } else {
+        println!("cargo:rerun-if-changed={}", packaged_tokens.display());
+        fs::read_to_string(&packaged_tokens)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", packaged_tokens.display()))
+    };
     let mut parser = Parser::new(&raw);
     let root = parser.parse_value();
 
@@ -383,10 +409,13 @@ fn main() {
     let _ = writeln!(out, "}};\n");
 
     let targets = root.req("targets");
+    let touch_hit_px = targets.req("touch_hit_px").as_u16();
+    let _ = writeln!(out, "pub const TOUCH_HIT_PX: u16 = {touch_hit_px};\n");
     let _ = writeln!(out, "pub const TARGETS: TargetMinimums = TargetMinimums {{");
     for k in [
         "min_hit_px",
         "standard_hit_px",
+        "touch_hit_px",
         "primary_cta_height_px",
         "safety_bar_height_px",
         "focus_ring_width_px",

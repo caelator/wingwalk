@@ -9,8 +9,8 @@ pub mod wwp2;
 
 pub use error::{PlatformError, Result};
 pub use helper::{
-    HelperSttPayload, HelperSttSegment, SupervisedChild, locate_wingwalk_helper,
-    transcribe_via_helper,
+    HelperSttPayload, HelperSttSegment, SupervisedChild, is_trusted_helper_binary,
+    locate_wingwalk_helper, transcribe_via_helper,
 };
 pub use host::{
     FrontmostWindowInfo, PlatformHost, PlatformKind, TccPermissionState, TccPreflightReport,
@@ -153,5 +153,57 @@ mod tests {
             "SupervisedChild::drop took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn wwp2_decoder_caps_buffer_and_reports_truncated_payload() {
+        let mut dec = Wwp2StreamDecoder::new(64);
+        let huge = vec![0xAA; 1024];
+        dec.push_bytes(&huge);
+        assert!(dec.buffered_bytes() <= 64 + WWP2_HEADER_SIZE);
+
+        let valid =
+            encode_frame(&Wwp2Frame::new(Wwp2Opcode::Control, 9, vec![1u8; 32]), 64).unwrap();
+        let mut partial = std::io::Cursor::new(&valid[..WWP2_HEADER_SIZE + 10]);
+        let mut dec2 = Wwp2StreamDecoder::new(64);
+        assert!(matches!(
+            read_frame(&mut partial, &mut dec2),
+            Err(PlatformError::TruncatedPayload {
+                expected: 32,
+                actual: 10
+            })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uds_bind_refuses_regular_file_and_helper_trust_rejects_symlinks_and_writable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wingwalk-platform-sec-{}",
+            wingwalk_core::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let regular = dir.join("not-a-socket");
+        std::fs::write(&regular, b"keep-me").unwrap();
+        assert!(bind_private_uds_listener(&regular).is_err());
+        assert!(regular.is_file(), "regular file must not be unlinked");
+
+        let bin = dir.join("helper-bin");
+        std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_trusted_helper_binary(&bin));
+
+        let link = dir.join("helper-link");
+        symlink(&bin, &link).unwrap();
+        assert!(!is_trusted_helper_binary(&link));
+
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!is_trusted_helper_binary(&bin));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

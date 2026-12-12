@@ -11,6 +11,7 @@
 
 use eframe::egui;
 use wingwalk::WingwalkPlugin;
+use wingwalk::core::crypto::sha256_hex;
 use wingwalk::egui::theme::{apply_theme, card_frame, draw_badge, styled_button, text};
 use wingwalk::egui::{
     ApprovalGateInput, CouncilViewState, ExecutionMode, SafetyChromeState, SeatNoteView,
@@ -232,6 +233,7 @@ fn build_demo_approval(
         Vec::new()
     };
 
+    let patch_sha256 = sha256_hex(bundle.preview_diff.as_bytes());
     ApprovalViewModel {
         protocol_version: PROTOCOL_VERSION,
         session_id: cid.clone(),
@@ -239,7 +241,7 @@ fn build_demo_approval(
         required_gate: gate_kind,
         risk_tier: effective_tier,
         auth_tier,
-        patch_sha256: "e9a4f7c2b1085d3c674f90e1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5".to_owned(),
+        patch_sha256,
         headline: "Fix Barometric Altitude 3.28x unit-conversion bug".to_owned(),
         summary:
             "Removes redundant meter-to-foot multiplication on ARINC-429 Label 204 feet input."
@@ -327,12 +329,11 @@ impl FlightDeckApp {
                         RiskTier::T2HighImpact
                     };
                     self.plugin.state_mut().council = None;
-                    self.plugin.state_mut().approval = Some(build_demo_approval(
-                        tier,
-                        ApprovalGateKind::LivePromote,
-                        blocked,
-                    ));
+                    let vm = build_demo_approval(tier, ApprovalGateKind::LivePromote, blocked);
+                    let bound_sha = vm.patch_sha256.clone();
+                    self.plugin.state_mut().approval = Some(vm);
                     self.plugin.state_mut().approval_gate = ApprovalGateInput {
+                        bound_patch_sha256: bound_sha,
                         murderboard_override_ack,
                         ..Default::default()
                     };
@@ -574,9 +575,11 @@ impl eframe::App for FlightDeckApp {
                         .clicked()
                     {
                         self.plugin.state_mut().council = None;
-                        self.plugin.state_mut().approval =
-                            Some(build_demo_approval(tier, gate, blocked));
-                        self.plugin.state_mut().approval_gate = ApprovalGateInput::default();
+                        let vm = build_demo_approval(tier, gate, blocked);
+                        let bound_sha = vm.patch_sha256.clone();
+                        self.plugin.state_mut().approval = Some(vm);
+                        self.plugin.state_mut().approval_gate =
+                            ApprovalGateInput::for_patch(bound_sha);
                     }
                 }
             });

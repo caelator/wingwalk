@@ -69,19 +69,61 @@ impl SelectionRegion {
             return (0, 0, 0, 0);
         }
         let s = if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
-            self.scale_factor
+            f64::from(self.scale_factor)
         } else {
             1.0
         };
-        let x0 = (self.x_pt * s).round().clamp(0.0, (frame_w - 1) as f32) as u32;
-        let y0 = (self.y_pt * s).round().clamp(0.0, (frame_h - 1) as f32) as u32;
-        let x1 = ((self.x_pt + self.width_pt) * s)
+        let x_pt = if self.x_pt.is_finite() {
+            f64::from(self.x_pt)
+        } else {
+            0.0
+        };
+        let y_pt = if self.y_pt.is_finite() {
+            f64::from(self.y_pt)
+        } else {
+            0.0
+        };
+        let w_pt = if self.width_pt.is_finite() {
+            f64::from(self.width_pt).max(0.0)
+        } else {
+            0.0
+        };
+        let h_pt = if self.height_pt.is_finite() {
+            f64::from(self.height_pt).max(0.0)
+        } else {
+            0.0
+        };
+        let max_x0 = f64::from(frame_w - 1);
+        let max_y0 = f64::from(frame_h - 1);
+        let x0 = (x_pt * s).round().clamp(0.0, max_x0) as u32;
+        let y0 = (y_pt * s).round().clamp(0.0, max_y0) as u32;
+        let min_x1 = x0.saturating_add(1).min(frame_w);
+        let min_y1 = y0.saturating_add(1).min(frame_h);
+        let x1 = ((x_pt + w_pt) * s)
             .round()
-            .clamp((x0 + 1) as f32, frame_w as f32) as u32;
-        let y1 = ((self.y_pt + self.height_pt) * s)
+            .clamp(f64::from(min_x1), f64::from(frame_w)) as u32;
+        let y1 = ((y_pt + h_pt) * s)
             .round()
-            .clamp((y0 + 1) as f32, frame_h as f32) as u32;
+            .clamp(f64::from(min_y1), f64::from(frame_h)) as u32;
         (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_rect_handles_u32_max_and_non_finite_coords_without_overflow() {
+        let r = SelectionRegion::new(f32::MAX, f32::MAX, 100.0, 100.0, 2.0);
+        let (x, y, w, h) = r.pixel_rect(u32::MAX, u32::MAX);
+        assert_eq!(x, u32::MAX - 1);
+        assert_eq!(y, u32::MAX - 1);
+        assert_eq!((w, h), (1, 1));
+
+        let nan_r = SelectionRegion::new(f32::NAN, f32::NEG_INFINITY, f32::NAN, -5.0, f32::NAN);
+        assert_eq!(nan_r.pixel_rect(100, 100), (0, 0, 1, 1));
+        assert_eq!(nan_r.pixel_rect(0, 100), (0, 0, 0, 0));
     }
 }
 

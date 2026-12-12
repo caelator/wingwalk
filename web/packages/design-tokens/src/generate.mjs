@@ -40,6 +40,14 @@ function renderScaleVars(spec, indent = '  ') {
     `${indent}--ww-font-sans: ${spec.typography.font_sans};`,
     `${indent}--ww-font-mono: ${spec.typography.font_mono};`,
   ];
+  if (spec.typography && spec.typography.scale) {
+    for (const [name, st] of Object.entries(spec.typography.scale)) {
+      const slug = name.replace(/_/g, '-');
+      lines.push(`${indent}--ww-text-${slug}-size: ${st.size_px}px;`);
+      lines.push(`${indent}--ww-text-${slug}-lh: ${st.line_height_px}px;`);
+      lines.push(`${indent}--ww-text-${slug}-weight: ${st.weight};`);
+    }
+  }
   for (const [k, px] of Object.entries(spec.spacing)) {
     lines.push(`${indent}--ww-space-${k.replace(/^s/, '')}: ${px}px;`);
   }
@@ -55,6 +63,8 @@ function renderScaleVars(spec, indent = '  ') {
     `${indent}--ww-scrim-alpha-light: ${Number(spec.elevation.scrim_alpha_light).toFixed(2)};`,
     `${indent}--ww-min-hit: ${spec.targets.min_hit_px}px;`,
     `${indent}--ww-standard-hit: ${spec.targets.standard_hit_px}px;`,
+    `${indent}--ww-touch-hit: ${spec.targets.touch_hit_px ?? 44}px;`,
+    `${indent}--ww-target-touch: ${spec.targets.touch_hit_px ?? 44}px;`,
     `${indent}--ww-primary-cta-height: ${spec.targets.primary_cta_height_px}px;`,
     `${indent}--ww-safety-bar-height: ${spec.targets.safety_bar_height_px}px;`,
     `${indent}--ww-focus-ring-width: ${spec.targets.focus_ring_width_px}px;`,
@@ -85,16 +95,19 @@ ${scaleVars}
 }
 
 [data-ww-theme="light"] {
+  color-scheme: light;
 ${lightVars}
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-ww-theme]), :host {
+  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {
+    color-scheme: light;
 ${lightMediaVars}
   }
 }
 
 [data-ww-theme="high-contrast"] {
+  color-scheme: dark;
 ${hcVars}
   --ww-shadow-sm: none;
   --ww-shadow-md: none;
@@ -102,7 +115,8 @@ ${hcVars}
 }
 
 @media (prefers-contrast: more) {
-  :root, :host {
+  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {
+    color-scheme: dark;
 ${hcMediaVars}
     --ww-shadow-sm: none;
     --ww-shadow-md: none;
@@ -127,19 +141,26 @@ ${hcMediaVars}
 `;
 }
 
-if (fs.existsSync(tokensJsonPath)) {
-  const raw = fs.readFileSync(tokensJsonPath, 'utf8');
-  const spec = JSON.parse(raw);
-  const css = buildTokensCss(spec);
-  fs.writeFileSync(outCssPath, css, 'utf8');
-  const ts = `// AUTO-GENERATED from design/tokens.json — do not edit by hand
+const isMain =
+  typeof process !== 'undefined' &&
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  if (fs.existsSync(tokensJsonPath)) {
+    const raw = fs.readFileSync(tokensJsonPath, 'utf8');
+    const spec = JSON.parse(raw);
+    const css = buildTokensCss(spec);
+    fs.writeFileSync(outCssPath, css, 'utf8');
+    const ts = `// AUTO-GENERATED from design/tokens.json — do not edit by hand
 export const DESIGN_TOKENS = ${JSON.stringify(spec, null, 2)} as const;
 
 export const DESIGN_TOKENS_CSS = ${JSON.stringify(css)} as const;
 `;
-  fs.writeFileSync(outTsPath, ts, 'utf8');
-  console.log(`Generated design tokens from ${path.relative(repoRoot, tokensJsonPath)}`);
-} else {
-  console.error(`design/tokens.json not found at ${tokensJsonPath}`);
-  process.exit(1);
+    fs.writeFileSync(outTsPath, ts, 'utf8');
+    console.log(`Generated design tokens from ${path.relative(repoRoot, tokensJsonPath)}`);
+  } else {
+    console.error(`design/tokens.json not found at ${tokensJsonPath}`);
+    process.exit(1);
+  }
 }

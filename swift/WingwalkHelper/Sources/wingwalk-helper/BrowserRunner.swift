@@ -454,17 +454,51 @@ private func clampFinite(_ v: Double, minVal: Double, maxVal: Double) -> Double 
 @MainActor
 func runBrowser(args: [String]) -> Int32 {
     let rawUrl = argValue(args, "--url") ?? "https://walkthewing.com"
-    let allowPrivate = args.contains("--allow-private-net")
-    let allowLoopback = !args.contains("--deny-loopback")
-    let policy = BrowserNavigationPolicy(
-        allowLoopback: allowLoopback,
-        allowPrivateNetwork: allowPrivate
-    )
-
     guard let url = URL(string: rawUrl) else {
         fputs("wingwalk-helper browser requires a valid http:// or https:// --url\n", stderr)
         return 1
     }
+
+    let allowPrivate = args.contains("--allow-private-net")
+    let denyLoopback = args.contains("--deny-loopback")
+    var explicitLoopbackPorts = Set<Int>()
+    for rawSpec in argValues(args, "--allow-loopback-port") {
+        for part in rawSpec.split(separator: ",") {
+            guard let p = Int(part.trimmingCharacters(in: .whitespaces)), (1...65_535).contains(p) else {
+                fputs("wingwalk-helper browser: invalid --allow-loopback-port '\(rawSpec)'\n", stderr)
+                return 2
+            }
+            explicitLoopbackPorts.insert(p)
+        }
+    }
+
+    let probePolicy = BrowserNavigationPolicy(allowLoopback: true, allowPrivateNetwork: allowPrivate)
+    let initialIsLoopback = probePolicy.isLoopbackURL(url)
+    let allowLoopback: Bool
+    let allowedLoopbackPorts: Set<Int>?
+    if denyLoopback {
+        allowLoopback = false
+        allowedLoopbackPorts = nil
+    } else if !explicitLoopbackPorts.isEmpty {
+        allowLoopback = true
+        allowedLoopbackPorts = explicitLoopbackPorts
+    } else if initialIsLoopback {
+        // Pin loopback strictly to the initial target port so pages cannot scan sibling local services.
+        let initialPort = url.port ?? ((url.scheme?.lowercased() == "https") ? 443 : 80)
+        allowLoopback = true
+        allowedLoopbackPorts = [initialPort]
+    } else {
+        // Non-loopback origins MUST NOT access arbitrary loopback ports without explicit --allow-loopback-port.
+        allowLoopback = false
+        allowedLoopbackPorts = nil
+    }
+
+    let policy = BrowserNavigationPolicy(
+        allowLoopback: allowLoopback,
+        allowedLoopbackPorts: allowedLoopbackPorts,
+        allowPrivateNetwork: allowPrivate
+    )
+
     if case .block(let reason) = policy.evaluate(url, isMainFrame: true) {
         fputs("wingwalk-helper browser blocked initial --url: \(reason)\n", stderr)
         return 1
@@ -485,6 +519,8 @@ func runBrowser(args: [String]) -> Int32 {
         navigationPolicy: policy
     )
     app.delegate = delegate
-    app.run()
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
     return 0
 }

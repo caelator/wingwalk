@@ -32,7 +32,9 @@ pub(crate) fn render_marquee(
         return;
     }
 
-    let screen = ctx.screen_rect();
+    // Start the marquee overlay strictly below the Safety Bar (`available_rect()`) so
+    // the Safety Bar's "Cancel Select (Esc)" and "Panic Discard" controls stay clickable!
+    let screen = ctx.available_rect();
     if !state.marquee.active || screen.width() <= 0.0 || screen.height() <= 0.0 {
         return;
     }
@@ -135,11 +137,8 @@ pub(crate) fn render_marquee(
                 );
             } else {
                 painter.rect_filled(screen, 0.0, scrim);
-                let hint_y = clamp_f32_safe(
-                    screen.min.y + f32::from(TARGETS.safety_bar_height_px) + 24.0,
-                    screen.min.y + 8.0,
-                    screen.max.y - 8.0,
-                );
+                let hint_y =
+                    clamp_f32_safe(screen.min.y + 24.0, screen.min.y + 8.0, screen.max.y - 8.0);
                 painter.text(
                     Pos2::new(screen.center().x, hint_y),
                     Align2::CENTER_CENTER,

@@ -15,8 +15,9 @@ pub mod replay;
 pub mod surface;
 
 pub use audio::{
-    AlignedSpeechSpan, AudioClockAligner, PolyphaseFirResampler, SpscAudioRing, StreamingVad,
-    StreamingWavWriter, TARGET_AUDIO_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES_16K, VAD_HANGOVER_FRAMES,
+    AlignedSpeechSpan, AudioClockAligner, AudioConsumer, AudioProducer, MAX_WAV_DATA_BYTES,
+    PolyphaseFirResampler, SpscAudioRing, StreamingVad, StreamingWavWriter,
+    TARGET_AUDIO_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES_16K, VAD_HANGOVER_FRAMES,
     compute_rms_and_peak_db,
 };
 pub use error::{MediaError, Result};
@@ -85,29 +86,29 @@ mod tests {
 
     #[test]
     fn spsc_audio_ring_wraps_cleanly_and_counts_xruns() {
-        let ring = SpscAudioRing::with_capacity_pow2(64);
-        assert_eq!(ring.capacity(), 63);
+        let (mut prod, mut cons) = SpscAudioRing::with_capacity_pow2(64).split();
+        assert_eq!(prod.capacity(), 63);
 
         let input: Vec<f32> = (0..50).map(|i| i as f32 * 0.01).collect();
-        assert_eq!(ring.push_slice(&input), 50);
-        assert_eq!(ring.xruns(), 0);
+        assert_eq!(prod.push_slice(&input), 50);
+        assert_eq!(prod.xruns(), 0);
 
         // Overflow by 7 samples (13 free, 20 pushed)
         let extra = vec![0.5_f32; 20];
-        assert_eq!(ring.push_slice(&extra), 13);
-        assert_eq!(ring.xruns(), 7);
+        assert_eq!(prod.push_slice(&extra), 13);
+        assert_eq!(prod.xruns(), 7);
 
         let mut out = vec![0.0_f32; 50];
-        assert_eq!(ring.pop_slice(&mut out), 50);
+        assert_eq!(cons.pop_slice(&mut out), 50);
         assert_eq!(out, input);
 
         // Wrap around write/read
         let wrap = vec![-0.25_f32; 40];
-        assert_eq!(ring.push_slice(&wrap), 40);
+        assert_eq!(prod.push_slice(&wrap), 40);
         let mut drain = vec![0.0_f32; 60];
-        let n = ring.pop_slice(&mut drain);
+        let n = cons.pop_slice(&mut drain);
         assert_eq!(n, 53); // 13 remaining + 40 newly pushed
-        assert!(ring.is_empty());
+        assert!(cons.is_empty());
     }
 
     #[test]
@@ -219,5 +220,83 @@ mod tests {
         assert_eq!(cfr.len(), 76);
         assert!(cfr[..75].iter().all(|&idx| idx == 0));
         assert_eq!(cfr[75], 1);
+
+        // Non-divisor 30fps and 60fps must remain drift-free over 60 seconds.
+        let mut tl30 = ReplayTimeline::new(30);
+        for i in 0..1800 {
+            tl30.push_frame(i > 0);
+        }
+        assert_eq!(tl30.total_duration_ms(), 60_000);
+
+        let mut tl60 = ReplayTimeline::new(60);
+        for i in 0..3600 {
+            tl60.push_frame(i > 0);
+        }
+        assert_eq!(tl60.total_duration_ms(), 60_000);
+    }
+
+    #[test]
+    fn nv12_odd_width_stride_wav_drop_patch_resampler_nan_and_fps_disconnect() {
+        // Odd width=3 requires uv_stride >= 4 (2 chroma pairs = 4 bytes)
+        assert!(
+            FrameHandle::new_nv12(
+                1,
+                0,
+                3,
+                2,
+                Nv12Planes {
+                    y: vec![16; 6],
+                    uv: vec![128; 3],
+                    y_stride: 3,
+                    uv_stride: 3,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            FrameHandle::new_nv12(
+                1,
+                0,
+                3,
+                2,
+                Nv12Planes {
+                    y: vec![16; 6],
+                    uv: vec![128; 4],
+                    y_stride: 3,
+                    uv_stride: 4,
+                },
+            )
+            .is_ok()
+        );
+
+        // StreamingWavWriter patches RIFF header on Drop even without explicit finish()
+        let mut cursor = Cursor::new(Vec::<u8>::new());
+        {
+            let mut writer = StreamingWavWriter::create(&mut cursor, 16_000).unwrap();
+            writer.write_samples(&[100, -100]).unwrap();
+        }
+        let bytes = cursor.into_inner();
+        assert_eq!(
+            u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+            4
+        );
+
+        // PolyphaseFirResampler sanitizes NaN and buffers partial stereo chunks cleanly
+        let mut resampler = PolyphaseFirResampler::new(16_000, 2, 16_000).unwrap();
+        let mut out = Vec::new();
+        resampler.process_interleaved(&[f32::NAN, 0.5, 0.5], &mut out);
+        resampler.process_interleaved(&[0.5], &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0] > 0);
+        assert!(out[1] > 0);
+
+        // FrameSlot zeros fps_x10 on disconnect and records last_frame_ms
+        let slot = FrameSlot::new("cam");
+        let f =
+            Arc::new(FrameHandle::new_rgba(1, 0, 2, 2, AlphaMode::Opaque, vec![0; 16]).unwrap());
+        slot.push(f);
+        assert!(slot.telemetry().last_frame_ms > 0);
+        slot.set_status(false, Some("lost".into()));
+        assert_eq!(slot.telemetry().fps_x10, 0);
     }
 }

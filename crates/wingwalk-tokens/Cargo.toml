@@ -1,11 +1,14 @@
 [package]
 name = "wingwalk-tokens"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Single-source-of-truth WCAG 2.2 AA/AAA design tokens and CSS custom-property generator for Wingwalk."
 repository = "https://github.com/caelator/wingwalk"
+
+[lints]
+workspace = true
 
 [dependencies]
 

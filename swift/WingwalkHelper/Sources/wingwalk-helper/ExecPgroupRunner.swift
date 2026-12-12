@@ -19,8 +19,8 @@ func runExecPgroup(args: [String], parentPid: pid_t) -> Int32 {
     let childArgs = Array(cmdArgv.dropFirst())
 
     // Become leader of a new process group so killing -pgid reaps all descendants.
-    _ = setpgid(0, 0)
-    let pgid = getpid()
+    let pgidOk = setpgid(0, 0) == 0
+    let pgid = pgidOk ? getpid() : getpgrp()
 
     let process = Process()
     if program.contains("/") {
@@ -28,23 +28,41 @@ func runExecPgroup(args: [String], parentPid: pid_t) -> Int32 {
         process.arguments = childArgs
     } else {
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [program] + childArgs
+        // Use `--` so programs starting with `-` or containing `=` cannot inject env options/vars.
+        process.arguments = ["--", program] + childArgs
     }
     process.standardInput = FileHandle.standardInput
     process.standardOutput = FileHandle.standardOutput
     process.standardError = FileHandle.standardError
 
-    let terminateGroup: @Sendable () -> Void = {
-        // Ignore SIGTERM in ourselves while broadcasting SIGTERM to our entire process group.
-        signal(SIGTERM, SIG_IGN)
-        _ = kill(-pgid, SIGTERM)
-        usleep(useconds_t(graceMs * 1000))
-        _ = kill(-pgid, SIGKILL)
-        _exit(143)
+    // Keep default SIGTERM/SIGINT disposition across posix_spawn/execve so the child NEVER
+    // inherits SIG_IGN and can exit gracefully on `kill(-pgid, SIGTERM)`.
+    signal(SIGTERM, SIG_DFL)
+    signal(SIGINT, SIG_DFL)
+
+    do {
+        try process.run()
+    } catch {
+        fputs("wingwalk-helper exec-pgroup: failed to spawn \(program): \(error.localizedDescription)\n", stderr)
+        return 127
     }
 
-    let watchdog = ParentWatchdog()
-    watchdog.start(parentPid: parentPid, onParentExit: terminateGroup)
+    let childPid = process.processIdentifier
+    let terminateGroup: @Sendable () -> Void = {
+        signal(SIGTERM, SIG_IGN)
+        if pgidOk {
+            _ = kill(-pgid, SIGTERM)
+        } else {
+            _ = kill(childPid, SIGTERM)
+        }
+        usleep(useconds_t(graceMs * 1000))
+        if pgidOk {
+            _ = kill(-pgid, SIGKILL)
+        } else {
+            _ = kill(childPid, SIGKILL)
+        }
+        _exit(143)
+    }
 
     signal(SIGTERM, SIG_IGN)
     signal(SIGINT, SIG_IGN)
@@ -56,18 +74,18 @@ func runExecPgroup(args: [String], parentPid: pid_t) -> Int32 {
     intSrc.setEventHandler(handler: terminateGroup)
     intSrc.resume()
 
-    do {
-        try process.run()
-    } catch {
-        fputs("wingwalk-helper exec-pgroup: failed to spawn \(program): \(error.localizedDescription)\n", stderr)
-        watchdog.stop()
-        return 127
-    }
+    let watchdog = ParentWatchdog()
+    watchdog.start(parentPid: parentPid, onParentExit: terminateGroup)
 
     process.waitUntilExit()
     watchdog.stop()
     termSrc.cancel()
     intSrc.cancel()
+
+    // Gently notify any detached grandchildren still remaining in our dedicated process group.
+    if pgidOk {
+        _ = kill(-pgid, SIGTERM)
+    }
 
     if process.terminationReason == .uncaughtSignal {
         return 128 + process.terminationStatus

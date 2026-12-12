@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-037"
+
+[[rules]]
+id = "WW-SEC-037"
+title = "Classify incomplete patch inputs before computing the risk tier"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\bbundle\.diff_truncated\s*=\s*true\b'
+skip_tests = true
+summary = "Marking a generated bundle as truncated after scoring leaves the original lower risk tier in place."
+remediation = "Pass incomplete_inputs into diff construction before risk classification."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-repair/src/actor.rs"
+code = "if any_binary_or_oversized { bundle.diff_truncated = true; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-repair/src/actor.rs"
+code = "let ctx=DiffContext { incomplete_inputs: any_binary_or_oversized, ..ctx };"

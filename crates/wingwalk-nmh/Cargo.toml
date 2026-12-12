@@ -1,11 +1,14 @@
 [package]
 name = "wingwalk-nmh"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Chrome Native Messaging Host (4-byte native-endian framed stdio RPC forwarder and multi-browser manifest generator) for Wingwalk."
 repository = "https://github.com/caelator/wingwalk"
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "wingwalk-nmh"
@@ -16,5 +19,5 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }

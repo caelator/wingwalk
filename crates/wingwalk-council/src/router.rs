@@ -35,7 +35,7 @@ impl CliAdapter {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
-            Self::Agy => "agy",
+            Self::Agy => "agy-guard",
             Self::Muse => "muse",
             Self::ZCode => "zcode",
             Self::Grok => "grok",
@@ -353,6 +353,7 @@ pub struct RouterPersistedState {
 #[derive(Clone, Debug)]
 pub struct RouterStateStore {
     inner: Arc<Mutex<RouterPersistedState>>,
+    write_lock: Arc<Mutex<()>>,
     state_path: Option<PathBuf>,
 }
 
@@ -368,6 +369,7 @@ impl RouterStateStore {
     pub fn in_memory() -> Self {
         Self {
             inner: Arc::new(Mutex::new(RouterPersistedState::default())),
+            write_lock: Arc::new(Mutex::new(())),
             state_path: None,
         }
     }
@@ -382,6 +384,7 @@ impl RouterStateStore {
             .unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(initial)),
+            write_lock: Arc::new(Mutex::new(())),
             state_path: Some(path),
         }
     }
@@ -392,29 +395,34 @@ impl RouterStateStore {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Updates rotation state atomically in memory and (when configured) on disk.
+    /// Updates rotation state atomically in memory and (when configured) on disk using a
+    /// serialized writer lock, `0o600` `write_private_file` + `sync_all`, and atomic rename so
+    /// older snapshots can NEVER overwrite newer ones.
     pub fn update<F>(&self, f: F)
     where
         F: FnOnce(&mut RouterPersistedState),
     {
-        let snapshot = {
+        {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut guard);
-            guard.clone()
-        };
-        if let Some(ref path) = self.state_path
-            && let Ok(body) = serde_json::to_string_pretty(&snapshot)
-        {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp = path.with_extension(format!(
-                "tmp.{}.{}",
-                std::process::id(),
-                wingwalk_core::crypto::random_hex(4)
-            ));
-            if fs::write(&tmp, format!("{body}\n")).is_ok() {
-                let _ = fs::rename(&tmp, path);
+        }
+        if let Some(ref path) = self.state_path {
+            let _wguard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let latest = self.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Ok(body) = serde_json::to_string_pretty(&latest) {
+                let tmp = path.with_extension(format!(
+                    "tmp.{}.{}",
+                    std::process::id(),
+                    wingwalk_core::crypto::random_hex(4)
+                ));
+                let payload = format!("{body}\n");
+                if wingwalk_sandbox::write_private_file(&tmp, payload.as_bytes()).is_ok() {
+                    if fs::rename(&tmp, path).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -581,16 +589,12 @@ pub fn select_active_seats(
     seat_efforts: &BTreeMap<String, String>,
 ) -> Vec<SeatSpec> {
     let pool: Vec<SeatSpec> = if !selected_seats.is_empty() {
-        let picked: Vec<SeatSpec> = eligible
+        // Fail closed when user explicitly selected seats and none are healthy/available.
+        eligible
             .iter()
             .filter(|s| selected_seats.iter().any(|id| id == &s.id))
             .cloned()
-            .collect();
-        if picked.is_empty() {
-            eligible.to_vec()
-        } else {
-            picked
-        }
+            .collect()
     } else {
         eligible.to_vec()
     };
@@ -598,7 +602,9 @@ pub fn select_active_seats(
         return Vec::new();
     }
 
-    let mut selected = if let Some(count) = seat_count {
+    let mut selected = if let RoutingMode::PinnedSeat(id) = routing {
+        pool.into_iter().filter(|s| s.id == *id).collect()
+    } else if let Some(count) = seat_count {
         let n = count.max(1).min(pool.len());
         pick_non_repeating_queue(&pool, last_single, exclude_seat_id)
             .into_iter()
@@ -624,15 +630,8 @@ pub fn select_active_seats(
                     .collect()
             }
             RoutingMode::PinnedSeat(id) => {
-                let found: Vec<SeatSpec> = pool.iter().filter(|s| s.id == *id).cloned().collect();
-                if found.is_empty() {
-                    pick_non_repeating_queue(&pool, last_single, exclude_seat_id)
-                        .into_iter()
-                        .take(1)
-                        .collect()
-                } else {
-                    found
-                }
+                // Fail closed when an explicitly pinned seat is absent/circuit-open.
+                pool.iter().filter(|s| s.id == *id).cloned().collect()
             }
         }
     };
@@ -749,7 +748,8 @@ pub fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Rejects generic shell/interpreter binaries from `CliAdapter::Custom`.
+/// Rejects generic shell/interpreter/network binaries from `CliAdapter::Custom` (including
+/// versioned binaries like `python3.12`, `ruby3.3`, `bash5`, `node20`).
 #[must_use]
 pub fn is_disallowed_custom_binary(name: &str) -> bool {
     let base = Path::new(name)
@@ -758,35 +758,99 @@ pub fn is_disallowed_custom_binary(name: &str) -> bool {
         .unwrap_or(name)
         .trim()
         .to_ascii_lowercase();
-    base.is_empty()
-        || matches!(
-            base.as_str(),
-            "sh" | "bash"
-                | "zsh"
-                | "dash"
-                | "fish"
-                | "ksh"
-                | "csh"
-                | "tcsh"
-                | "cmd"
-                | "cmd.exe"
-                | "pwsh"
-                | "powershell"
-                | "powershell.exe"
-                | "env"
-                | "python"
-                | "python3"
-                | "perl"
-                | "ruby"
-                | "node"
-                | "osascript"
-        )
+    if base.is_empty() {
+        return true;
+    }
+    if matches!(
+        base.as_str(),
+        "agy"
+            | "agy.exe"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "cmd"
+            | "cmd.exe"
+            | "pwsh"
+            | "powershell"
+            | "powershell.exe"
+            | "env"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "deno"
+            | "bun"
+            | "npx"
+            | "uv"
+            | "php"
+            | "lua"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "tclsh"
+            | "expect"
+            | "xargs"
+            | "find"
+            | "socat"
+            | "nc"
+            | "ncat"
+            | "curl"
+            | "wget"
+            | "make"
+            | "git"
+            | "swift"
+            | "osascript"
+    ) {
+        return true;
+    }
+    // Block versioned interpreter names like `python3.12`, `ruby3.3`, `bash5`, `node20`, `lua5.4`.
+    for stem in [
+        "python", "ruby", "perl", "php", "lua", "bash", "zsh", "node", "gcc", "clang",
+    ] {
+        if let Some(rest) = base.strip_prefix(stem)
+            && !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks both `path` AND its `fs::canonicalize(path)` target against [`is_disallowed_custom_binary`]
+/// so symlinks like `my-ai -> /bin/sh` cannot bypass custom-adapter restrictions.
+#[must_use]
+pub fn is_disallowed_custom_binary_path(path: &Path) -> bool {
+    if is_disallowed_custom_binary(&path.to_string_lossy()) {
+        return true;
+    }
+    match fs::canonicalize(path) {
+        Ok(canon) => is_disallowed_custom_binary(&canon.to_string_lossy()),
+        Err(_) => true,
+    }
 }
 
 /// Locates an executable binary on standard user directories and `PATH`.
+/// Rejects names containing `/`, `\`, `..`, or NUL bytes so `Path::join` cannot jump directories.
 #[must_use]
 pub fn find_executable(name: &str, real_home: Option<&Path>) -> Option<PathBuf> {
-    if name.trim().is_empty() {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case("agy")
+        || trimmed.is_empty()
+        || trimmed != name
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
         return None;
     }
     let mut dirs: Vec<PathBuf> = Vec::new();

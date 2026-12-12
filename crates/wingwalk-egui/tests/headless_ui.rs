@@ -250,6 +250,7 @@ fn t2_and_t3_approval_gating_and_button_spacing() {
     assert!(can_approve_patch(
         &t2,
         &ApprovalGateInput {
+            bound_patch_sha256: t2.patch_sha256.clone(),
             t2_warning_ack: true,
             ..Default::default()
         }
@@ -261,6 +262,7 @@ fn t2_and_t3_approval_gating_and_button_spacing() {
     assert!(!can_approve_patch(
         &t3,
         &ApprovalGateInput {
+            bound_patch_sha256: t3.patch_sha256.clone(),
             t2_warning_ack: true,
             t3_typed_phrase: "APPLY wrong".into(),
             murderboard_override_ack: false,
@@ -269,6 +271,17 @@ fn t2_and_t3_approval_gating_and_button_spacing() {
     assert!(can_approve_patch(
         &t3,
         &ApprovalGateInput {
+            bound_patch_sha256: t3.patch_sha256.clone(),
+            t2_warning_ack: true,
+            t3_typed_phrase: phrase.clone(),
+            murderboard_override_ack: false,
+        }
+    ));
+    // Swapping patch_sha256 with the same canonical_id MUST fail closed!
+    assert!(!can_approve_patch(
+        &t3,
+        &ApprovalGateInput {
+            bound_patch_sha256: "deadbeef00000000deadbeef00000000".into(),
             t2_warning_ack: true,
             t3_typed_phrase: phrase.clone(),
             murderboard_override_ack: false,
@@ -281,7 +294,7 @@ fn t2_and_t3_approval_gating_and_button_spacing() {
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 900.0));
     let mut state = WingwalkUiState {
-        approval: Some(t3),
+        approval: Some(t3.clone()),
         ..Default::default()
     };
     let out = run_settled(&ctx, screen, &state);
@@ -291,6 +304,7 @@ fn t2_and_t3_approval_gating_and_button_spacing() {
     assert!(approve[0].min.x - reject[0].max.x >= 16.0);
     assert!(click_at(&ctx, screen, approve[0].center(), &state).is_empty());
 
+    state.approval_gate.bound_patch_sha256 = t3.patch_sha256.clone();
     state.approval_gate.t2_warning_ack = true;
     state.approval_gate.t3_typed_phrase = phrase.clone();
     let out = run_settled(&ctx, screen, &state);
@@ -314,6 +328,7 @@ fn murderboard_override_ack_gates_council_and_approval() {
     assert!(!can_approve_patch(
         &t0,
         &ApprovalGateInput {
+            bound_patch_sha256: t0.patch_sha256.clone(),
             t2_warning_ack: true,
             t3_typed_phrase: required_t3_phrase(&t0),
             murderboard_override_ack: true,
@@ -328,6 +343,7 @@ fn murderboard_override_ack_gates_council_and_approval() {
     assert!(!can_approve_patch(
         &blocked,
         &ApprovalGateInput {
+            bound_patch_sha256: blocked.patch_sha256.clone(),
             murderboard_override_ack: true,
             ..Default::default()
         }
@@ -337,6 +353,7 @@ fn murderboard_override_ack_gates_council_and_approval() {
     assert!(can_approve_patch(
         &blocked,
         &ApprovalGateInput {
+            bound_patch_sha256: blocked.patch_sha256.clone(),
             murderboard_override_ack: true,
             t3_typed_phrase: override_phrase.clone(),
             ..Default::default()
@@ -376,6 +393,7 @@ fn murderboard_override_ack_gates_council_and_approval() {
     assert!(click_at(&ctx_rev, screen, rev_btn[0].center(), &rev_state).is_empty());
 
     rev_state.approval_gate = ApprovalGateInput {
+        bound_patch_sha256: revert_vm.patch_sha256.clone(),
         t2_warning_ack: true,
         murderboard_override_ack: true,
         t3_typed_phrase: required_t3_phrase(&revert_vm),
@@ -485,4 +503,43 @@ fn select_area_shortcut_respects_keyboard_focus_and_release_embed_guard() {
         |ctx| esc_cmds = render(ctx, &active),
     );
     assert_eq!(esc_cmds, vec![WingwalkUiCommand::CancelSelection]);
+
+    // Safety Bar's "Cancel Select (Esc)" button stays clickable while marquee overlay is active!
+    let settled_marquee = run_settled(&ctx, screen, &active);
+    let cancel_btns = find_text_rects(&settled_marquee.shapes, "Cancel Select (Esc)");
+    assert_eq!(cancel_btns.len(), 1);
+    let click_cmds = click_at(&ctx, screen, cancel_btns[0].center(), &active);
+    assert!(
+        click_cmds.contains(&WingwalkUiCommand::CancelSelection),
+        "expected CancelSelection from clicking Safety Bar button while marquee active, got {click_cmds:?}"
+    );
+}
+
+#[test]
+fn multibyte_utf8_patch_sha_and_rebind_never_panic_and_reset_stale_gate() {
+    let mut vm = sample_approval(RiskTier::T2HighImpact, false);
+    vm.patch_sha256 = "日本語テスト🚀abcdef123456".into();
+    let mut state = WingwalkUiState {
+        approval: Some(vm.clone()),
+        approval_gate: ApprovalGateInput {
+            bound_patch_sha256: "old-sha-value".into(),
+            t2_warning_ack: true,
+            t3_typed_phrase: "APPLY prob-42".into(),
+            murderboard_override_ack: true,
+        },
+        ..Default::default()
+    };
+    assert!(!can_approve_patch(&vm, &state.approval_gate));
+
+    // Applying a gate mutation resets stale fields from the prior patch and binds to the active SHA.
+    assert!(state.apply_local_command(&WingwalkUiCommand::SetApprovalT2WarningAck(true)));
+    assert_eq!(state.approval_gate.bound_patch_sha256, vm.patch_sha256);
+    assert!(state.approval_gate.t3_typed_phrase.is_empty());
+    assert!(!state.approval_gate.murderboard_override_ack);
+    assert!(can_approve_patch(&vm, &state.approval_gate));
+
+    // Rendering multibyte UTF-8 SHA must never slice mid-codepoint.
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+    let _ = run_settled(&ctx, screen, &state);
 }

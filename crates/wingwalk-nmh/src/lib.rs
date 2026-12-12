@@ -147,6 +147,13 @@ mod tests {
             assert!(req_text.contains("POST /api/health HTTP/1.1"));
             assert!(req_text.contains("X-Wingwalk-Protocol: 2"));
             assert!(req_text.contains("Authorization: Bearer nmh-test-token"));
+            assert!(req_text.contains("X-Wingwalk-Site: demo-site\r\n"));
+            assert!(req_text.contains(&format!("Origin: chrome-extension://{VALID_EXT_ID}\r\n")));
+            assert!(
+                !req_text.contains("authToken")
+                    && !req_text.contains("authSite")
+                    && !req_text.contains("authBridgeId")
+            );
             let body = r#"{"ok":true,"protocolVersion":2}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -160,7 +167,7 @@ mod tests {
             id: "nm_42".into(),
             protocol_version: 2,
             method: "/api/health".into(),
-            params: json!({ "authToken": "nmh-test-token" }),
+            params: json!({ "authToken": "nmh-test-token", "authSite":"demo-site", "authBridgeId":"bridge-test" }),
         };
         let mut stdin_bytes = Vec::new();
         write_nmh_frame(&mut stdin_bytes, &serde_json::to_vec(&req).unwrap()).unwrap();
@@ -225,6 +232,108 @@ mod tests {
             assert_eq!(resp_uds.result.unwrap()["via"], "uds");
             uds_task.await.unwrap();
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_wrapped_response_emits_502_frame_and_ipv6_host_is_bracketed() {
+        // 1. Bridge sends JSON body just under 1 MiB so wrapping in NativeMessagingResponse
+        //    pushes the serialized frame over NMH_MAX_MESSAGE_BYTES -> loop MUST emit a 502
+        //    error frame and keep processing subsequent requests without exiting!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = vec![0_u8; 4096];
+            let _ = s1.read(&mut b1).await.unwrap();
+            let big = "a".repeat(NMH_MAX_MESSAGE_BYTES - 12);
+            let body1 = format!(r#"{{"d":"{big}"}}"#);
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body1}",
+                body1.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = vec![0_u8; 4096];
+            let _ = s2.read(&mut b2).await.unwrap();
+            let body2 = r#"{"ok":true}"#;
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body2}",
+                body2.len()
+            );
+            s2.write_all(resp2.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let r1 = NativeMessagingRequest {
+            id: "big_1".into(),
+            protocol_version: 2,
+            method: "/api/health".into(),
+            params: json!({ "httpMethod": "GET" }),
+        };
+        let r2 = NativeMessagingRequest {
+            id: "ok_2".into(),
+            protocol_version: 2,
+            method: "/api/health".into(),
+            params: json!({ "httpMethod": "GET" }),
+        };
+        let mut stdin_bytes = Vec::new();
+        write_nmh_frame(&mut stdin_bytes, &serde_json::to_vec(&r1).unwrap()).unwrap();
+        write_nmh_frame(&mut stdin_bytes, &serde_json::to_vec(&r2).unwrap()).unwrap();
+
+        let mut reader = Cursor::new(stdin_bytes);
+        let mut stdout_bytes = Vec::new();
+        let handled = run_nmh_loop(
+            &mut reader,
+            &mut stdout_bytes,
+            &NmhBridgeTarget::LoopbackTcp(addr),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled, 2);
+        srv.await.unwrap();
+
+        let mut out = Cursor::new(stdout_bytes);
+        let f1: NativeMessagingResponse =
+            serde_json::from_slice(&read_nmh_frame(&mut out).unwrap().unwrap()).unwrap();
+        assert_eq!(f1.id, "big_1");
+        assert!(!f1.ok);
+        assert_eq!(f1.status, 502);
+
+        let f2: NativeMessagingResponse =
+            serde_json::from_slice(&read_nmh_frame(&mut out).unwrap().unwrap()).unwrap();
+        assert_eq!(f2.id, "ok_2");
+        assert!(f2.ok);
+        assert_eq!(f2.status, 200);
+
+        // 2. IPv6 loopback Host header MUST be bracketed (`Host: [::1]:<port>`).
+        if let Ok(v6_listener) = TcpListener::bind("[::1]:0").await {
+            let v6_addr = v6_listener.local_addr().unwrap();
+            let expected_host = format!("Host: [::1]:{}\r\n", v6_addr.port());
+            let v6_srv = tokio::spawn(async move {
+                let (mut s, _) = v6_listener.accept().await.unwrap();
+                let mut buf = vec![0_u8; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                let req_txt = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req_txt.contains(&expected_host),
+                    "expected bracketed IPv6 Host `{expected_host}` in:\n{req_txt}"
+                );
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let resp = forward_nmh_request(&NmhBridgeTarget::LoopbackTcp(v6_addr), &r2, None)
+                .await
+                .unwrap();
+            assert!(resp.ok);
+            v6_srv.await.unwrap();
         }
     }
 }

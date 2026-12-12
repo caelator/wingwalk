@@ -3,7 +3,8 @@
 use crate::backend::{ModelBackend, ModelInvokeRequest, SeatProgressCallback};
 use crate::budget::{
     AppEventInput, BudgetReport, CalloutSubjectInput, ContextBudgetAllocator, PromptBudget,
-    stage_artifacts_in_sandbox,
+    StagedArtifacts, default_artifact_roots, stage_artifacts_in_sandbox_with_roots,
+    stage_artifacts_strict,
 };
 use crate::error::{CouncilError, Result};
 use crate::parser::{
@@ -16,10 +17,10 @@ use crate::router::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use wingwalk_core::{Clock, SystemClock, crypto::random_hex};
@@ -111,6 +112,9 @@ pub struct DeliberationControl {
     pub on_seat_progress: Option<SeatProgressCallback>,
     pub workspace_root: Option<PathBuf>,
     pub repo_banner: Option<String>,
+    /// Optional explicit directory roots confining staged visual / Watch Me artifacts.
+    /// When non-empty, ONLY paths canonicalizing inside these roots (plus `sandbox.path()`) are allowed.
+    pub allowed_artifact_roots: Vec<PathBuf>,
 }
 
 impl Default for DeliberationControl {
@@ -124,6 +128,7 @@ impl Default for DeliberationControl {
             on_seat_progress: None,
             workspace_root: None,
             repo_banner: None,
+            allowed_artifact_roots: Vec::new(),
         }
     }
 }
@@ -225,6 +230,7 @@ pub struct DeliberationEngine<B: ModelBackend> {
     breaker: CircuitBreakerRegistry,
     budget: PromptBudget,
     max_concurrent_seats: usize,
+    seat_semaphore: Arc<Semaphore>,
     deadlines: DeliberationDeadlines,
     clock: Arc<dyn Clock>,
 }
@@ -239,6 +245,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             breaker: CircuitBreakerRegistry::new(Arc::clone(&clock)),
             budget: PromptBudget::default(),
             max_concurrent_seats: MAX_CONCURRENT_SEATS,
+            seat_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SEATS)),
             deadlines: DeliberationDeadlines::default(),
             clock,
         }
@@ -271,8 +278,15 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
 
     #[must_use]
     pub fn with_max_concurrent_seats(mut self, max_seats: usize) -> Self {
-        self.max_concurrent_seats = max_seats.clamp(1, MAX_CONCURRENT_SEATS);
+        let clamped = max_seats.clamp(1, MAX_CONCURRENT_SEATS);
+        self.max_concurrent_seats = clamped;
+        self.seat_semaphore = Arc::new(Semaphore::new(clamped));
         self
+    }
+
+    #[must_use]
+    pub fn max_concurrent_seats(&self) -> usize {
+        self.max_concurrent_seats
     }
 
     #[must_use]
@@ -319,6 +333,13 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             return Err(CouncilError::NoAvailableSeats);
         }
 
+        if req
+            .selected_seats
+            .iter()
+            .any(|id| !healthy.iter().any(|seat| &seat.id == id))
+        {
+            return Err(CouncilError::NoAvailableSeats);
+        }
         let router_snap = self.router.snapshot();
         let active = select_active_seats(
             &healthy,
@@ -354,7 +375,8 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 router_snap.last_single_seat.as_deref(),
                 req.exclude_seat_id.as_deref(),
             ) {
-                if s.id != active[0].id
+                if !matches!(req.routing, RoutingMode::PinnedSeat(_))
+                    && s.id != active[0].id
                     && (req.selected_seats.is_empty() || req.selected_seats.contains(&s.id))
                 {
                     let mut copy = s;
@@ -368,9 +390,18 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 if *ctrl.cancel_rx.borrow() {
                     return Err(CouncilError::Canceled);
                 }
-                let rem = remaining_budget(deadline_at, &seat.id)?;
+                let _permit = self
+                    .seat_semaphore
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| CouncilError::Canceled)?;
+                if *ctrl.cancel_rx.borrow() {
+                    return Err(CouncilError::Canceled);
+                }
+                let rem = remaining_budget(deadline_at, &ctrl.extra_wait_secs, &seat.id)?;
                 let sandbox = EphemeralSandbox::new("explain-single")?;
-                let staged = stage_artifacts_in_sandbox(&sandbox, &req.subject, self.budget)?;
+                let staged = stage_for_control(&sandbox, &req.subject, self.budget, &ctrl)?;
                 let built = allocator.build_explain_prompt(
                     "You are a senior systems engineer diagnosing an in-app issue.",
                     &req.subject,
@@ -392,7 +423,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                         &sandbox,
                         ctrl.workspace_root.as_deref(),
                         true,
-                        rem.min(Duration::from_secs(seat.timeout_secs.max(10))),
+                        rem.min(Duration::from_secs(seat.timeout_secs.max(1))),
                         &ctrl,
                     )
                     .await;
@@ -502,6 +533,11 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                             }
                         }
                     }
+                    Err(e @ CouncilError::AuthExpired { .. })
+                        if seat.adapter == crate::CliAdapter::Agy =>
+                    {
+                        return Err(e);
+                    }
                     Err(CouncilError::Canceled) => return Err(CouncilError::Canceled),
                     Err(e) => {
                         trace_records.push(TraceSeatRecord {
@@ -546,7 +582,8 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             }
         });
 
-        let sem = Arc::new(Semaphore::new(self.max_concurrent_seats));
+        // Reuse the engine-wide semaphore across concurrent `explain()` calls!
+        let sem = Arc::clone(&self.seat_semaphore);
 
         if req.deliberation == DeliberationMode::Murderboard {
             return self
@@ -597,6 +634,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
 
         let r1_diag = synthesize_strict_majority(
             &r1_ok,
+            assignment.len(),
             req.deliberation,
             1,
             seat_failures.clone(),
@@ -643,6 +681,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         let final_diag = if r2_ok.len() >= quorum {
             synthesize_strict_majority(
                 &r2_ok,
+                assignment.len(),
                 DeliberationMode::Collaborate,
                 2,
                 seat_failures.clone(),
@@ -680,8 +719,30 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         req: PatchRequest,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<PatchOutcome> {
-        if *cancel_rx.borrow() {
+        let ctrl = DeliberationControl {
+            cancel_rx,
+            workspace_root: Some(req.workspace_root.clone()),
+            ..DeliberationControl::default()
+        };
+        self.apply_patch_with_control(req, ctrl).await
+    }
+
+    /// Executes a guarded workspace-write patch invocation propagating live `DeliberationControl`
+    /// progress callbacks, deadline wait extensions, and explicit artifact confinement roots.
+    ///
+    /// Fail-closed workspace invariant: skips `CircuitOpen` seats before execution, but once ANY
+    /// mutating (`read_only = false`) seat has actually launched against `req.workspace_root`,
+    /// refuses to silently retry a second seat onto a potentially half-mutated workspace!
+    pub async fn apply_patch_with_control(
+        &self,
+        req: PatchRequest,
+        mut ctrl: DeliberationControl,
+    ) -> Result<PatchOutcome> {
+        if *ctrl.cancel_rx.borrow() {
             return Err(CouncilError::Canceled);
+        }
+        if ctrl.workspace_root.is_none() {
+            ctrl.workspace_root = Some(req.workspace_root.clone());
         }
 
         let healthy: Vec<SeatSpec> = self
@@ -712,12 +773,28 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         let mut last_err = CouncilError::NoAvailableSeats;
 
         for mut seat in queue {
-            if *cancel_rx.borrow() {
+            if *ctrl.cancel_rx.borrow() {
+                return Err(CouncilError::Canceled);
+            }
+            if let Some((remaining_ms, _)) = self.breaker.check_open(&seat.id) {
+                last_err = CouncilError::CircuitOpen {
+                    seat_id: seat.id.clone(),
+                    remaining_ms,
+                };
+                continue;
+            }
+            let _permit = self
+                .seat_semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| CouncilError::Canceled)?;
+            if *ctrl.cancel_rx.borrow() {
                 return Err(CouncilError::Canceled);
             }
             seat.apply_overrides(&req.seat_models, &req.seat_efforts);
             let sandbox = EphemeralSandbox::new("patch")?;
-            let staged = stage_artifacts_in_sandbox(&sandbox, &req.subject, self.budget)?;
+            let staged = stage_for_control(&sandbox, &req.subject, self.budget, &ctrl)?;
             let built = allocator.build_repair_prompt(
                 &req.workspace_root,
                 &req.subject,
@@ -726,11 +803,6 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 req.user_notes.as_deref(),
                 &staged,
             );
-            let ctrl = DeliberationControl {
-                cancel_rx: cancel_rx.clone(),
-                workspace_root: Some(req.workspace_root.clone()),
-                ..DeliberationControl::default()
-            };
             let invoke_res = self
                 .invoke_with_breaker(
                     &seat,
@@ -742,7 +814,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     &sandbox,
                     Some(&req.workspace_root),
                     false,
-                    Duration::from_secs(seat.timeout_secs.max(30)),
+                    Duration::from_secs(seat.timeout_secs.max(1)),
                     &ctrl,
                 )
                 .await;
@@ -756,9 +828,19 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     });
                     return Ok(outcome);
                 }
-                Err(CouncilError::Canceled) => return Err(CouncilError::Canceled),
+                Err(CouncilError::CircuitOpen {
+                    seat_id,
+                    remaining_ms,
+                }) => {
+                    last_err = CouncilError::CircuitOpen {
+                        seat_id,
+                        remaining_ms,
+                    };
+                }
                 Err(e) => {
-                    last_err = e;
+                    // Fail closed: the seat already ran with workspace-write access, so do NOT
+                    // silently launch a second seat onto a potentially dirty workspace without reset!
+                    return Err(e);
                 }
             }
         }
@@ -783,9 +865,14 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
     ) -> Result<DeliberationOutput> {
         // Round 1: Lead Proposer ONLY (eliminates R1 panelist anchoring!).
         let (lead_role, lead_persona, lead_seat) = &assignment[0];
-        let rem_r1 = remaining_budget(deadline_at, &lead_seat.id)?;
+        let _r1_permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CouncilError::Canceled)?;
+        let rem_r1 = remaining_budget(deadline_at, &ctrl.extra_wait_secs, &lead_seat.id)?;
         let r1_sandbox = EphemeralSandbox::new("mb-lead-r1")?;
-        let r1_staged = stage_artifacts_in_sandbox(&r1_sandbox, &req.subject, self.budget)?;
+        let r1_staged = stage_for_control(&r1_sandbox, &req.subject, self.budget, ctrl)?;
         let lead_persona_full = format!(
             "You are the Lead Proposer ({lead_role}) for a Murderboard review. {lead_persona}"
         );
@@ -811,7 +898,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 &r1_sandbox,
                 ctrl.workspace_root.as_deref(),
                 true,
-                rem_r1.min(Duration::from_secs(lead_seat.timeout_secs.max(10))),
+                rem_r1.min(Duration::from_secs(lead_seat.timeout_secs.max(1))),
                 ctrl,
             )
             .await?;
@@ -831,7 +918,10 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
             error: None,
         });
 
+        drop(_r1_permit);
+
         // Round 2: N-1 panelists cross-examine WITH full original evidence + staged artifacts + Lead proposal!
+        let expected_panelists = assignment.len().saturating_sub(1);
         let mut join_set = tokio::task::JoinSet::new();
         for (offset, (panel_role, panel_persona, panel_seat)) in
             assignment.iter().skip(1).enumerate()
@@ -857,9 +947,51 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 if *ctrl_c.cancel_rx.borrow() {
                     return Err(CouncilError::Canceled);
                 }
-                let rem = remaining_budget(deadline_at, &seat_c.id)?;
-                let sandbox = EphemeralSandbox::new("mb-panel-r2")?;
-                let staged = stage_artifacts_in_sandbox(&sandbox, &req_c.subject, budget_c)?;
+                let rem = match remaining_budget(deadline_at, &ctrl_c.extra_wait_secs, &seat_c.id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(e),
+                        ));
+                    }
+                };
+                let sandbox = match EphemeralSandbox::new("mb-panel-r2") {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(CouncilError::Sandbox(e)),
+                        ));
+                    }
+                };
+                let staged = match stage_for_control(&sandbox, &req_c.subject, budget_c, &ctrl_c) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(e),
+                        ));
+                    }
+                };
                 let built = alloc_c.build_murderboard_r2_prompt(
                     &role_c,
                     persona_c,
@@ -883,7 +1015,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     &sandbox,
                     ctrl_c.workspace_root.as_deref(),
                     true,
-                    rem.min(Duration::from_secs(seat_c.timeout_secs.max(10))),
+                    rem.min(Duration::from_secs(seat_c.timeout_secs.max(1))),
                     &ctrl_c,
                 )
                 .await;
@@ -922,9 +1054,12 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         }
 
         let mut panel_results: Vec<PanelistRoundOutcome> = Vec::new();
+        let mut seen_roles: BTreeSet<usize> = BTreeSet::new();
+        let mut join_errors: Vec<String> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok(Ok((role_idx, role, seat, model, elapsed, sha, report, parsed))) => {
+                    seen_roles.insert(role_idx);
                     trace_records.push(TraceSeatRecord {
                         round: 2,
                         role_index: role_idx,
@@ -950,21 +1085,44 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     return Err(CouncilError::Canceled);
                 }
                 Ok(Err(e)) => {
-                    seat_failures.push(SeatFailureRecord {
-                        round: 2,
-                        office: "Panelist".into(),
-                        seat_id: "unknown".into(),
-                        reason: e.to_string(),
-                    });
+                    join_errors.push(e.to_string());
                 }
                 Err(je) => {
-                    seat_failures.push(SeatFailureRecord {
-                        round: 2,
-                        office: "Panelist".into(),
-                        seat_id: "join".into(),
-                        reason: je.to_string(),
-                    });
+                    join_errors.push(je.to_string());
                 }
+            }
+        }
+        // Any panelist whose task panicked/aborted before returning MUST be synthesized with its
+        // exact `(role_index, office, seat_id)` as a fail-closed failure!
+        let mut join_err_iter = join_errors.into_iter();
+        for (offset, (panel_role, _, panel_seat)) in assignment.iter().skip(1).enumerate() {
+            let role_idx = offset + 1;
+            if !seen_roles.contains(&role_idx) {
+                let detail = join_err_iter
+                    .next()
+                    .unwrap_or_else(|| "panelist task aborted unexpectedly".to_owned());
+                trace_records.push(TraceSeatRecord {
+                    round: 2,
+                    role_index: role_idx,
+                    office: panel_role.clone(),
+                    seat_id: panel_seat.id.clone(),
+                    prompt_sha256: String::new(),
+                    budget_report: BudgetReport::default(),
+                    elapsed_ms: 0,
+                    succeeded: false,
+                    error: Some(detail.clone()),
+                });
+                panel_results.push(PanelistRoundOutcome {
+                    role_index: role_idx,
+                    role: panel_role.clone(),
+                    seat: panel_seat.clone(),
+                    model: None,
+                    elapsed_ms: 0,
+                    result: Err(CouncilError::SchemaViolation {
+                        seat_id: panel_seat.id.clone(),
+                        detail: format!("panelist task failed before verdict: {detail}"),
+                    }),
+                });
             }
         }
         panel_results.sort_by_key(|r| r.role_index);
@@ -977,6 +1135,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 lead_resp.elapsed_ms,
                 lead_diag,
             ),
+            expected_panelists,
             panel_results,
             &mut seat_failures,
         );
@@ -1037,9 +1196,51 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                 if *ctrl_c.cancel_rx.borrow() {
                     return Err(CouncilError::Canceled);
                 }
-                let rem = remaining_budget(deadline_at, &seat_c.id)?;
-                let sandbox = EphemeralSandbox::new(&format!("explain-r{round}"))?;
-                let staged = stage_artifacts_in_sandbox(&sandbox, &req_c.subject, budget_c)?;
+                let rem = match remaining_budget(deadline_at, &ctrl_c.extra_wait_secs, &seat_c.id) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(e),
+                        ));
+                    }
+                };
+                let sandbox = match EphemeralSandbox::new(&format!("explain-r{round}")) {
+                    Ok(sb) => sb,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(CouncilError::Sandbox(e)),
+                        ));
+                    }
+                };
+                let staged = match stage_for_control(&sandbox, &req_c.subject, budget_c, &ctrl_c) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        return Ok((
+                            role_index,
+                            role_c,
+                            seat_c,
+                            None,
+                            0,
+                            String::new(),
+                            BudgetReport::default(),
+                            Err(e),
+                        ));
+                    }
+                };
                 let base_prompt = alloc_c.build_explain_prompt(
                     persona_c,
                     &req_c.subject,
@@ -1066,7 +1267,7 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     &sandbox,
                     ctrl_c.workspace_root.as_deref(),
                     true,
-                    rem.min(Duration::from_secs(seat_c.timeout_secs.max(10))),
+                    rem.min(Duration::from_secs(seat_c.timeout_secs.max(1))),
                     &ctrl_c,
                 )
                 .await;
@@ -1109,9 +1310,12 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
         let mut failures = Vec::new();
         let mut traces = Vec::new();
 
+        let mut seen_roles: BTreeSet<usize> = BTreeSet::new();
+        let mut join_errors: Vec<String> = Vec::new();
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok(Ok((role_index, office, seat, model, elapsed_ms, sha, report, parsed))) => {
+                    seen_roles.insert(role_index);
                     match parsed {
                         Ok((raw_value, diagnosis)) => {
                             traces.push(TraceSeatRecord {
@@ -1161,21 +1365,36 @@ impl<B: ModelBackend + 'static> DeliberationEngine<B> {
                     return Err(CouncilError::Canceled);
                 }
                 Ok(Err(e)) => {
-                    failures.push(SeatFailureRecord {
-                        round,
-                        office: "Seat".into(),
-                        seat_id: "unknown".into(),
-                        reason: e.to_string(),
-                    });
+                    join_errors.push(e.to_string());
                 }
                 Err(je) => {
-                    failures.push(SeatFailureRecord {
-                        round,
-                        office: "Seat".into(),
-                        seat_id: "join".into(),
-                        reason: je.to_string(),
-                    });
+                    join_errors.push(je.to_string());
                 }
+            }
+        }
+        let mut join_err_iter = join_errors.into_iter();
+        for (role_index, (role, _, seat)) in assignment.iter().enumerate() {
+            if !seen_roles.contains(&role_index) {
+                let reason = join_err_iter
+                    .next()
+                    .unwrap_or_else(|| "seat task aborted unexpectedly".to_owned());
+                traces.push(TraceSeatRecord {
+                    round,
+                    role_index,
+                    office: role.clone(),
+                    seat_id: seat.id.clone(),
+                    prompt_sha256: String::new(),
+                    budget_report: BudgetReport::default(),
+                    elapsed_ms: 0,
+                    succeeded: false,
+                    error: Some(reason.clone()),
+                });
+                failures.push(SeatFailureRecord {
+                    round,
+                    office: role.clone(),
+                    seat_id: seat.id.clone(),
+                    reason,
+                });
             }
         }
 
@@ -1280,16 +1499,21 @@ struct SeatRoundOutput {
     diagnosis: ParsedDiagnosis,
 }
 
-/// Deterministic strict-majority synthesis (`fix_votes * 2 > total`; 1:1 tie => `can_fix = false`
+/// Deterministic strict-majority synthesis requiring BOTH quorum (`results.len() >= ceil(expected_seats / 2)`)
+/// AND strict majority (`fix_votes * 2 > total`; 1:1 tie or quorum loss => `can_fix = false`
 /// + clarifying `question_for_user`). Expects `results` sorted by `role_index`.
 fn synthesize_strict_majority(
     results: &[SeatRoundOutput],
+    expected_seats: usize,
     deliberation: DeliberationMode,
     round_count: u8,
     seat_failures: Vec<SeatFailureRecord>,
     degraded: bool,
 ) -> Diagnosis {
     let total = results.len();
+    let quorum = expected_seats.max(total).div_ceil(2);
+    let has_quorum = total >= quorum;
+    let degraded = degraded || !has_quorum;
     let mut opinions = Vec::with_capacity(total);
     let mut models_used = Vec::with_capacity(total);
     let mut max_sev = Severity::Info;
@@ -1329,8 +1553,8 @@ fn synthesize_strict_majority(
         });
     }
 
-    // STRICT majority invariant: 1:1 or 2:2 ties NEVER authorize patching!
-    let can_fix = fix_votes * 2 > total;
+    // STRICT majority + quorum invariant: 1:1/2:2 ties OR sub-quorum survivors NEVER authorize patching!
+    let can_fix = has_quorum && fix_votes * 2 > total;
     let requires_relaunch = can_fix
         && results
             .iter()
@@ -1366,7 +1590,11 @@ fn synthesize_strict_majority(
     };
 
     let mut questions = Vec::new();
-    if fix_votes > 0 && fix_votes < total {
+    if !has_quorum {
+        questions.push(format!(
+            "Council lost quorum ({total}/{expected_seats} seats responded; required >= {quorum}) — patching blocked until quorum is restored."
+        ));
+    } else if fix_votes > 0 && fix_votes < total {
         questions.push(format!(
             "Council split on fixability ({fix_votes}/{total} recommended patching; dissented: {}) — strict majority required before patching.",
             dissenters.join(", ")
@@ -1428,6 +1656,7 @@ struct PanelistRoundOutcome {
 ///   missing `verdict` forces `murderboard_blocked = true` and `can_fix = false`.
 fn synthesize_murderboard_fail_closed(
     lead: (String, SeatSpec, Option<String>, u64, ParsedDiagnosis),
+    expected_panelists: usize,
     panelists: Vec<PanelistRoundOutcome>,
     seat_failures: &mut Vec<SeatFailureRecord>,
 ) -> Diagnosis {
@@ -1534,7 +1763,7 @@ fn synthesize_murderboard_fail_closed(
         }
     }
 
-    if valid_panelists == 0 {
+    if expected_panelists == 0 || valid_panelists < expected_panelists {
         blocked = true;
     }
 
@@ -1590,15 +1819,36 @@ fn synthesize_murderboard_fail_closed(
     }
 }
 
-fn remaining_budget(deadline_at: Instant, seat_id: &str) -> Result<Duration> {
+fn stage_for_control(
+    sandbox: &EphemeralSandbox,
+    subject: &CalloutSubjectInput,
+    budget: PromptBudget,
+    ctrl: &DeliberationControl,
+) -> Result<StagedArtifacts> {
+    if !ctrl.allowed_artifact_roots.is_empty() {
+        let mut roots = ctrl.allowed_artifact_roots.clone();
+        roots.push(sandbox.path().to_path_buf());
+        stage_artifacts_strict(sandbox, subject, budget, &roots)
+    } else {
+        let roots = default_artifact_roots(sandbox, ctrl.workspace_root.as_deref());
+        stage_artifacts_in_sandbox_with_roots(sandbox, subject, budget, &roots)
+    }
+}
+
+fn remaining_budget(
+    deadline_at: Instant,
+    extra_wait_secs: &AtomicU64,
+    seat_id: &str,
+) -> Result<Duration> {
+    let extended = deadline_at + Duration::from_secs(extra_wait_secs.load(Ordering::Relaxed));
     let now = Instant::now();
-    if now >= deadline_at {
+    if now >= extended {
         return Err(CouncilError::Timeout {
             seat_id: seat_id.to_owned(),
             elapsed_secs: 0,
         });
     }
-    Ok(deadline_at.saturating_duration_since(now))
+    Ok(extended.saturating_duration_since(now))
 }
 
 fn summarize_failures(failures: &[SeatFailureRecord]) -> String {

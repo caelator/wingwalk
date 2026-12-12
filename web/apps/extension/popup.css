@@ -1,0 +1,147 @@
+/* Wingwalk MV3 Extension Popup — token-driven, strict CSP (zero inline CSS) */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: var(--ww-space-3, 12px);
+  width: 320px;
+  background: var(--ww-bg-canvas);
+  color: var(--ww-text-primary);
+  font-family: var(--ww-font-sans);
+  font-size: var(--ww-text-body-size, 13px);
+  line-height: var(--ww-text-body-lh, 19px);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: var(--ww-focus-ring-width, 2px) solid var(--ww-focus-ring);
+  outline-offset: var(--ww-focus-ring-offset, 2px);
+}
+
+.ww-pop {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ww-space-3, 12px);
+}
+
+.ww-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ww-space-2, 8px);
+}
+
+.ww-pop-title {
+  margin: 0;
+  font-size: var(--ww-text-title-size, 15px);
+  font-weight: 700;
+}
+
+.ww-pill {
+  padding: 2px 8px;
+  border-radius: var(--ww-radius-pill, 999px);
+  border: 1px solid var(--ww-border-subtle);
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ww-pill.ok {
+  background: var(--ww-success-soft);
+  color: var(--ww-success-soft-fg);
+  border-color: var(--ww-success);
+}
+
+.ww-pill.warn {
+  background: var(--ww-warning-soft);
+  color: var(--ww-warning-soft-fg);
+  border-color: var(--ww-warning);
+}
+
+.ww-pop-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ww-space-2, 8px);
+  padding: var(--ww-space-3, 12px);
+  background: var(--ww-bg-panel);
+  border: 1px solid var(--ww-border-subtle);
+  border-radius: var(--ww-radius-md, 8px);
+}
+
+.ww-pop-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ww-text-secondary);
+}
+
+.ww-pop-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: var(--ww-radius-sm, 6px);
+  border: 1px solid var(--ww-border-subtle);
+  background: var(--ww-bg-input);
+  color: var(--ww-text-primary);
+  font-family: var(--ww-font-mono);
+  font-size: 12px;
+}
+
+.ww-pop-row {
+  display: flex;
+  gap: var(--ww-space-2, 8px);
+}
+
+.ww-pop-btn {
+  appearance: none;
+  flex: 1 1 auto;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: var(--ww-radius-sm, 6px);
+  border: 1px solid var(--ww-border-strong);
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ww-pop-btn.primary {
+  background: var(--ww-accent);
+  color: var(--ww-accent-fg);
+  border-color: var(--ww-accent);
+}
+
+.ww-pop-btn.danger {
+  background: var(--ww-danger);
+  color: var(--ww-danger-fg);
+  border-color: var(--ww-danger);
+}
+
+.ww-pop-status {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--ww-radius-sm, 6px);
+  background: var(--ww-info-soft);
+  color: var(--ww-info-soft-fg);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ww-pop-status[data-tone='error'] {
+  background: var(--ww-danger-soft);
+  color: var(--ww-danger-soft-fg);
+}
+
+.ww-pop-status[data-tone='success'] {
+  background: var(--ww-success-soft);
+  color: var(--ww-success-soft-fg);
+}

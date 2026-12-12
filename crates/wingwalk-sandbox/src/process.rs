@@ -10,6 +10,64 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const POST_KILL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Remains armed after wait() consumes the child's PID, including on future cancellation.
+struct ProcessGroup(Option<u32>);
+
+impl ProcessGroup {
+    fn terminate(&mut self) {
+        let pid = self.0.take();
+        #[cfg(unix)]
+        if let Some(group) = pid
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+            .filter(|p| p.as_raw_pid() > 1)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+}
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+async fn finish_pipes(
+    stdin_task: Option<tokio::task::JoinHandle<()>>,
+    mut out: tokio::task::JoinHandle<String>,
+    mut err: tokio::task::JoinHandle<String>,
+) -> Result<(String, String)> {
+    if let Some(t) = stdin_task {
+        t.abort();
+    }
+    match tokio::time::timeout(POST_KILL_DRAIN_TIMEOUT, async {
+        tokio::join!(&mut out, &mut err)
+    })
+    .await
+    {
+        Ok((Ok(stdout), Ok(stderr))) => Ok((stdout, stderr)),
+        Ok(_) => Err(SandboxError::Io(std::io::Error::other(
+            "process output task failed",
+        ))),
+        Err(_) => {
+            out.abort();
+            err.abort();
+            Err(SandboxError::Timeout(POST_KILL_DRAIN_TIMEOUT.as_secs()))
+        }
+    }
+}
+
+async fn drain_or_abort(mut task: tokio::task::JoinHandle<String>) {
+    if tokio::time::timeout(POST_KILL_DRAIN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
+}
 
 /// Configuration for streaming liveness monitoring and wall-clock timeouts.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +126,7 @@ pub async fn run_command_captured(
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let mut group = ProcessGroup(child.id());
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
 
@@ -103,26 +162,26 @@ pub async fn run_command_captured(
     let wait_res = tokio::time::timeout(timeout, child.wait()).await;
     match wait_res {
         Ok(Ok(status)) => {
-            if let Some(t) = stdin_task {
-                let _ = t.await;
-            }
-            let stdout_str = out_task.await.unwrap_or_default();
-            let stderr_str = err_task.await.unwrap_or_default();
+            group.terminate();
+            let (stdout_str, stderr_str) = finish_pipes(stdin_task, out_task, err_task).await?;
             Ok((status.code().unwrap_or(-1), stdout_str, stderr_str))
         }
         Ok(Err(e)) => {
             if let Some(t) = stdin_task {
                 t.abort();
             }
+            out_task.abort();
+            err_task.abort();
             Err(SandboxError::Io(e))
         }
         Err(_) => {
             if let Some(t) = stdin_task {
                 t.abort();
             }
+            group.terminate();
             let _ = child.kill().await;
-            let _ = out_task.await;
-            let _ = err_task.await;
+            drain_or_abort(out_task).await;
+            drain_or_abort(err_task).await;
             Err(SandboxError::Timeout(timeout.as_secs()))
         }
     }
@@ -157,6 +216,7 @@ where
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
+    let mut group = ProcessGroup(child.id());
     let started = Instant::now();
     let total_bytes = Arc::new(AtomicUsize::new(0));
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -241,17 +301,16 @@ where
             wait_res = child.wait() => {
                 match wait_res {
                     Ok(status) => {
-                        if let Some(t) = stdin_task {
-                            let _ = t.await;
-                        }
-                        let stdout_str = out_task.await.unwrap_or_default();
-                        let stderr_str = err_task.await.unwrap_or_default();
+                        group.terminate();
+                        let (stdout_str,stderr_str)=finish_pipes(stdin_task,out_task,err_task).await?;
                         return Ok((status.code().unwrap_or(-1), stdout_str, stderr_str));
                     }
                     Err(e) => {
                         if let Some(t) = stdin_task {
                             t.abort();
                         }
+                        out_task.abort();
+                        err_task.abort();
                         return Err(SandboxError::Io(e));
                     }
                 }
@@ -263,9 +322,10 @@ where
                             if let Some(t) = stdin_task {
                                 t.abort();
                             }
-                            let _ = child.kill().await;
-                            let _ = out_task.await;
-                            let _ = err_task.await;
+                            group.terminate();
+            let _=child.kill().await;
+                            drain_or_abort(out_task).await;
+                            drain_or_abort(err_task).await;
                             return Err(SandboxError::Canceled);
                         }
                     }
@@ -299,12 +359,44 @@ where
                     if let Some(t) = stdin_task {
                         t.abort();
                     }
-                    let _ = child.kill().await;
-                    let _ = out_task.await;
-                    let _ = err_task.await;
+                    group.terminate();
+            let _=child.kill().await;
+                    drain_or_abort(out_task).await;
+                    drain_or_abort(err_task).await;
                     return Err(SandboxError::Timeout(max_wall.as_secs()));
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod process_tests {
+    use super::*;
+    #[tokio::test]
+    async fn descendants_cannot_hold_pipes_open_after_parent_exits() {
+        let command = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 20 & printf done"]);
+            cmd
+        };
+        let start = Instant::now();
+        let (_, out, _) = run_command_captured(command(), None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(out, "done");
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let (_, out, _) = run_command_streaming(
+            command(),
+            None,
+            StreamingWatchdog::default(),
+            rx,
+            Arc::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "done");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

@@ -65,6 +65,7 @@ export type ApprovalGateKind =
 
 export type ActionIntent =
   | 'session:unlock'
+  | 'enroll:key'
   | 'gate1:approve'
   | 'gate2:deploy'
   | 'gate1:revert';
@@ -106,6 +107,7 @@ export interface DiffFileSummary {
  * `crates/wingwalk-protocol/src/risk.rs::ApprovalViewModel`.
  */
 export interface ApprovalViewModel {
+  readonly generation?: number;
   readonly protocolVersion: number;
   readonly sessionId: string;
   readonly canonicalId: string;
@@ -300,6 +302,7 @@ export interface MediaUploadResult {
 }
 
 export interface AuthChallengeInfo {
+  readonly summary?: string;
   readonly protocolVersion?: number;
   readonly challengeId: string;
   readonly intent: ActionIntent;
@@ -325,6 +328,8 @@ export type AuthPollResult =
   | { readonly status: 'pending' }
   | {
       readonly status: 'completed';
+      readonly site?: string;
+      readonly bridgeId?: string;
       readonly intent: ActionIntent;
       readonly token: string;
       readonly canonicalId: string;

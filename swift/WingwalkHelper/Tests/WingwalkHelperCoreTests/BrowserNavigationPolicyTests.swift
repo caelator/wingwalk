@@ -85,4 +85,25 @@ struct BrowserNavigationPolicyTests {
         #expect(!policy.evaluate(urlString: "https://user:secret@example.com/").isAllowed)
         #expect(!policy.evaluate(urlString: "https://example.com/a\r\nInjected: 1").isAllowed)
     }
+
+    @Test("Unconditionally blocks AWS IPv6 IMDS, NAT64, IPv4-compatible, 6to4, Teredo, and fec0::/10")
+    func blocksIpv6ImdsAndTransitionPrefixesUnconditionally() {
+        let permissive = BrowserNavigationPolicy(allowLoopback: true, allowPrivateNetwork: true)
+        let blocked = [
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
+            "http://[::169.254.169.254]/",
+            "http://[::ffff:0:169.254.169.254]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+            "http://[fec0::1]/",
+        ]
+        for u in blocked {
+            #expect(!permissive.evaluate(urlString: u).isAllowed, "Must block \(u)")
+        }
+        #expect(permissive.isLoopbackURL(URL(string: "http://127.0.0.1:8080")!))
+        #expect(permissive.isLoopbackURL(URL(string: "http://localhost:3000")!))
+        #expect(!permissive.isLoopbackURL(URL(string: "https://example.com")!))
+    }
 }

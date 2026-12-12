@@ -1,0 +1,158 @@
+/* Wingwalk WYSIWYS Hardware Key Verification — token-driven, strict CSP (zero inline CSS) */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--ww-bg-canvas);
+  color: var(--ww-text-primary);
+  font-family: var(--ww-font-sans);
+  font-size: var(--ww-text-body-size, 13px);
+  line-height: var(--ww-text-body-lh, 19px);
+  display: grid;
+  place-items: center;
+  padding: var(--ww-space-4, 16px);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: var(--ww-focus-ring-width, 2px) solid var(--ww-focus-ring);
+  outline-offset: var(--ww-focus-ring-offset, 2px);
+}
+
+.card {
+  width: 100%;
+  max-width: 520px;
+  background: var(--ww-bg-panel);
+  border: 1px solid var(--ww-border-strong);
+  border-radius: var(--ww-radius-lg, 12px);
+  padding: var(--ww-space-6, 24px);
+  box-shadow: var(--ww-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ww-space-3, 12px);
+}
+
+h1 {
+  margin: 0;
+  font-size: var(--ww-text-heading-size, 17px);
+  line-height: var(--ww-text-heading-lh, 23px);
+  font-weight: var(--ww-text-heading-weight, 600);
+}
+
+#subtitle {
+  margin: 0;
+  color: var(--ww-text-secondary);
+}
+
+dl {
+  margin: 0;
+  padding: var(--ww-space-3, 12px);
+  border-radius: var(--ww-radius-md, 8px);
+  background: var(--ww-bg-elevated);
+  border: 1px solid var(--ww-border-subtle);
+  display: grid;
+  gap: var(--ww-space-2, 8px);
+}
+
+dl > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+dt {
+  font-size: var(--ww-text-caption-size, 11px);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ww-text-muted);
+}
+
+dd {
+  margin: 0;
+  font-family: var(--ww-font-mono);
+  font-size: var(--ww-text-code-size, 12px);
+  color: var(--ww-text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+#actionBtn {
+  appearance: none;
+  width: 100%;
+  min-height: var(--ww-target-touch, 44px);
+  padding: 10px 16px;
+  border-radius: var(--ww-radius-md, 8px);
+  border: 1px solid var(--ww-accent);
+  background: var(--ww-accent);
+  color: var(--ww-accent-fg);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#actionBtn:hover:not(:disabled) {
+  background: var(--ww-accent-hover);
+}
+
+#actionBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-muted);
+  border-color: var(--ww-border-subtle);
+}
+
+#status {
+  margin: 0;
+  padding: var(--ww-space-2, 8px) var(--ww-space-3, 12px);
+  border-radius: var(--ww-radius-md, 8px);
+  background: var(--ww-info-soft);
+  color: var(--ww-info-soft-fg);
+  border: 1px solid var(--ww-border-subtle);
+  font-size: var(--ww-text-label-size, 12px);
+  overflow-wrap: anywhere;
+}
+
+#status[data-tone='error'] {
+  background: var(--ww-danger-soft);
+  color: var(--ww-danger-soft-fg);
+  border-color: var(--ww-danger);
+}
+
+#status[data-tone='warn'] {
+  background: var(--ww-warning-soft);
+  color: var(--ww-warning-soft-fg);
+  border-color: var(--ww-warning);
+}
+
+#status[data-tone='success'] {
+  background: var(--ww-success-soft);
+  color: var(--ww-success-soft-fg);
+  border-color: var(--ww-success);
+}
+
+#enrollment label { display: block; margin: 1rem 0; }
+#enrollment input:not([type=checkbox]) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: .6rem;
+  margin-top: .4rem;
+  font: inherit;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  background: inherit;
+  color: inherit;
+}

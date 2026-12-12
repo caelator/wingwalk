@@ -1,0 +1,29 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-038"
+
+[[rules]]
+id = "WW-SEC-038"
+title = "Reject caller-supplied verification results during staging"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\binput\.worktree_verify_passed\b|^\s*\.worktree_verify_passed\s*$'
+require_file_matches = 'WorkspaceActor'
+skip_tests = true
+summary = "A client-supplied success flag can bypass required verification in the staged workspace."
+remediation = "Use the verification result recorded by the active lease after running the configured commands."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-repair/src/actor.rs"
+code = "impl WorkspaceActor { fn finalize() { if input.worktree_verify_passed.is_none() { run(); } } }"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-repair/src/actor.rs"
+code = "impl WorkspaceActor { fn finalize() { let passed=input\n .worktree_verify_passed\n .or(active.worktree_verify_passed); } }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-repair/src/actor.rs"
+code = "impl WorkspaceActor { fn finalize() { let passed=auto_verify_result.or(active.worktree_verify_passed); } }"

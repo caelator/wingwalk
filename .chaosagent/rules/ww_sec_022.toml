@@ -1,0 +1,38 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-022"
+
+[[rules]]
+id = "WW-SEC-022"
+title = "No unbounded BufReader::read_until HTTP header parsing in StudioShellHost"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.read_until\s*\(\s*b\x27\\n\x27'
+require_file_matches = 'StudioShellHost'
+suppress_if_window_matches = '\.take\s*\('
+skip_tests = true
+summary = "Calling BufReader::read_until(b'\\n', ...) without a byte bound in StudioShellHost allows unauthenticated local clients to exhaust memory and hold connections open indefinitely."
+remediation = "Reuse wingwalk_bridge::http::read_request_head_with_timeout() and validate_loopback_host_header()."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/shell_host.rs"
+code = """
+pub struct StudioShellHost;
+async fn parse(reader: &mut BufReader<TcpStream>, buf: &mut Vec<u8>) {
+    let _ = reader.read_until(b'\\n', buf).await;
+}
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/shell_host.rs"
+code = """
+pub struct StudioShellHost;
+async fn parse(reader: &mut BufReader<TcpStream>) {
+    let _ = read_request_head_with_timeout(reader, timeout).await;
+}
+"""

@@ -1,6 +1,6 @@
 [package]
 name = "wingwalk-repair"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -14,8 +14,11 @@ workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
-wingwalk-auth = { path = "../wingwalk-auth" }
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
-wingwalk-sandbox = { path = "../wingwalk-sandbox" }
+tokio = { version = "1.44", features = ["macros", "rt", "sync"] }
+wingwalk-auth = { version = "0.2.1", path = "../wingwalk-auth" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }
+wingwalk-sandbox = { version = "0.2.1", path = "../wingwalk-sandbox" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }

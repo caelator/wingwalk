@@ -60,6 +60,8 @@ pub struct DiffClassificationContext {
     pub isolated_worktree: bool,
     pub context_lines: usize,
     pub preview_cap_bytes: usize,
+    /// Binary or over-limit inputs omitted from the inline preview.
+    pub incomplete_inputs: bool,
 }
 
 impl Default for DiffClassificationContext {
@@ -72,6 +74,7 @@ impl Default for DiffClassificationContext {
             isolated_worktree: true,
             context_lines: DEFAULT_CONTEXT_LINES,
             preview_cap_bytes: DEFAULT_PREVIEW_CAP_BYTES,
+            incomplete_inputs: false,
         }
     }
 }
@@ -167,9 +170,6 @@ fn myers_core<T: PartialEq>(a: &[T], b: &[T]) -> Vec<EditOp> {
     let n = a.len();
     let m = b.len();
     let max_d = (n + m).min(MAX_MYERS_D);
-    let offset = max_d as isize;
-    let width = 2 * max_d + 1;
-    let mut v = vec![0_usize; width];
     let mut trace: Vec<Vec<usize>> = Vec::new();
 
     // d = 0 snake
@@ -179,7 +179,6 @@ fn myers_core<T: PartialEq>(a: &[T], b: &[T]) -> Vec<EditOp> {
         x0 += 1;
         y0 += 1;
     }
-    v[offset as usize] = x0;
     trace.push(vec![x0]);
     if x0 >= n && y0 >= m {
         return (0..n).map(|i| EditOp::Equal(i, i)).collect();
@@ -207,7 +206,6 @@ fn myers_core<T: PartialEq>(a: &[T], b: &[T]) -> Vec<EditOp> {
                 y += 1;
             }
             cur[(k + di) as usize] = x;
-            v[(k + offset) as usize] = x;
             if x >= n && y >= m {
                 trace.push(cur);
                 found_d = Some(d);
@@ -420,23 +418,134 @@ pub fn compute_unified_diff(
     Some(out)
 }
 
-/// Extracts `(added_lines, removed_lines)` from any unified diff string (ignoring `+++`/`---` headers).
+/// Extracts `(added_lines, removed_lines)` from any unified diff string, tracking hunk state
+/// (`@@ -old[,count] +new[,count] @@`) so added lines starting with `++` (e.g. `++unsafe { ... }`)
+/// and removed lines starting with `--` are NEVER mistaken for `+++`/`---` file headers!
 #[must_use]
 pub fn parse_unified_diff_lines(diff: &str) -> (Vec<String>, Vec<String>) {
     let mut added = Vec::new();
     let mut removed = Vec::new();
+    let mut in_hunk = false;
+    let mut tracked_counts: Option<(usize, usize)> = None;
+    let mut saw_any_hunk_or_header = false;
+
     for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix('+') {
-            if !line.starts_with("+++") {
-                added.push(rest.to_owned());
-            }
-        } else if let Some(rest) = line.strip_prefix('-')
-            && !line.starts_with("---")
+        if let Some((old_rem, new_rem)) = tracked_counts
+            && (old_rem > 0 || new_rem > 0)
         {
-            removed.push(rest.to_owned());
+            if line.starts_with('\\') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+') {
+                added.push(rest.to_owned());
+                tracked_counts = Some((old_rem, new_rem.saturating_sub(1)));
+                if old_rem == 0 && new_rem <= 1 {
+                    in_hunk = false;
+                    tracked_counts = None;
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('-') {
+                removed.push(rest.to_owned());
+                tracked_counts = Some((old_rem.saturating_sub(1), new_rem));
+                if old_rem <= 1 && new_rem == 0 {
+                    in_hunk = false;
+                    tracked_counts = None;
+                }
+                continue;
+            }
+            if line.starts_with(' ') || line.is_empty() {
+                let no = old_rem.saturating_sub(1);
+                let nn = new_rem.saturating_sub(1);
+                if no == 0 && nn == 0 {
+                    in_hunk = false;
+                    tracked_counts = None;
+                } else {
+                    tracked_counts = Some((no, nn));
+                }
+                continue;
+            }
+            // Malformed hunk terminated early — fall through to header inspection.
+            in_hunk = false;
+            tracked_counts = None;
+        }
+
+        if let Some((old_c, new_c)) = parse_hunk_header_counts(line) {
+            saw_any_hunk_or_header = true;
+            in_hunk = old_c > 0 || new_c > 0;
+            tracked_counts = in_hunk.then_some((old_c, new_c));
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            saw_any_hunk_or_header = true;
+            in_hunk = true;
+            tracked_counts = None;
+            continue;
+        }
+        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+            if in_hunk && tracked_counts.is_none() {
+                // Inside a headerless/uncounted `@@ ` hunk, `diff --git ` ends the hunk,
+                // while `--- ` / `+++ ` with `a/`/`b/`/`/dev/null` also marks a new file header.
+                if line.starts_with("diff --git ")
+                    || line == "--- /dev/null"
+                    || line == "+++ /dev/null"
+                    || line.starts_with("--- a/")
+                    || line.starts_with("+++ b/")
+                {
+                    in_hunk = false;
+                    saw_any_hunk_or_header = true;
+                    continue;
+                }
+            } else {
+                saw_any_hunk_or_header = true;
+                in_hunk = false;
+                continue;
+            }
+        }
+
+        if in_hunk {
+            if let Some(rest) = line.strip_prefix('+') {
+                added.push(rest.to_owned());
+            } else if let Some(rest) = line.strip_prefix('-') {
+                removed.push(rest.to_owned());
+            }
+        } else if !saw_any_hunk_or_header {
+            // Bare headerless hunk fragment fallback (skip standard file headers only).
+            if let Some(rest) = line.strip_prefix('+') {
+                if !line.starts_with("+++ b/") && line != "+++ /dev/null" {
+                    added.push(rest.to_owned());
+                }
+            } else if let Some(rest) = line.strip_prefix('-')
+                && !line.starts_with("--- a/")
+                && line != "--- /dev/null"
+            {
+                removed.push(rest.to_owned());
+            }
         }
     }
     (added, removed)
+}
+
+fn parse_hunk_header_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _tail) = rest.split_once(" @@")?;
+    let (old_spec, new_spec) = ranges.split_once(" +")?;
+    let old_count = parse_range_count(old_spec)?;
+    let new_count = parse_range_count(new_spec)?;
+    Some((old_count, new_count))
+}
+
+fn parse_range_count(spec: &str) -> Option<usize> {
+    match spec.split_once(',') {
+        Some((start, count)) => {
+            let _ = start.parse::<usize>().ok()?;
+            count.parse::<usize>().ok()
+        }
+        None => {
+            let _ = spec.parse::<usize>().ok()?;
+            Some(1)
+        }
+    }
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
@@ -498,6 +607,7 @@ pub fn compute_patch_bundle(
     }
 
     let (preview_diff, diff_truncated) = truncate_utf8_bytes(&full_diff, ctx.preview_cap_bytes);
+    let diff_truncated = diff_truncated || ctx.incomplete_inputs;
     let risk_input = RiskClassificationInput {
         gate_kind: ctx.gate_kind,
         files: files.clone(),

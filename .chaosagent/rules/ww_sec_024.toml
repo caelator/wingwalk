@@ -1,0 +1,58 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-024"
+
+[[rules]]
+id = "WW-SEC-024"
+title = "No unauthenticated WebAuthn enrollment challenge or registration in BridgeServer"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.(?:issue_enroll_challenge|complete_registration)\s*\('
+require_file_matches = 'BridgeServer'
+forbid_file_matches = 'verify_bootstrap_token'
+skip_tests = true
+summary = "Calling issue_enroll_challenge() or complete_registration() inside BridgeServer without checking a single-use bootstrap token (when empty) or active WebAuthn session + Gate 2 approval (when keys exist) allows unauthenticated key enrollment."
+remediation = "Gate POST /api/auth/enroll/{challenge,verify} with verify_bootstrap_token() when enrolled_keys() is empty and authenticate_request() + Gate2Deploy approval otherwise."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+pub struct BridgeServer;
+async fn handle(rt: &Rt) {
+    let _ = rt.webauthn.issue_enroll_challenge("localhost", origin, origin);
+}
+"""
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+pub struct BridgeServer;
+async fn handle(rt: &Rt) {
+    let _ = rt.webauthn.complete_registration(id, label, att, cd, &[]);
+}
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+pub struct BridgeServer;
+async fn handle(rt: &Rt) {
+    verify_bootstrap_token(rt, head, &body)?;
+    let _ = rt.webauthn.issue_enroll_challenge("localhost", origin, origin);
+}
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = """
+pub struct BridgeServer;
+async fn handle(rt: &Rt) {
+    verify_bootstrap_token(rt, head, &body)?;
+    let _ = rt.webauthn.complete_registration(id, label, att, cd, &[]);
+}
+"""

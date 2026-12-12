@@ -88,34 +88,56 @@ impl Wwp2Frame {
     }
 }
 
-/// IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`), matching Swift `Crc32.compute`.
+const fn build_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+/// IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) using a 256-entry lookup table, matching Swift `Crc32.compute`.
 #[must_use]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
 
 /// Encodes a [`Wwp2Frame`] into its 28-byte-header binary representation.
 pub fn encode_frame(frame: &Wwp2Frame, max_payload_bytes: usize) -> Result<Vec<u8>> {
-    if frame.payload.len() > max_payload_bytes {
+    let effective_limit = max_payload_bytes.min(u32::MAX as usize);
+    if frame.payload.len() > effective_limit {
         return Err(PlatformError::PayloadTooLarge {
             actual: frame.payload.len(),
-            limit: max_payload_bytes,
+            limit: effective_limit,
         });
     }
+    let payload_len_u32 =
+        u32::try_from(frame.payload.len()).map_err(|_| PlatformError::PayloadTooLarge {
+            actual: frame.payload.len(),
+            limit: effective_limit,
+        })?;
     let mut out = Vec::with_capacity(WWP2_HEADER_SIZE + frame.payload.len());
     out.extend_from_slice(&WWP2_MAGIC.to_le_bytes());
     out.extend_from_slice(&frame.version.to_le_bytes());
     out.extend_from_slice(&(frame.opcode as u16).to_le_bytes());
     out.extend_from_slice(&frame.seq.to_le_bytes());
-    out.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload_len_u32.to_le_bytes());
     let payload_crc = crc32_ieee(&frame.payload);
     out.extend_from_slice(&payload_crc.to_le_bytes());
     let header_crc = crc32_ieee(&out[..24]);
@@ -147,11 +169,13 @@ pub fn decode_single(bytes: &[u8], max_payload_bytes: usize) -> Result<Wwp2Frame
     }
 }
 
-/// Incremental streaming `WWP2` decoder safe against arbitrary 1-byte TCP/UDS/pipe splits.
+/// Incremental streaming `WWP2` decoder safe against arbitrary 1-byte TCP/UDS/pipe splits and
+/// capped to `max_payload_bytes + WWP2_HEADER_SIZE` buffered bytes.
 pub struct Wwp2StreamDecoder {
     max_payload_bytes: usize,
     buf: Vec<u8>,
     offset: usize,
+    overflow_payload_len: Option<usize>,
 }
 
 impl Wwp2StreamDecoder {
@@ -161,7 +185,14 @@ impl Wwp2StreamDecoder {
             max_payload_bytes,
             buf: Vec::with_capacity(4096),
             offset: 0,
+            overflow_payload_len: None,
         }
+    }
+
+    /// Hard upper bound on internal unread buffer bytes (`max_payload_bytes + WWP2_HEADER_SIZE`).
+    #[must_use]
+    pub const fn max_buffer_bytes(&self) -> usize {
+        self.max_payload_bytes.saturating_add(WWP2_HEADER_SIZE)
     }
 
     #[must_use]
@@ -169,7 +200,13 @@ impl Wwp2StreamDecoder {
         self.buf.len().saturating_sub(self.offset)
     }
 
-    pub fn push_bytes(&mut self, chunk: &[u8]) {
+    #[must_use]
+    pub fn remaining_capacity(&self) -> usize {
+        self.max_buffer_bytes()
+            .saturating_sub(self.buffered_bytes())
+    }
+
+    fn compact_if_needed(&mut self) {
         if self.offset > 0 && self.offset == self.buf.len() {
             self.buf.clear();
             self.offset = 0;
@@ -177,7 +214,57 @@ impl Wwp2StreamDecoder {
             self.buf.drain(..self.offset);
             self.offset = 0;
         }
+    }
+
+    /// Pushes bytes into the decoder buffer, strictly capping allocation to
+    /// `max_payload_bytes + WWP2_HEADER_SIZE`. If `chunk` would exceed the cap, excess bytes are
+    /// not buffered and the next [`Self::next_frame`] call fails closed with `PayloadTooLarge`
+    /// unless an earlier header validation error applies first.
+    pub fn push_bytes(&mut self, chunk: &[u8]) {
+        self.compact_if_needed();
+        if self.offset > 0
+            && self.buffered_bytes().saturating_add(chunk.len()) > self.max_buffer_bytes()
+        {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        let max_buf = self.max_buffer_bytes();
+        let avail = self.buffered_bytes();
+        let attempted = avail.saturating_add(chunk.len());
+        if attempted > max_buf {
+            let room = max_buf.saturating_sub(avail);
+            if room > 0 {
+                self.buf.extend_from_slice(&chunk[..room]);
+            }
+            let actual_payload = attempted.saturating_sub(WWP2_HEADER_SIZE);
+            self.overflow_payload_len = Some(
+                self.overflow_payload_len
+                    .map_or(actual_payload, |prev| prev.max(actual_payload)),
+            );
+            return;
+        }
         self.buf.extend_from_slice(chunk);
+    }
+
+    /// Fallible version of [`Self::push_bytes`] returning `PayloadTooLarge` immediately without
+    /// buffering if `buffered_bytes() + chunk.len() > max_payload_bytes + WWP2_HEADER_SIZE`.
+    pub fn try_push_bytes(&mut self, chunk: &[u8]) -> Result<()> {
+        self.compact_if_needed();
+        if self.offset > 0
+            && self.buffered_bytes().saturating_add(chunk.len()) > self.max_buffer_bytes()
+        {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
+        let attempted = self.buffered_bytes().saturating_add(chunk.len());
+        if attempted > self.max_buffer_bytes() {
+            return Err(PlatformError::PayloadTooLarge {
+                actual: attempted.saturating_sub(WWP2_HEADER_SIZE),
+                limit: self.max_payload_bytes,
+            });
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
     }
 
     /// Returns `Ok(Some(frame))` when complete, `Ok(None)` when more bytes are needed, or `Err` on
@@ -185,6 +272,12 @@ impl Wwp2StreamDecoder {
     pub fn next_frame(&mut self) -> Result<Option<Wwp2Frame>> {
         let avail = self.buf.len().saturating_sub(self.offset);
         if avail < WWP2_HEADER_SIZE {
+            if let Some(actual) = self.overflow_payload_len.take() {
+                return Err(PlatformError::PayloadTooLarge {
+                    actual,
+                    limit: self.max_payload_bytes,
+                });
+            }
             return Ok(None);
         }
         let slice = &self.buf[self.offset..];
@@ -219,8 +312,19 @@ impl Wwp2StreamDecoder {
             });
         }
 
-        let total = WWP2_HEADER_SIZE + payload_len;
+        let Some(total) = WWP2_HEADER_SIZE.checked_add(payload_len) else {
+            return Err(PlatformError::PayloadTooLarge {
+                actual: payload_len,
+                limit: self.max_payload_bytes,
+            });
+        };
         if avail < total {
+            if let Some(actual) = self.overflow_payload_len {
+                return Err(PlatformError::PayloadTooLarge {
+                    actual,
+                    limit: self.max_payload_bytes,
+                });
+            }
             return Ok(None);
         }
 
@@ -270,32 +374,98 @@ pub fn read_frame<R: Read>(
         if let Some(frame) = decoder.next_frame()? {
             return Ok(Some(frame));
         }
-        let n = reader.read(&mut scratch)?;
+        let cap = decoder.remaining_capacity();
+        if cap == 0 {
+            return Err(PlatformError::PayloadTooLarge {
+                actual: decoder.buffered_bytes().saturating_sub(WWP2_HEADER_SIZE) + 1,
+                limit: decoder.max_payload_bytes,
+            });
+        }
+        let max_read = scratch.len().min(cap);
+        let n = reader.read(&mut scratch[..max_read])?;
         if n == 0 {
-            if decoder.buffered_bytes() > 0 {
-                return Err(PlatformError::TruncatedHeader {
-                    actual: decoder.buffered_bytes(),
-                });
+            let buffered = decoder.buffered_bytes();
+            if buffered > 0 {
+                if buffered >= WWP2_HEADER_SIZE {
+                    let slice = &decoder.buf[decoder.offset..];
+                    let expected =
+                        u32::from_le_bytes([slice[16], slice[17], slice[18], slice[19]]) as usize;
+                    return Err(PlatformError::TruncatedPayload {
+                        expected,
+                        actual: buffered - WWP2_HEADER_SIZE,
+                    });
+                }
+                return Err(PlatformError::TruncatedHeader { actual: buffered });
             }
             return Ok(None);
         }
-        decoder.push_bytes(&scratch[..n]);
+        decoder.try_push_bytes(&scratch[..n])?;
     }
 }
 
-/// Binds a private `0o600` AF_UNIX socket listener on Unix platforms (zero `unsafe`!).
+/// Binds a private `0o600` AF_UNIX socket listener inside a verified `0o700` private parent
+/// directory (zero `unsafe`!). Rejects symlinked parents or non-socket pre-existing paths.
 #[cfg(unix)]
 pub fn bind_private_uds_listener(path: &Path) -> Result<std::os::unix::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        if let Ok(pm) = std::fs::symlink_metadata(parent)
+            && pm.file_type().is_symlink()
+        {
+            return Err(PlatformError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing symlinked UDS parent directory: {}",
+                    parent.display()
+                ),
+            )));
+        }
         std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        let pm = std::fs::symlink_metadata(parent)?;
+        if pm.file_type().is_symlink() || !pm.is_dir() || (pm.permissions().mode() & 0o077) != 0 {
+            return Err(PlatformError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS parent directory is not a private 0o700 directory: {}",
+                    parent.display()
+                ),
+            )));
+        }
+        if let Some(euid) = crate::helper::current_euid()
+            && pm.uid() != euid
+        {
+            return Err(PlatformError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "UDS parent directory owned by uid {} (expected {euid}): {}",
+                    pm.uid(),
+                    parent.display()
+                ),
+            )));
+        }
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(PlatformError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to unlink non-socket path before UDS bind: {}",
+                        path.display()
+                    ),
+                )));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)

@@ -1,0 +1,38 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-021"
+
+[[rules]]
+id = "WW-SEC-021"
+title = "No unguarded CWD or workspace-relative swift/WingwalkHelper/.build probe in release code"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '(?:cwd|workspace|current_dir)\s*\.\s*join\s*\(\s*"swift/WingwalkHelper/\.build|Path(?:Buf)?::(?:new|from)\s*\(\s*"swift/WingwalkHelper/\.build'
+suppress_if_window_matches = 'debug_assertions'
+skip_tests = true
+summary = "Probing relative CWD or workspace-local swift/WingwalkHelper/.build paths in release builds allows an untrusted repository to hijack the privileged macOS WingwalkHelper binary."
+remediation = "Discover wingwalk-helper strictly from explicit WINGWALK_HELPER_BIN, executable-relative bundle paths, or /Applications/Wingwalk.app (gating repo-relative probes behind #[cfg(debug_assertions)])."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = 'candidates.push(workspace.join("swift/WingwalkHelper/.build/release/wingwalk-helper"));'
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-platform/src/helper.rs"
+code = 'let p = cwd.join("swift/WingwalkHelper/.build/debug/wingwalk-helper");'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-platform/src/helper.rs"
+code = 'let p = exe_dir.join("../Resources/wingwalk-helper");'
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = """
+#[cfg(debug_assertions)]
+candidates.push(cwd.join("swift/WingwalkHelper/.build/debug/wingwalk-helper"));
+"""

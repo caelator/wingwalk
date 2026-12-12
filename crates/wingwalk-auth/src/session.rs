@@ -10,12 +10,13 @@ use crate::attestation::AttestationPolicy;
 use crate::error::{AuthError, Result};
 use crate::webauthn::{
     ActionIntent, AssertionVerifyInput, EnrolledKey, RegistrationVerifyInput, encode_b64url,
-    load_keys, save_keys, verify_assertion, verify_registration,
+    load_keys, read_regular_file_nofollow, save_keys, verify_assertion, verify_registration,
 };
-use crate::x509::ParsedCert;
+use crate::x509::{ParsedCert, parse_pem_certs};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wingwalk_core::clock::{Clock, SystemClock};
 use wingwalk_core::config::{UserVerificationPolicy, WebAuthnConfig, WebAuthnMode};
@@ -28,6 +29,12 @@ pub const MAX_PENDING_CHALLENGES: usize = 32;
 pub const MAX_PENDING_PER_ORIGIN: usize = 4;
 /// Maximum concurrent active sessions.
 pub const MAX_ACTIVE_SESSIONS: usize = 16;
+/// Maximum staged completed ceremony results awaiting PKCE pickup.
+pub const MAX_PENDING_RESULTS: usize = 64;
+/// Maximum active unconsumed single-use gate approval tokens.
+pub const MAX_GATE_APPROVALS: usize = 64;
+/// Maximum size of a configured `trust_anchors_pem_path` bundle (`1 MiB`).
+const MAX_TRUST_ANCHORS_PEM_BYTES: u64 = 1024 * 1024;
 /// Assertion challenge lifetime (60s).
 pub const CHALLENGE_TTL_MS: u64 = 60_000;
 /// Enrollment challenge lifetime (120s).
@@ -74,21 +81,64 @@ impl Default for WebAuthnPolicy {
 }
 
 impl WebAuthnPolicy {
-    /// Constructs a runtime policy from declarative [`WebAuthnConfig`].
+    /// Constructs a runtime policy from declarative [`WebAuthnConfig`] without performing disk I/O.
+    ///
+    /// Callers configuring `trust_anchors_pem_path` should prefer [`Self::try_from_config`] so
+    /// pinned PEM CA trust anchors are loaded and validated fail-closed.
     #[must_use]
-    pub fn from_config(cfg: &WebAuthnConfig, keys_path: PathBuf, auth_tier: AuthTier) -> Self {
+    pub fn from_config(cfg: &WebAuthnConfig) -> Self {
         Self {
             mode: cfg.mode,
-            auth_tier,
+            auth_tier: cfg.auth_tier,
             user_verification: cfg.user_verification,
             require_yubikey_aaguid: cfg.require_yubikey_aaguid,
             allowed_aaguids: cfg.allowed_aaguids.clone(),
             trust_anchors: Vec::new(),
-            pinned_leaf_fingerprints_sha256: Vec::new(),
+            pinned_leaf_fingerprints_sha256: cfg.pinned_leaf_fingerprints_sha256.clone(),
             allow_self_attestation_in_passkey: false,
-            keys_path: cfg.keys_path.clone().unwrap_or(keys_path),
+            keys_path: cfg
+                .keys_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(".config/wingwalk/keys.toml")),
             session_ttl_secs: cfg.session_ttl_secs,
         }
+    }
+
+    /// Constructs a runtime policy from declarative [`WebAuthnConfig`], loading
+    /// `trust_anchors_pem_path` (if set) via `O_NOFOLLOW` regular-file inspection and failing
+    /// closed on symlinks, unreadable files, malformed PEM, or empty bundles.
+    pub fn try_from_config(cfg: &WebAuthnConfig) -> Result<Self> {
+        let mut policy = Self::from_config(cfg);
+        for pin in &policy.pinned_leaf_fingerprints_sha256 {
+            if pin.trim().len() != 64 || !pin.trim().bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(AuthError::Config(
+                    "attestation leaf fingerprints must be 64 hexadecimal characters".into(),
+                ));
+            }
+        }
+        if let Some(ref pem_path_raw) = cfg.trust_anchors_pem_path {
+            let trimmed = pem_path_raw.trim();
+            if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(AuthError::Config(
+                    "trust_anchors_pem_path must be a non-empty path without control characters"
+                        .into(),
+                ));
+            }
+            let pem_text = read_regular_file_nofollow(
+                Path::new(trimmed),
+                MAX_TRUST_ANCHORS_PEM_BYTES,
+                false,
+                "trust anchors PEM file",
+            )?;
+            let anchors = parse_pem_certs(&pem_text)?;
+            if anchors.is_empty() {
+                return Err(AuthError::Config(format!(
+                    "trust_anchors_pem_path `{trimmed}` contains no PEM CERTIFICATE blocks"
+                )));
+            }
+            policy.trust_anchors = anchors;
+        }
+        Ok(policy)
     }
 
     /// Builds an [`AttestationPolicy`] view for registration verification.
@@ -166,9 +216,12 @@ pub struct IssuedEnrollChallenge {
 }
 
 /// Completed WebAuthn ceremony result picked up by the originating widget/extension via PKCE.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// Custom `Debug` redacts bearer tokens so they can never leak into logs or panic messages.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedAuthResult {
+    pub site: Option<String>,
     pub intent: ActionIntent,
     pub key_id: String,
     pub auth_tier: AuthTier,
@@ -177,6 +230,27 @@ pub struct CompletedAuthResult {
     pub session_token: Option<String>,
     pub gate_approval_token: Option<String>,
     pub expires_in_secs: u64,
+}
+
+impl fmt::Debug for CompletedAuthResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedAuthResult")
+            .field("intent", &self.intent)
+            .field("key_id", &self.key_id)
+            .field("auth_tier", &self.auth_tier)
+            .field("risk_tier", &self.risk_tier)
+            .field("uv_verified", &self.uv_verified)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "gate_approval_token",
+                &self.gate_approval_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 /// Read-only metadata snapshot for a validated session.
@@ -193,6 +267,11 @@ pub struct SessionSnapshot {
 /// Verified receipt returned when a single-use gate approval token is consumed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateApprovalReceipt {
+    pub action_binding: Option<String>,
+    pub site: Option<String>,
+    pub canonical_id: Option<String>,
+    pub artifact_digest: Option<String>,
+    pub caller_origin: String,
     pub intent: ActionIntent,
     pub key_id: String,
     pub auth_tier: AuthTier,
@@ -201,6 +280,7 @@ pub struct GateApprovalReceipt {
 }
 
 struct PendingChallenge {
+    action_binding: Option<String>,
     request_id: String,
     challenge_b64url: String,
     intent: ActionIntent,
@@ -261,7 +341,9 @@ struct PendingResult {
 }
 
 struct GateApproval {
+    action_binding: Option<String>,
     token: SecretBytes,
+    caller_origin: String,
     intent: ActionIntent,
     site: Option<String>,
     canonical_id: Option<String>,
@@ -322,6 +404,18 @@ impl WebAuthnManager {
     pub fn enrolled_keys(&self) -> Vec<EnrolledKey> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.keys.clone()
+    }
+
+    /// Returns `true` if `challenge_id` currently references a live (non-expired) pending
+    /// assertion or enrollment challenge. Runs expiry GC first so callers accurately return
+    /// HTTP `410 Gone` for expired challenges.
+    #[must_use]
+    pub fn is_challenge_pending(&self, challenge_id: &str) -> bool {
+        let now_mono = self.clock.monotonic_ms();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::gc_locked(&mut guard, now_mono);
+        guard.pending_challenges.contains_key(challenge_id)
+            || guard.pending_enrolls.contains_key(challenge_id)
     }
 
     fn gc_locked(state: &mut ManagerState, now_mono_ms: u64) {
@@ -454,8 +548,32 @@ impl WebAuthnManager {
         Ok(enrolled)
     }
 
+    /// Initial enrollment may also recover a legacy-only store after migration.
+    /// Never allow bootstrap to bypass an existing usable signing key.
+    pub fn needs_enrollment(&self) -> bool {
+        self.enrolled_keys()
+            .iter()
+            .all(|k| self.policy.auth_tier == AuthTier::HardwareKeyStrict && k.legacy_unattested)
+    }
+
+    #[must_use]
+    pub fn enrollment_ready(&self) -> bool {
+        self.policy.auth_tier == AuthTier::PlatformPasskey
+            || !self.policy.trust_anchors.is_empty()
+            || !self.policy.pinned_leaf_fingerprints_sha256.is_empty()
+    }
+
     /// Issues an assertion challenge bound to `(intent, site, canonical_id, artifact_digest, risk_tier, caller_origin, pkce)`.
     pub fn issue_challenge(&self, req: ChallengeIssueRequest) -> Result<IssuedChallenge> {
+        self.issue_bound_challenge(req, None)
+    }
+
+    /// Binds a server-owned snapshot of the complete action to the signature and receipt.
+    pub fn issue_bound_challenge(
+        &self,
+        req: ChallengeIssueRequest,
+        action_binding: Option<String>,
+    ) -> Result<IssuedChallenge> {
         let now_mono = self.clock.monotonic_ms();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::gc_locked(&mut guard, now_mono);
@@ -489,29 +607,53 @@ impl WebAuthnManager {
 
         let request_id = format!("req-{}", random_hex(12));
         let nonce_hex = random_hex(16);
-        let challenge_binding = format!(
-            "wingwalk-v2|{}|{}|{}|{}|{}|{nonce_hex}",
-            req.intent.as_str(),
-            req.site.as_deref().unwrap_or("*"),
+        // Unambiguous length-prefixed canonical framing prevents delimiter collisions and binds
+        // `caller_origin` directly into the signed WebAuthn challenge digest.
+        let mut challenge_preimage = Vec::with_capacity(256);
+        let push_lp = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_lp(&mut challenge_preimage, "wingwalk-v2");
+        push_lp(&mut challenge_preimage, req.intent.as_str());
+        push_lp(&mut challenge_preimage, req.site.as_deref().unwrap_or("*"));
+        push_lp(
+            &mut challenge_preimage,
             req.canonical_id.as_deref().unwrap_or("-"),
-            req.artifact_digest.as_deref().unwrap_or("-"),
-            req.risk_tier.label(),
         );
-        let challenge_b64url =
-            encode_b64url(&wingwalk_core::crypto::sha256(challenge_binding.as_bytes()));
+        push_lp(
+            &mut challenge_preimage,
+            req.artifact_digest.as_deref().unwrap_or("-"),
+        );
+        push_lp(&mut challenge_preimage, req.risk_tier.label());
+        push_lp(&mut challenge_preimage, &req.caller_origin);
+        push_lp(
+            &mut challenge_preimage,
+            action_binding.as_deref().unwrap_or(""),
+        );
+        push_lp(
+            &mut challenge_preimage,
+            req.result_challenge_sha256_hex.as_deref().unwrap_or(""),
+        );
+        push_lp(&mut challenge_preimage, &nonce_hex);
+        let challenge_b64url = encode_b64url(&wingwalk_core::crypto::sha256(&challenge_preimage));
 
         let allow_credential_ids: Vec<String> = guard
             .keys
             .iter()
-            .filter(|k| {
-                self.policy.auth_tier == AuthTier::PlatformPasskey
-                    || k.auth_tier == AuthTier::HardwareKeyStrict
+            .filter(|k| match self.policy.auth_tier {
+                AuthTier::PlatformPasskey => true,
+                AuthTier::HardwareKeyStrict => {
+                    k.auth_tier == AuthTier::HardwareKeyStrict
+                        && k.attestation_verified
+                        && !k.legacy_unattested
+                }
             })
             .map(|k| k.credential_id_b64url.clone())
             .collect();
         if allow_credential_ids.is_empty() {
             return Err(AuthError::PolicyViolation(
-                "no enrolled keys satisfy the configured AuthTier".into(),
+                "no enrolled keys satisfy the configured AuthTier (unattested/legacy keys rejected in HardwareKeyStrict)".into(),
             ));
         }
 
@@ -526,6 +668,7 @@ impl WebAuthnManager {
         guard.pending_challenges.insert(
             request_id.clone(),
             PendingChallenge {
+                action_binding,
                 request_id: request_id.clone(),
                 challenge_b64url: challenge_b64url.clone(),
                 intent: req.intent,
@@ -631,6 +774,7 @@ impl WebAuthnManager {
                 });
 
                 CompletedAuthResult {
+                    site: pending.site.clone(),
                     intent: pending.intent,
                     key_id: verified.key_id,
                     auth_tier: verified.key_auth_tier,
@@ -641,10 +785,20 @@ impl WebAuthnManager {
                     expires_in_secs: abs_secs,
                 }
             }
-            ActionIntent::Gate1Approve | ActionIntent::Gate2Deploy | ActionIntent::Gate1Revert => {
+            ActionIntent::Gate1Approve
+            | ActionIntent::Gate2Deploy
+            | ActionIntent::Gate1Revert
+            | ActionIntent::EnrollKey => {
+                if guard.gate_approvals.len() >= MAX_GATE_APPROVALS {
+                    return Err(AuthError::PolicyViolation(
+                        "too many unconsumed gate approval tokens".into(),
+                    ));
+                }
                 let raw_tok = format!("wwg-{}", random_hex(32));
                 guard.gate_approvals.push(GateApproval {
+                    action_binding: pending.action_binding,
                     token: SecretBytes::new(raw_tok.as_bytes().to_vec()),
+                    caller_origin: pending.caller_origin.clone(),
                     intent: pending.intent,
                     site: pending.site.clone(),
                     canonical_id: pending.canonical_id.clone(),
@@ -657,6 +811,7 @@ impl WebAuthnManager {
                 });
 
                 CompletedAuthResult {
+                    site: pending.site.clone(),
                     intent: pending.intent,
                     key_id: verified.key_id,
                     auth_tier: verified.key_auth_tier,
@@ -669,6 +824,15 @@ impl WebAuthnManager {
             }
         };
 
+        if guard.pending_results.len() >= MAX_PENDING_RESULTS
+            && let Some(oldest_key) = guard
+                .pending_results
+                .iter()
+                .min_by_key(|(_, r)| r.expires_at_mono_ms)
+                .map(|(k, _)| k.clone())
+        {
+            guard.pending_results.remove(&oldest_key);
+        }
         guard.pending_results.insert(
             pending.request_id,
             PendingResult {
@@ -727,8 +891,47 @@ impl WebAuthnManager {
         Ok(entry.result)
     }
 
+    /// Prove possession of a live, scoped session without sending its bearer
+    /// credential to an unverified loopback server or extending its lifetime.
+    pub fn handshake_proof(
+        &self,
+        hint: &str,
+        origin: &str,
+        site: &str,
+        nonce: &str,
+    ) -> Result<(String, String)> {
+        use wingwalk_core::crypto::{hkdf_sha256, hmac_sha256_hex, to_hex};
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::gc_locked(&mut state, self.clock.monotonic_ms());
+        let session = state
+            .sessions
+            .iter()
+            .find(|sess| {
+                sess.matches_scope(origin, Some(site))
+                    && ct_eq(
+                        sha256_hex(sess.token.expose_secret()).as_bytes(),
+                        hint.as_bytes(),
+                    )
+            })
+            .ok_or_else(|| AuthError::Auth("no matching active session".into()))?;
+        let key = session.token.expose_secret();
+        let proof = hmac_sha256_hex(
+            key,
+            format!("wingwalk-server-proof:{nonce}:{origin}").as_bytes(),
+        );
+        let derived = hkdf_sha256(
+            key,
+            Some(nonce.as_bytes()),
+            format!("wingwalk-v2-session:{origin}:{site}").as_bytes(),
+            32,
+        )
+        .map_err(|e| AuthError::Auth(e.to_string()))?;
+        Ok((proof, to_hex(derived.expose_secret())))
+    }
+
     /// Validates an ephemeral session token for `(origin, site)` and refreshes its sliding idle
     /// timestamp. Returns `None` if invalid, expired, revoked, or scoped to a different origin/site.
+    #[must_use]
     pub fn validate_session(
         &self,
         token: &str,
@@ -788,6 +991,10 @@ impl WebAuthnManager {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let n = guard.sessions.len();
         guard.sessions.clear();
+        guard.pending_challenges.clear();
+        guard.pending_results.clear();
+        guard.pending_enrolls.clear();
+        guard.gate_approvals.clear();
         n
     }
 
@@ -796,6 +1003,52 @@ impl WebAuthnManager {
     pub fn consume_gate_approval(
         &self,
         token: &str,
+        expected_intent: ActionIntent,
+        expected_site: Option<&str>,
+        expected_canonical_id: Option<&str>,
+        expected_artifact_digest: Option<&str>,
+        required_risk_tier: RiskTier,
+    ) -> Result<GateApprovalReceipt> {
+        self.consume_gate_approval_inner(
+            token,
+            None,
+            expected_intent,
+            expected_site,
+            expected_canonical_id,
+            expected_artifact_digest,
+            required_risk_tier,
+        )
+    }
+
+    /// Consumes a single-use gate approval token, additionally verifying that the consuming caller
+    /// matches the originating `caller_origin` bound at challenge issuance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_gate_approval_for_origin(
+        &self,
+        token: &str,
+        expected_caller_origin: &str,
+        expected_intent: ActionIntent,
+        expected_site: Option<&str>,
+        expected_canonical_id: Option<&str>,
+        expected_artifact_digest: Option<&str>,
+        required_risk_tier: RiskTier,
+    ) -> Result<GateApprovalReceipt> {
+        self.consume_gate_approval_inner(
+            token,
+            Some(expected_caller_origin),
+            expected_intent,
+            expected_site,
+            expected_canonical_id,
+            expected_artifact_digest,
+            required_risk_tier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consume_gate_approval_inner(
+        &self,
+        token: &str,
+        expected_caller_origin: Option<&str>,
         expected_intent: ActionIntent,
         expected_site: Option<&str>,
         expected_canonical_id: Option<&str>,
@@ -815,6 +1068,13 @@ impl WebAuthnManager {
             })?;
 
         let approval = &guard.gate_approvals[idx];
+        if let Some(expected_origin) = expected_caller_origin
+            && approval.caller_origin != expected_origin
+        {
+            return Err(AuthError::Auth(
+                "gate approval token caller_origin mismatch".into(),
+            ));
+        }
         if approval.intent != expected_intent
             || approval.site.as_deref() != expected_site
             || approval.canonical_id.as_deref() != expected_canonical_id
@@ -848,6 +1108,11 @@ impl WebAuthnManager {
 
         let consumed = guard.gate_approvals.remove(idx);
         Ok(GateApprovalReceipt {
+            action_binding: consumed.action_binding,
+            caller_origin: consumed.caller_origin,
+            canonical_id: consumed.canonical_id,
+            artifact_digest: consumed.artifact_digest,
+            site: consumed.site,
             intent: consumed.intent,
             key_id: consumed.key_id,
             auth_tier: consumed.auth_tier,

@@ -370,7 +370,8 @@ pub fn has_word_boundary_token(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = pos + 1;
+        let step = hay[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
         if start >= hay.len() {
             break;
         }

@@ -1,0 +1,25 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-044"
+
+[[rules]]
+id = "WW-SEC-044"
+title = "Read Studio project configuration through the trusted loader"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'fs::read(?:_to_string)?\(\s*&?toml_path\s*\)'
+require_file_matches = 'load_workspace_config_strict'
+skip_tests = true
+summary = "An ordinary file read can follow a substituted symlink and bypass descriptor ownership or size checks."
+remediation = "Use WingwalkConfig::load_trusted and propagate any validation failure."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/state.rs"
+code = "fn load_workspace_config_strict() { let body = fs::read_to_string(&toml_path)?; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/state.rs"
+code = "fn load_workspace_config_strict() { let cfg = WingwalkConfig::load_trusted(&toml_path)?; }"

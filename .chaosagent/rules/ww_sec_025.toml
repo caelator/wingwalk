@@ -1,0 +1,37 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-025"
+
+[[rules]]
+id = "WW-SEC-025"
+title = "No SFSpeechRecognizer instantiation without dedicated background recognizer.queue"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["swift"]
+pattern = 'SFSpeechRecognizer\s*\('
+forbid_file_matches = '\.queue\s*='
+skip_tests = true
+summary = "Constructing SFSpeechRecognizer without assigning a dedicated background OperationQueue causes main-thread deadlocks when waiting synchronously on speech recognition callbacks."
+remediation = "Immediately assign a serial background OperationQueue (maxConcurrentOperationCount = 1) to recognizer.queue after constructing SFSpeechRecognizer."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "swift/WingwalkHelper/Sources/WingwalkHelperCore/SpeechTranscriber.swift"
+code = """
+guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
+    throw TranscribeError.unavailable
+}
+let task = recognizer.recognitionTask(with: request) { _, _ in }
+"""
+
+[[rules.tests.negative]]
+filename = "swift/WingwalkHelper/Sources/WingwalkHelperCore/SpeechTranscriber.swift"
+code = """
+guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
+    throw TranscribeError.unavailable
+}
+recognizer.queue = callbackQueue
+"""

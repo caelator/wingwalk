@@ -12,6 +12,9 @@ export interface StorageAreaLike {
 
 export interface SwSessionSnapshot {
   readonly sessionToken: string;
+  readonly site: string;
+  readonly bridgeId: string;
+  readonly bridgeUrl: string;
   readonly allowedSiteOrigins: readonly string[];
   readonly activeRecordings: Readonly<Record<string, ActiveRecordingMeta>>;
   readonly pendingCaptures: Readonly<Record<string, PendingCaptureMeta>>;
@@ -19,7 +22,7 @@ export interface SwSessionSnapshot {
 }
 
 const DEFAULT_SW_STATE: SwSessionSnapshot = {
-  sessionToken: '',
+  sessionToken: '', site: '', bridgeId: '', bridgeUrl: '',
   allowedSiteOrigins: [],
   activeRecordings: {},
   pendingCaptures: {},
@@ -49,6 +52,9 @@ export class DurableSwSessionStore {
     const raw = await this.storage.get({ ...DEFAULT_SW_STATE });
     return {
       sessionToken: typeof raw['sessionToken'] === 'string' ? raw['sessionToken'] : '',
+      site: typeof raw['site'] === 'string' ? raw['site'] : '',
+      bridgeId: typeof raw['bridgeId'] === 'string' ? raw['bridgeId'] : '',
+      bridgeUrl: typeof raw['bridgeUrl'] === 'string' ? raw['bridgeUrl'] : '',
       allowedSiteOrigins: Array.isArray(raw['allowedSiteOrigins'])
         ? raw['allowedSiteOrigins'].filter((x): x is string => typeof x === 'string')
         : [],
@@ -67,12 +73,8 @@ export class DurableSwSessionStore {
     };
   }
 
-  async setSessionToken(token: string): Promise<void> {
-    if (!token) {
-      await this.storage.set({ sessionToken: '', allowedSiteOrigins: [] });
-      return;
-    }
-    await this.storage.set({ sessionToken: token });
+  async setSessionToken(token: string, site = '', bridgeId = '', bridgeUrl = ''): Promise<void> {
+    await this.storage.set({ ...DEFAULT_SW_STATE, sessionToken: token, site, bridgeId, bridgeUrl });
   }
 
   async allowOrigin(origin: string): Promise<void> {

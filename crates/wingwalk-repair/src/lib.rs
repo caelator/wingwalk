@@ -14,8 +14,9 @@ pub mod merkle;
 pub mod policy;
 
 pub use actor::{
-    ExplainState, FinalizeStagingInput, RepairState, RepoIdentity, RunGeneration, SessionSnapshot,
-    StagedPatchSummary, StagingLease, WorkspaceActor, WorkspaceActorHandle,
+    ExplainState, FinalizeStagingInput, MAX_ACTOR_SESSIONS, MAX_DIFF_TEXT_BYTES, RepairState,
+    RepoIdentity, RunGeneration, SessionSnapshot, StagedPatchSummary, StagingLease,
+    VerificationJob, VerificationResult, WorkspaceActor, WorkspaceActorHandle,
 };
 pub use diff::{
     DEFAULT_CONTEXT_LINES, DEFAULT_PREVIEW_CAP_BYTES, DiffClassificationContext, FileDiffInput,
@@ -28,8 +29,8 @@ pub use gc::{
 };
 pub use hygiene::{PrePushAudit, audit_repo_for_github_push, scan_text_for_hygiene};
 pub use journal::{
-    BackupFileEntry, BackupManifest, JournalStore, UndoOutcome, WalEntry, WalEventKind,
-    stream_copy_atomic_workspace, stream_copy_private_atomic,
+    BackupFileEntry, BackupManifest, BackupState, JournalStore, UndoOutcome, WalEntry,
+    WalEventKind, stream_copy_atomic_workspace, stream_copy_private_atomic,
 };
 pub use merkle::{
     FileDigestEntry, MerkleSnapshot, SnapshotDiff, SnapshotEntryKind, compute_staged_patch_digest,

@@ -15,6 +15,10 @@ pub const MAX_TERMINAL_LINES: usize = 4_000;
 pub const MAX_TERMINAL_LINE_BYTES: usize = 4_096;
 /// Hard total memory ceiling across all scrollback lines (16 MiB).
 pub const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes consumed inside an unterminated CSI sequence before bailing back to Ground.
+const MAX_CSI_SEQ_BYTES: usize = 256;
+/// Maximum bytes consumed inside an unterminated OSC sequence before bailing back to Ground.
+const MAX_OSC_SEQ_BYTES: usize = 4_096;
 
 /// Styled span inside a terminal line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +61,7 @@ pub struct VtTerminalBuffer {
     next_seq: u64,
     mode: ParserMode,
     param_buf: String,
+    seq_bytes_seen: usize,
     // Persistent SGR state across lines
     cur_rgb: Option<[u8; 3]>,
     cur_bold: bool,
@@ -66,6 +71,7 @@ pub struct VtTerminalBuffer {
     active_plain: String,
     active_text: String,
     active_is_stderr: bool,
+    pending_cr: bool,
     utf8_pending: Vec<u8>,
 }
 
@@ -84,6 +90,7 @@ impl VtTerminalBuffer {
             next_seq: 0,
             mode: ParserMode::Ground,
             param_buf: String::with_capacity(32),
+            seq_bytes_seen: 0,
             cur_rgb: None,
             cur_bold: false,
             cur_dim: false,
@@ -91,6 +98,7 @@ impl VtTerminalBuffer {
             active_plain: String::new(),
             active_text: String::new(),
             active_is_stderr: false,
+            pending_cr: false,
             utf8_pending: Vec::with_capacity(4),
         }
     }
@@ -170,13 +178,15 @@ impl VtTerminalBuffer {
                         self.mode = ParserMode::Escape;
                     }
                     b'\n' => {
+                        // Ignore a deferred `\r` immediately preceding `\n` (standard PTY/SSH CRLF).
+                        self.pending_cr = false;
                         self.commit_active_line();
                     }
                     b'\r' => {
-                        // Carriage return overwrites current active line (progress bars/spinners)
-                        self.active_spans.clear();
-                        self.active_plain.clear();
-                        self.active_text.clear();
+                        // Defer clearing the active line until a subsequent visible byte arrives,
+                        // so CRLF (`\r\n`) preserves the line while spinner overwrites (`foo\rbar`)
+                        // still replace the active line cleanly.
+                        self.pending_cr = true;
                     }
                     b'\t' => {
                         for _ in 0..4 {
@@ -194,10 +204,12 @@ impl VtTerminalBuffer {
             ParserMode::Escape => match b {
                 b'[' => {
                     self.param_buf.clear();
+                    self.seq_bytes_seen = 0;
                     self.mode = ParserMode::Csi;
                 }
                 b']' => {
                     self.param_buf.clear();
+                    self.seq_bytes_seen = 0;
                     self.mode = ParserMode::Osc;
                 }
                 _ => {
@@ -205,6 +217,7 @@ impl VtTerminalBuffer {
                 }
             },
             ParserMode::Csi => {
+                self.seq_bytes_seen = self.seq_bytes_seen.saturating_add(1);
                 if (0x40..=0x7E).contains(&b) {
                     if b == b'm' {
                         self.flush_active_span();
@@ -219,27 +232,50 @@ impl VtTerminalBuffer {
                         // CSI 2J clear screen
                         self.lines.clear();
                         self.total_bytes = 0;
+                        self.active_spans.clear();
+                        self.active_plain.clear();
+                        self.active_text.clear();
+                        self.pending_cr = false;
                     }
                     self.param_buf.clear();
+                    self.seq_bytes_seen = 0;
+                    self.mode = ParserMode::Ground;
+                } else if self.seq_bytes_seen >= MAX_CSI_SEQ_BYTES {
+                    // Fail-safe bailout: never wedge permanently on unterminated CSI.
+                    self.param_buf.clear();
+                    self.seq_bytes_seen = 0;
                     self.mode = ParserMode::Ground;
                 } else if self.param_buf.len() < 64 {
                     self.param_buf.push(b as char);
                 }
             }
             ParserMode::Osc => {
+                self.seq_bytes_seen = self.seq_bytes_seen.saturating_add(1);
                 if b == 0x07 {
+                    self.seq_bytes_seen = 0;
                     self.mode = ParserMode::Ground;
                 } else if b == 0x1B {
                     self.mode = ParserMode::OscEsc;
+                } else if self.seq_bytes_seen >= MAX_OSC_SEQ_BYTES {
+                    // Fail-safe bailout: never wedge permanently on unterminated OSC.
+                    self.seq_bytes_seen = 0;
+                    self.mode = ParserMode::Ground;
                 }
             }
             ParserMode::OscEsc => {
+                self.seq_bytes_seen = 0;
                 self.mode = ParserMode::Ground;
             }
         }
     }
 
     fn push_visible_char(&mut self, ch: char) {
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.active_spans.clear();
+            self.active_plain.clear();
+            self.active_text.clear();
+        }
         if self.active_plain.len() + ch.len_utf8() > MAX_TERMINAL_LINE_BYTES {
             return;
         }
@@ -317,13 +353,46 @@ fn apply_sgr(params: &str, rgb: &mut Option<[u8; 3]>, bold: &mut bool, dim: &mut
             39 => *rgb = None,
             30..=37 => *rgb = Some(ansi_16((nums[i] - 30) as u8)),
             90..=97 => *rgb = Some(ansi_16((nums[i] - 90 + 8) as u8)),
-            38 if i + 4 < nums.len() && nums[i + 1] == 2 => {
-                *rgb = Some([
-                    nums[i + 2].min(255) as u8,
-                    nums[i + 3].min(255) as u8,
-                    nums[i + 4].min(255) as u8,
-                ]);
-                i += 4;
+            38 => {
+                if i + 1 < nums.len() {
+                    match nums[i + 1] {
+                        2 => {
+                            if i + 4 < nums.len() {
+                                *rgb = Some([
+                                    nums[i + 2].min(255) as u8,
+                                    nums[i + 3].min(255) as u8,
+                                    nums[i + 4].min(255) as u8,
+                                ]);
+                                i += 4;
+                            } else {
+                                i = nums.len() - 1;
+                            }
+                        }
+                        5 => {
+                            if i + 2 < nums.len() {
+                                let idx = nums[i + 2];
+                                if idx < 16 {
+                                    *rgb = Some(ansi_16(idx as u8));
+                                }
+                                i += 2;
+                            } else {
+                                i = nums.len() - 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            48 | 58 => {
+                // Consume background / underline extended color sub-parameters so they never
+                // bleed into standalone SGR codes (e.g. `2` = dim or `0` = reset).
+                if i + 1 < nums.len() {
+                    match nums[i + 1] {
+                        2 => i = (i + 4).min(nums.len() - 1),
+                        5 => i = (i + 2).min(nums.len() - 1),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }

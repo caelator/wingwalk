@@ -9,6 +9,12 @@ pub const MAX_SESSION_ID_LEN: usize = 128;
 /// Maximum byte length of a validated relative repository path.
 pub const MAX_REL_REPO_PATH_LEN: usize = 1024;
 
+/// Maximum byte length of a validated SSH host/alias (RFC 1035 hostname cap).
+pub const MAX_SSH_HOST_LEN: usize = 253;
+
+/// Maximum byte length of a validated SSH username.
+pub const MAX_SSH_USER_LEN: usize = 64;
+
 /// Validates an HTTP(S) loopback origin (`http://localhost[:port]`, `http://127.0.0.1[:port]`,
 /// `http://[::1][:port]`, or `https://...`), returning the canonical lowercase origin without
 /// trailing slash.
@@ -74,6 +80,121 @@ pub fn validate_loopback_origin(raw: &str) -> Result<String> {
         }
         None => Ok(format!("{scheme}://{host}")),
     }
+}
+
+fn is_valid_dns_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Validates an arbitrary HTTP(S) web origin (`scheme://host[:port]`) for remote site targets,
+/// returning the canonical lowercase origin without trailing slash.
+///
+/// Accepts DNS hostnames (LDH labels `<= 63`, total `<= 253`), dotted IPv4, and bracketed IPv6
+/// hosts with an optional non-zero port. Rejects userinfo (`@`), path/query/fragment, `\`,
+/// whitespace/control bytes, and empty input.
+pub fn validate_web_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin must be non-empty".into(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') || !trimmed.is_ascii() {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin contains whitespace, control, or non-ASCII characters".into(),
+        ));
+    }
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(r) = lower.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin must use http:// or https:// scheme".into(),
+        ));
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin must contain only scheme, host, and optional port".into(),
+        ));
+    }
+
+    let (host, port_opt) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((v6, after_close)) = after_open.split_once(']') else {
+            return Err(ProtocolError::InvalidOrigin(
+                "malformed IPv6 origin host".into(),
+            ));
+        };
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(ProtocolError::InvalidOrigin(format!(
+                "invalid IPv6 origin host `{v6}`"
+            )));
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p) = after_close.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(ProtocolError::InvalidOrigin(
+                "malformed IPv6 origin authority".into(),
+            ));
+        };
+        (format!("[{v6}]"), port)
+    } else {
+        let (h, p) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        let all_numeric = h.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        let valid = if all_numeric {
+            h.parse::<std::net::Ipv4Addr>().is_ok()
+        } else {
+            is_valid_dns_host(h)
+        };
+        if !valid {
+            return Err(ProtocolError::InvalidOrigin(format!(
+                "invalid origin host `{h}`"
+            )));
+        }
+        (h.to_owned(), p)
+    };
+
+    match port_opt {
+        Some(p) => {
+            let port = parse_valid_port(p)?;
+            Ok(format!("{scheme}://{host}:{port}"))
+        }
+        None => Ok(format!("{scheme}://{host}")),
+    }
+}
+
+/// Validates a Chrome extension origin of the exact form `chrome-extension://<32 chars a-p>`.
+pub fn validate_chrome_extension_origin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().strip_suffix('/').unwrap_or(raw.trim());
+    let Some(id) = trimmed.strip_prefix("chrome-extension://") else {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin must use chrome-extension:// scheme".into(),
+        ));
+    };
+    if id.len() != 32 || !id.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
+        return Err(ProtocolError::InvalidOrigin(
+            "chrome extension ID must be exactly 32 chars in [a-p]".into(),
+        ));
+    }
+    Ok(format!("chrome-extension://{id}"))
 }
 
 fn parse_valid_port(raw: &str) -> Result<u16> {
@@ -159,9 +280,9 @@ pub fn validate_session_id(raw: &str) -> Result<CanonicalProblemId> {
             "session ID contains disallowed characters: `{trimmed}`"
         )));
     }
-    if trimmed.contains("..") {
+    if trimmed == "." || trimmed.contains("..") {
         return Err(ProtocolError::InvalidSessionId(
-            "session ID must not contain `..`".into(),
+            "session ID must not be `.` or contain `..`".into(),
         ));
     }
     Ok(CanonicalProblemId::new_unchecked(trimmed.to_owned()))
@@ -176,15 +297,28 @@ pub fn validate_ssh_host(host: &str) -> Result<()> {
             reason: "must be non-empty without surrounding whitespace".into(),
         });
     }
+    if trimmed.len() > MAX_SSH_HOST_LEN {
+        return Err(ProtocolError::InvalidSshParam {
+            field: "ssh.host",
+            reason: format!("exceeds {MAX_SSH_HOST_LEN} bytes"),
+        });
+    }
     if trimmed.starts_with('-') {
         return Err(ProtocolError::InvalidSshParam {
             field: "ssh.host",
             reason: "cannot start with `-` (option injection blocked)".into(),
         });
     }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(ProtocolError::InvalidSshParam {
+            field: "ssh.host",
+            reason: "cannot be `.`, `..`, or contain `..`".into(),
+        });
+    }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+        || !trimmed.bytes().any(|b| b.is_ascii_alphanumeric())
     {
         return Err(ProtocolError::InvalidSshParam {
             field: "ssh.host",
@@ -203,10 +337,22 @@ pub fn validate_ssh_user(user: &str) -> Result<()> {
             reason: "must be non-empty without surrounding whitespace".into(),
         });
     }
+    if trimmed.len() > MAX_SSH_USER_LEN {
+        return Err(ProtocolError::InvalidSshParam {
+            field: "ssh.user",
+            reason: format!("exceeds {MAX_SSH_USER_LEN} bytes"),
+        });
+    }
     if trimmed.starts_with('-') {
         return Err(ProtocolError::InvalidSshParam {
             field: "ssh.user",
             reason: "cannot start with `-` (option injection blocked)".into(),
+        });
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(ProtocolError::InvalidSshParam {
+            field: "ssh.user",
+            reason: "cannot be `.` or `..`".into(),
         });
     }
     if !trimmed
@@ -309,9 +455,73 @@ mod tests {
         assert_eq!(id.as_str(), "web:visual:1700000000_a-1.2");
 
         assert!(validate_session_id("").is_err());
+        assert!(validate_session_id(".").is_err());
         assert!(validate_session_id(" leading").is_err());
         assert!(validate_session_id("bad/slash").is_err());
         assert!(validate_session_id("bad..dots").is_err());
         assert!(validate_session_id(&"a".repeat(MAX_SESSION_ID_LEN + 1)).is_err());
+
+        // Serde deserialization must NEVER bypass validate_session_id.
+        assert!(serde_json::from_str::<CanonicalProblemId>("\"../../etc/passwd\"").is_err());
+        assert!(serde_json::from_str::<CanonicalProblemId>("\".\"").is_err());
+        assert!(serde_json::from_str::<CanonicalProblemId>("\"valid:session-1\"").is_ok());
+    }
+
+    #[test]
+    fn web_origin_and_chrome_extension_origin_validation() {
+        assert_eq!(
+            validate_web_origin("https://Staging.Example.com/").unwrap(),
+            "https://staging.example.com"
+        );
+        assert_eq!(
+            validate_web_origin("http://10.0.0.5:8080").unwrap(),
+            "http://10.0.0.5:8080"
+        );
+        assert_eq!(
+            validate_web_origin("https://[2001:db8::1]:8443").unwrap(),
+            "https://[2001:db8::1]:8443"
+        );
+        assert!(validate_web_origin("").is_err());
+        assert!(validate_web_origin("ftp://example.com").is_err());
+        assert!(validate_web_origin("https://user@example.com").is_err());
+        assert!(validate_web_origin("https://example.com/path").is_err());
+        assert!(validate_web_origin("https://example.com?q=1").is_err());
+        assert!(validate_web_origin("https://example.com#f").is_err());
+        assert!(validate_web_origin("https://example.com:0").is_err());
+        assert!(validate_web_origin("https://-bad.example.com").is_err());
+        assert!(validate_web_origin("https://exa mple.com").is_err());
+        assert!(validate_web_origin("https://999.1.1.1").is_err());
+        assert!(validate_web_origin(&format!("https://{}.com", "a".repeat(64))).is_err());
+
+        let id = "abcdefghijklmnopabcdefghijklmnop";
+        assert_eq!(
+            validate_chrome_extension_origin(&format!("chrome-extension://{id}")).unwrap(),
+            format!("chrome-extension://{id}")
+        );
+        assert!(validate_chrome_extension_origin("chrome-extension://short").is_err());
+        assert!(
+            validate_chrome_extension_origin(&format!("chrome-extension://{id}/popup.html"))
+                .is_err()
+        );
+        assert!(
+            validate_chrome_extension_origin("chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn ssh_host_and_user_enforce_length_and_dot_guards() {
+        assert!(validate_ssh_host("dev-box.local").is_ok());
+        assert!(validate_ssh_host("::1").is_ok());
+        assert!(validate_ssh_host(".").is_err());
+        assert!(validate_ssh_host("..").is_err());
+        assert!(validate_ssh_host("::::").is_err());
+        assert!(validate_ssh_host(&"a".repeat(MAX_SSH_HOST_LEN + 1)).is_err());
+
+        assert!(validate_ssh_user("alice_01").is_ok());
+        assert!(validate_ssh_user(".").is_err());
+        assert!(validate_ssh_user("..").is_err());
+        assert!(validate_ssh_user("-oProxyCommand=id").is_err());
+        assert!(validate_ssh_user(&"u".repeat(MAX_SSH_USER_LEN + 1)).is_err());
     }
 }

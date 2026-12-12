@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-032"
+
+[[rules]]
+id = "WW-SEC-032"
+title = "Preserve authentication scope at client result pickup"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["ts", "tsx", "js", "mjs"]
+pattern = '\.setSessionToken\(\s*\w+\.(?:sessionToken|token)\s*\)'
+skip_tests = true
+summary = "Storing just the bearer prevents strict site validation and loses the selected bridge identity."
+remediation = "Retain the server-issued site and bridge ID together with the session token."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/packages/bridge-client/src/auth-machine.ts"
+code = "await this.hooks.setSessionToken(completed.token);"
+
+[[rules.tests.negative]]
+filename = "web/packages/bridge-client/src/auth-machine.ts"
+code = "await this.hooks.setSessionToken(completed.token, completed.site, completed.bridgeId);"

@@ -9,7 +9,9 @@
 //! - Safe removal of stale `wingwalk-stt-v1` compiled cache binaries (non-symlink regular files only).
 //! - Atomic `0o600` temp-file + `sync_all` + `rename` writes.
 
-use crate::config::CONFIG_SCHEMA_VERSION;
+use crate::config::{
+    CONFIG_SCHEMA_VERSION, MAX_TRUSTED_CONFIG_BYTES, open_file_nofollow, read_bounded,
+};
 use crate::crypto::random_hex;
 use crate::error::{CoreError, Result};
 use std::fs;
@@ -59,17 +61,40 @@ fn atomic_write_private(dest: &Path, bytes: &[u8]) -> Result<()> {
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let write_res = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
     }
-    fs::rename(&tmp, dest)?;
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+fn already_current(table: &toml::Table) -> Result<bool> {
+    match table.get("schema_version") {
+        None | Some(toml::Value::Integer(1)) => Ok(false),
+        Some(toml::Value::Integer(v)) if *v == i64::from(CONFIG_SCHEMA_VERSION) => Ok(true),
+        Some(_) => Err(CoreError::Migration("unsupported schema_version".into())),
+    }
 }
 
 /// Losslessly migrates a v1 `wingwalk.toml` document to v2 TOML.
@@ -86,6 +111,9 @@ pub fn migrate_v1_wingwalk_toml(raw: &str) -> Result<(String, Vec<String>)> {
         ));
     };
 
+    if already_current(table)? {
+        return Ok((raw.to_owned(), Vec::new()));
+    }
     let mut warnings = Vec::new();
     table.insert(
         "schema_version".to_owned(),
@@ -109,7 +137,7 @@ pub fn migrate_v1_wingwalk_toml(raw: &str) -> Result<(String, Vec<String>)> {
         .and_then(toml::Value::as_array)
         .cloned()
     {
-        let existing_urls: std::collections::BTreeSet<String> = table
+        let mut existing_urls: std::collections::BTreeSet<String> = table
             .get("sites")
             .and_then(toml::Value::as_array)
             .into_iter()
@@ -119,6 +147,23 @@ pub fn migrate_v1_wingwalk_toml(raw: &str) -> Result<(String, Vec<String>)> {
                     .and_then(|st| st.get("frame_url"))
                     .and_then(toml::Value::as_str)
                     .map(|u| u.trim().to_ascii_lowercase())
+                    .filter(|u| !u.is_empty())
+            })
+            .collect();
+        let mut existing_streamed_names: std::collections::BTreeSet<String> = table
+            .get("sites")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                s.get("streamed").is_some()
+                    || s.get("kind").and_then(toml::Value::as_str) == Some("streamed")
+            })
+            .filter_map(|s| {
+                s.get("name")
+                    .and_then(toml::Value::as_str)
+                    .map(|n| n.trim().to_ascii_lowercase())
+                    .filter(|n| !n.is_empty())
             })
             .collect();
 
@@ -135,14 +180,23 @@ pub fn migrate_v1_wingwalk_toml(raw: &str) -> Result<(String, Vec<String>)> {
                     .and_then(toml::Value::as_str)
                     .map(|s| s.trim().to_ascii_lowercase())
                     .unwrap_or_default();
-                if !frame_url.is_empty() && existing_urls.contains(&frame_url) {
-                    continue;
-                }
                 let name = st_tbl
                     .get("name")
                     .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("streamed-target-{}", idx + 1));
+                let name_lc = name.to_ascii_lowercase();
+                if (!frame_url.is_empty() && existing_urls.contains(&frame_url))
+                    || (frame_url.is_empty() && existing_streamed_names.contains(&name_lc))
+                {
+                    continue;
+                }
+                if !frame_url.is_empty() {
+                    existing_urls.insert(frame_url);
+                }
+                existing_streamed_names.insert(name_lc);
                 let mut site_tbl = toml::map::Map::new();
                 site_tbl.insert("name".to_owned(), toml::Value::String(name));
                 site_tbl.insert(
@@ -174,6 +228,16 @@ pub fn migrate_v1_keys_toml(raw: &str) -> Result<(String, usize)> {
         ));
     };
 
+    if already_current(table)? {
+        return Ok((raw.to_owned(), 0));
+    }
+    if let Some(keys) = table.get("keys")
+        && !keys
+            .as_array()
+            .is_some_and(|a| a.iter().all(toml::Value::is_table))
+    {
+        return Err(CoreError::Migration("invalid keys table".into()));
+    }
     table.insert(
         "schema_version".to_owned(),
         toml::Value::Integer(i64::from(CONFIG_SCHEMA_VERSION)),
@@ -200,20 +264,24 @@ pub fn migrate_v1_keys_toml(raw: &str) -> Result<(String, usize)> {
     Ok((rendered, tagged))
 }
 
-fn backup_file_if_regular(src: &Path, backup_root: &Path, rel: &Path) -> Result<bool> {
-    let Ok(meta) = fs::symlink_metadata(src) else {
-        return Ok(false);
+fn read_regular_nofollow(src: &Path) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
-        return Ok(false);
+        return Ok(None);
     }
-    let dst = backup_root.join(rel);
-    if let Some(parent) = dst.parent() {
-        ensure_private_dir(parent)?;
+    let file = match open_file_nofollow(src) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
     }
-    let bytes = fs::read(src)?;
-    atomic_write_private(&dst, &bytes)?;
-    Ok(true)
+    Ok(Some(read_bounded(file, MAX_TRUSTED_CONFIG_BYTES, src)?))
 }
 
 fn is_reserved_non_project_toml(name: &str) -> bool {
@@ -226,17 +294,36 @@ fn is_reserved_non_project_toml(name: &str) -> bool {
 
 /// Migrates a `~/.config/wingwalk` directory from v1 to v2 with an atomic pre-migration backup.
 ///
-/// Idempotent: if `.schema-version` already records `2` (or higher), returns immediately without
+/// Idempotent: if `.schema-version` already records `2`, returns immediately without
 /// creating duplicate backups or rewriting files.
 pub fn migrate_v1_config_dir(config_dir: &Path) -> Result<MigrationReport> {
-    if !config_dir.exists() {
-        return Ok(MigrationReport {
-            schema_from: CONFIG_SCHEMA_VERSION,
-            schema_to: CONFIG_SCHEMA_VERSION,
-            ..Default::default()
-        });
+    migrate_config_dir(config_dir, false)
+}
+
+/// Validates the same complete set of inputs as migration, without creating any files.
+pub fn preview_v1_config_dir(config_dir: &Path) -> Result<MigrationReport> {
+    migrate_config_dir(config_dir, true)
+}
+
+fn migrate_config_dir(config_dir: &Path, preview: bool) -> Result<MigrationReport> {
+    let dir_meta = match fs::symlink_metadata(config_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MigrationReport {
+                schema_from: CONFIG_SCHEMA_VERSION,
+                schema_to: CONFIG_SCHEMA_VERSION,
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(CoreError::Migration(format!(
+            "refusing to migrate symlinked config directory: {}",
+            config_dir.display()
+        )));
     }
-    if !config_dir.is_dir() {
+    if !dir_meta.is_dir() {
         return Err(CoreError::Migration(format!(
             "config path is not a directory: {}",
             config_dir.display()
@@ -244,117 +331,153 @@ pub fn migrate_v1_config_dir(config_dir: &Path) -> Result<MigrationReport> {
     }
 
     let version_marker = config_dir.join(".schema-version");
-    if let Ok(raw_ver) = fs::read_to_string(&version_marker)
-        && let Ok(ver) = raw_ver.trim().parse::<u32>()
-        && ver >= CONFIG_SCHEMA_VERSION
-    {
-        return Ok(MigrationReport {
-            schema_from: ver,
-            schema_to: CONFIG_SCHEMA_VERSION,
-            ..Default::default()
-        });
+    let marker = read_regular_nofollow(&version_marker)?;
+    if marker.is_none() && fs::symlink_metadata(&version_marker).is_ok() {
+        return Err(CoreError::Migration(
+            "invalid .schema-version marker".into(),
+        ));
     }
-
-    let backup_dir = config_dir.join(format!(".migration-backup-v1-{}", random_hex(6)));
-    ensure_private_dir(&backup_dir)?;
-
+    let from = match marker.as_deref() {
+        None => 1,
+        Some(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|v| (1..=CONFIG_SCHEMA_VERSION).contains(v))
+            .ok_or_else(|| CoreError::Migration("unsupported .schema-version".into()))?,
+    };
     let mut report = MigrationReport {
-        schema_from: 1,
+        schema_from: from,
         schema_to: CONFIG_SCHEMA_VERSION,
-        backup_dir: Some(backup_dir.clone()),
         ..Default::default()
     };
-
-    // 1. Preserve `allowed_signers` untouched (back up copy only).
-    let allowed_signers = config_dir.join("allowed_signers");
-    let _ = backup_file_if_regular(&allowed_signers, &backup_dir, Path::new("allowed_signers"))?;
-
-    // 2. Migrate `keys.toml` losslessly, tagging legacy keys.
-    let keys_path = config_dir.join("keys.toml");
-    if backup_file_if_regular(&keys_path, &backup_dir, Path::new("keys.toml"))? {
-        let raw = fs::read_to_string(&keys_path)?;
-        let (migrated, tagged) = migrate_v1_keys_toml(&raw)?;
-        atomic_write_private(&keys_path, migrated.as_bytes())?;
-        report.tagged_legacy_keys = tagged;
-        report.migrated_files.push(keys_path);
+    if from == CONFIG_SCHEMA_VERSION {
+        return Ok(report);
     }
 
-    // 3. Migrate top-level non-reserved `*.toml` configs (legacy profiles + `wingwalk.toml`).
-    let mut toml_targets: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(config_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".toml") {
-                continue;
+    let mut targets = vec![PathBuf::from("allowed_signers"), PathBuf::from("keys.toml")];
+    for sub in ["", "projects"] {
+        let dir = config_dir.join(sub);
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                return Err(CoreError::Migration(format!(
+                    "invalid migration directory {}",
+                    dir.display()
+                )));
             }
-            if is_reserved_non_project_toml(name) {
-                continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| CoreError::Migration("invalid profile filename".into()))?;
+            if !name.starts_with('.')
+                && name.to_ascii_lowercase().ends_with(".toml")
+                && !(sub.is_empty() && is_reserved_non_project_toml(name))
+            {
+                targets.push(Path::new(sub).join(name));
             }
-            let rel = PathBuf::from(name);
-            toml_targets.push((p, rel));
         }
     }
-
-    // 4. Migrate `projects/*.toml`.
-    let projects_dir = config_dir.join("projects");
-    if projects_dir.is_dir()
-        && let Ok(entries) = fs::read_dir(&projects_dir)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".toml") {
-                continue;
+    targets.sort();
+    let mut inputs = Vec::new();
+    for rel in targets {
+        let path = config_dir.join(&rel);
+        let Some(bytes) = read_regular_nofollow(&path)? else {
+            if fs::symlink_metadata(&path).is_ok()
+                || (rel != Path::new("allowed_signers") && rel != Path::new("keys.toml"))
+            {
+                return Err(CoreError::Migration(format!(
+                    "invalid migration input {}",
+                    path.display()
+                )));
             }
-            let rel = PathBuf::from("projects").join(name);
-            toml_targets.push((p, rel));
-        }
+            continue;
+        };
+        let replacement = if rel == Path::new("allowed_signers") {
+            None
+        } else {
+            let raw = std::str::from_utf8(&bytes)
+                .map_err(|_| CoreError::Migration(format!("invalid UTF-8 in {}", rel.display())))?;
+            let rendered = if rel == Path::new("keys.toml") {
+                let (text, count) = migrate_v1_keys_toml(raw)?;
+                report.tagged_legacy_keys = count;
+                text
+            } else {
+                let (text, warnings) = migrate_v1_wingwalk_toml(raw)
+                    .map_err(|e| CoreError::Migration(format!("{}: {e}", rel.display())))?;
+                crate::config::WingwalkConfig::from_toml_str(&text)
+                    .map_err(|e| CoreError::Migration(format!("{}: {e}", rel.display())))?;
+                report.warnings.extend(warnings);
+                text
+            };
+            if rendered == raw {
+                None
+            } else {
+                report.migrated_files.push(path);
+                Some(rendered)
+            }
+        };
+        inputs.push((rel, bytes, replacement));
     }
-    toml_targets.sort();
 
-    for (path, rel) in toml_targets {
-        if !backup_file_if_regular(&path, &backup_dir, &rel)? {
+    for sub in ["", "cache"] {
+        let parent = config_dir.join(sub);
+        if !fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        let raw = fs::read_to_string(&path)?;
-        match migrate_v1_wingwalk_toml(&raw) {
-            Ok((migrated, mut warns)) => {
-                atomic_write_private(&path, migrated.as_bytes())?;
-                report.migrated_files.push(path);
-                report.warnings.append(&mut warns);
-            }
-            Err(e) => {
-                report.warnings.push(format!(
-                    "skipped invalid TOML `{}` (preserved unmodified): {e}",
-                    rel.display()
-                ));
-            }
+        let stale = parent.join("wingwalk-stt-v1");
+        if fs::symlink_metadata(&stale).is_ok_and(|m| m.is_file()) {
+            report.removed_stale_artifacts.push(stale);
         }
     }
-
-    // 5. Remove stale `wingwalk-stt-v1` JIT cache binaries (regular non-symlink files only).
-    for stale_rel in ["wingwalk-stt-v1", "cache/wingwalk-stt-v1"] {
-        let stale_path = config_dir.join(stale_rel);
-        if let Ok(meta) = fs::symlink_metadata(&stale_path)
-            && !meta.file_type().is_symlink()
-            && meta.is_file()
-            && fs::remove_file(&stale_path).is_ok()
+    if preview {
+        return Ok(report);
+    }
+    let backup = config_dir.join(format!(".migration-backup-v1-{}", random_hex(8)));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&backup)?;
+    for (rel, bytes, _) in &inputs {
+        atomic_write_private(&backup.join(rel), bytes)?;
+    }
+    if let Some(bytes) = marker {
+        atomic_write_private(&backup.join(".schema-version"), &bytes)?;
+    }
+    #[cfg(unix)]
+    fs::File::open(config_dir)?.sync_all()?;
+    report.backup_dir = Some(backup);
+    for (rel, original, replacement) in inputs {
+        let path = config_dir.join(rel);
+        if !fs::symlink_metadata(path.parent().unwrap())?.is_dir()
+            || read_regular_nofollow(&path)?.as_deref() != Some(original.as_slice())
         {
-            report.removed_stale_artifacts.push(stale_path);
+            return Err(CoreError::Migration(format!(
+                "migration input changed: {}",
+                path.display()
+            )));
+        }
+        if let Some(new) = replacement {
+            atomic_write_private(&path, new.as_bytes())?;
         }
     }
-
-    // 6. Stamp `.schema-version` atomically.
+    for path in &report.removed_stale_artifacts {
+        if !fs::symlink_metadata(path.parent().unwrap())?.is_dir()
+            || !fs::symlink_metadata(path)?.is_file()
+        {
+            return Err(CoreError::Migration("stale cache changed".into()));
+        }
+        fs::remove_file(path)?;
+    }
     atomic_write_private(
         &version_marker,
         format!("{CONFIG_SCHEMA_VERSION}\n").as_bytes(),
     )?;
-
     Ok(report)
 }
 
@@ -407,6 +530,33 @@ max_fps = 15
                 .map(|s| s.frame_url.as_str()),
             Some("http://127.0.0.1:18765/frame")
         );
+    }
+
+    #[test]
+    fn invalid_profile_prevents_partial_migration_and_retry_matches_preview() {
+        let dir = temp_dir("invalid");
+        let keys = dir.join("keys.toml");
+        let profile = dir.join("profile.toml");
+        fs::write(&keys, "[[keys]]\nid = 'old'").unwrap();
+        for invalid in [
+            "schema_version=99",
+            "schema_version=0",
+            "[broken",
+            "schema_version='2'",
+        ] {
+            fs::write(&profile, invalid).unwrap();
+            assert!(preview_v1_config_dir(&dir).is_err());
+            assert!(migrate_v1_config_dir(&dir).is_err());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+            assert_eq!(fs::read_to_string(&keys).unwrap(), "[[keys]]\nid = 'old'");
+        }
+        fs::write(&profile, "schema_version=1").unwrap();
+        let preview = preview_v1_config_dir(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let mut actual = migrate_v1_config_dir(&dir).unwrap();
+        assert!(actual.backup_dir.take().is_some());
+        assert_eq!(preview, actual);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -485,5 +635,39 @@ enrolled_at_utc = "2026-01-01T00:00:00Z"
         assert!(report2.migrated_files.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_v1_wingwalk_toml_deduplicates_empty_frame_url_entries() {
+        let v1 = "[[streamed_targets]]\nname = \"kiosk\"\nframe_url = \"\"\n";
+        let (once, w1) = migrate_v1_wingwalk_toml(v1).unwrap();
+        assert_eq!(w1.len(), 1);
+        let (twice, w2) = migrate_v1_wingwalk_toml(&once).unwrap();
+        assert!(
+            w2.is_empty(),
+            "second run must not duplicate empty frame_url"
+        );
+        let doc: toml::Value = toml::from_str(&twice).unwrap();
+        assert_eq!(doc["sites"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_v1_config_dir_refuses_symlinked_root_and_marker() {
+        use std::os::unix::fs::symlink;
+
+        let base = temp_dir("symlink");
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        assert!(migrate_v1_config_dir(&link).is_err());
+
+        let marker_target = base.join("ver");
+        fs::write(&marker_target, "2\n").unwrap();
+        symlink(&marker_target, real.join(".schema-version")).unwrap();
+        assert!(migrate_v1_config_dir(&real).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

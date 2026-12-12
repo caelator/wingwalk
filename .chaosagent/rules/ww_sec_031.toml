@@ -1,0 +1,29 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-031"
+
+[[rules]]
+id = "WW-SEC-031"
+title = "Require an S256 result commitment for bridge challenges"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = 'result_challenge_sha256_hex\s*:\s*(?:None|pkce_hex)\s*[,}]'
+require_file_matches = 'BridgeRuntime|BridgeServer'
+skip_tests = true
+summary = "An optional commitment allows result pickup without verifying the initiating client."
+remediation = "Require and validate the S256 digest before issuing a challenge, then store Some(digest)."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "impl BridgeServer { fn start() { let req = ChallengeIssueRequest { result_challenge_sha256_hex: None, }; } }"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "fn gate(rt: &BridgeRuntime) { let req=ChallengeIssueRequest { result_challenge_sha256_hex: pkce_hex, }; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "fn gate(rt: &BridgeRuntime) { let req=ChallengeIssueRequest { result_challenge_sha256_hex: Some(required_result_commitment(body)?), }; }"

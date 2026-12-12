@@ -9,16 +9,26 @@ use std::path::PathBuf;
 use std::time::Duration;
 use wingwalk_protocol::{validate_ssh_host, validate_ssh_user};
 
-/// POSIX single-quote wrapper immune to shell metacharacter expansion across `sh`/`bash`/`zsh`/`fish`.
+/// Maximum expanded Unix domain socket `sun_path` length on macOS (`104` bytes including NUL).
+const MAX_SSH_CONTROL_PATH_BYTES: usize = 103;
+/// OpenSSH `%C` token expands to a 40-character SHA-1 hex digest.
+const SSH_CONTROL_HASH_EXPANDED_LEN: usize = 40;
+
+/// Single-quote wrapper immune to shell metacharacter expansion across POSIX shells
+/// (`sh`/`bash`/`zsh`/`dash`/`ksh`) AND `fish`!
+///
+/// Escapes both `'` (`'\''`) and `\` (`'\\'`) outside single quotes so neither POSIX shells
+/// (where `\` is literal inside `'...'`) nor `fish` (where `\'` escapes inside `'...'`) can
+/// break out of quoting. (Not intended for `csh`/`tcsh`.)
 #[must_use]
 pub fn shell_single_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 4);
     out.push('\'');
     for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
+        match ch {
+            '\'' => out.push_str("'\\''"),
+            '\\' => out.push_str("'\\\\'"),
+            other => out.push(other),
         }
     }
     out.push('\'');
@@ -115,19 +125,24 @@ pub enum HostKeyPolicy {
 }
 
 impl HostKeyPolicy {
-    /// Validates an observed host-key fingerprint against the policy.
+    /// Validates an observed host-key fingerprint against the policy, enforcing strict
+    /// `(host, port, sha256_fingerprint)` binding on pinned policies.
     /// Returns `Ok(HostKeyPin)` for recording on first-use or confirming an existing pin.
     pub fn verify_or_record(&self, host: &str, port: u16, observed_fp: &str) -> Result<HostKeyPin> {
         let observed_pin = HostKeyPin::new(host, port, observed_fp)?;
         match self {
             Self::StrictKnownHosts => Ok(observed_pin),
-            Self::Pinned { pin } => {
-                pin.verify_observed(observed_fp)?;
-                Ok(pin.clone())
-            }
-            Self::TofuPinned {
+            Self::Pinned { pin }
+            | Self::TofuPinned {
                 expected: Some(pin),
             } => {
+                if !pin.host.eq_ignore_ascii_case(host) || pin.port != port {
+                    return Err(TransportError::HostKeyPinMismatch {
+                        host: format!("{host}:{port}"),
+                        expected: format!("{}:{} {}", pin.host, pin.port, pin.sha256_fingerprint),
+                        observed: format!("{host}:{port} {}", observed_pin.sha256_fingerprint),
+                    });
+                }
                 pin.verify_observed(observed_fp)?;
                 Ok(pin.clone())
             }
@@ -155,17 +170,34 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
-    /// Returns the bounded backoff duration for 1-based `attempt`, or `None` once exhausted.
+    /// Returns the bounded jittered exponential backoff duration for 1-based `attempt`, or
+    /// `None` once exhausted. Adds CSPRNG jitter in `[-25%, 0%]` of the capped exponential delay
+    /// to prevent thundering-herd reconnect storms.
     #[must_use]
     pub fn backoff_for_attempt(&self, attempt: u32) -> Option<Duration> {
         if attempt == 0 || attempt > self.max_attempts {
             return None;
         }
         let shift = (attempt - 1).min(10);
-        let ms = self
+        let base_ms = self
             .initial_backoff_ms
             .saturating_mul(1u64 << shift)
             .min(self.max_backoff_ms);
+        let jitter_span = base_ms / 4;
+        let jitter_ms = if jitter_span > 0 {
+            let rand_u16 =
+                u16::from_str_radix(&wingwalk_core::crypto::random_hex(2), 16).unwrap_or(0);
+            (u64::from(rand_u16) * (jitter_span + 1)) >> 16
+        } else {
+            0
+        };
+        let ms = if self.max_backoff_ms == 0 {
+            0
+        } else {
+            base_ms
+                .saturating_sub(jitter_ms)
+                .clamp(1, self.max_backoff_ms)
+        };
         Some(Duration::from_millis(ms))
     }
 }
@@ -204,14 +236,24 @@ impl SshMuxTransport {
         }
         if let Some(ref key) = cfg.identity_file {
             let s = key.to_string_lossy();
-            if s.trim().is_empty() || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+            {
                 return Err(TransportError::SshPolicy(
                     "invalid identity_file path".into(),
                 ));
             }
         }
         let ctrl_s = cfg.control_dir.to_string_lossy();
-        if ctrl_s.trim().is_empty() || ctrl_s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        let ctrl_trim = ctrl_s.trim();
+        if ctrl_trim.is_empty()
+            || ctrl_trim.starts_with('-')
+            || ctrl_s
+                .bytes()
+                .any(|b| b == 0 || b == b'\n' || b == b'\r' || b == b'%')
+        {
             return Err(TransportError::SshPolicy("invalid control_dir path".into()));
         }
         Ok(Self { cfg })
@@ -222,9 +264,21 @@ impl SshMuxTransport {
         &self.cfg
     }
 
-    /// Builds hardened base `ssh` arguments with `ControlMaster=auto` and `StrictHostKeyChecking=yes`.
+    /// Builds hardened base `ssh` arguments with `ControlMaster=auto`, `StrictHostKeyChecking=yes`,
+    /// `IdentitiesOnly=yes`, `ForwardAgent=no`, `ClearAllForwardings=yes`, macOS `sun_path` length
+    /// enforcement, and `--` before the destination host.
     pub fn build_base_args(&self) -> Result<Vec<String>> {
         let control_path = self.cfg.control_dir.join("ww-ssh-%C");
+        let ctrl_str = control_path.to_string_lossy();
+        let expanded_len = ctrl_str
+            .len()
+            .saturating_sub(2)
+            .saturating_add(SSH_CONTROL_HASH_EXPANDED_LEN);
+        if expanded_len > MAX_SSH_CONTROL_PATH_BYTES {
+            return Err(TransportError::SshPolicy(format!(
+                "ControlPath `{ctrl_str}` expands to {expanded_len} bytes, exceeding {MAX_SSH_CONTROL_PATH_BYTES}-byte Unix sun_path limit"
+            )));
+        }
         let persist = format!(
             "ControlPersist={}s",
             self.cfg.control_persist_secs.clamp(5, 300)
@@ -242,11 +296,17 @@ impl SshMuxTransport {
             "-o".to_owned(),
             "StrictHostKeyChecking=yes".to_owned(),
             "-o".to_owned(),
+            "IdentitiesOnly=yes".to_owned(),
+            "-o".to_owned(),
+            "ForwardAgent=no".to_owned(),
+            "-o".to_owned(),
+            "ClearAllForwardings=yes".to_owned(),
+            "-o".to_owned(),
             "ControlMaster=auto".to_owned(),
             "-o".to_owned(),
             persist,
             "-o".to_owned(),
-            format!("ControlPath={}", control_path.to_string_lossy()),
+            format!("ControlPath={ctrl_str}"),
         ];
 
         if let Some(port) = self.cfg.port {
@@ -261,6 +321,7 @@ impl SshMuxTransport {
             Some(ref user) => format!("{user}@{}", self.cfg.host),
             None => self.cfg.host.clone(),
         };
+        args.push("--".to_owned());
         args.push(dest);
         Ok(args)
     }
@@ -290,14 +351,18 @@ impl SshMuxTransport {
     }
 
     /// Builds `ssh` args to safely paste arbitrary text into a remote `tmux` pane via stdin
-    /// (`tmux load-buffer - && tmux paste-buffer -p -d -t <quoted_target>`).
+    /// using an isolated named paste buffer (`tmux load-buffer -b <buf> - && tmux paste-buffer -p -d -t <target> -b <buf>`).
     ///
     /// User text is written exclusively to the child's `stdin` pipe and NEVER appears in `argv`
     /// or remote shell strings (eliminating `tmux send-keys` command injection permanently).
     pub fn build_tmux_stdin_paste_args(&self, pane_target: &str) -> Result<Vec<String>> {
         validate_tmux_target(pane_target)?;
         let target_q = shell_single_quote(pane_target);
-        let script = format!("tmux load-buffer - && tmux paste-buffer -p -d -t {target_q}");
+        let buf_name = format!("ww-{}", wingwalk_core::crypto::random_hex(6));
+        let buf_q = shell_single_quote(&buf_name);
+        let script = format!(
+            "tmux load-buffer -b {buf_q} - && tmux paste-buffer -p -d -t {target_q} -b {buf_q}"
+        );
         self.build_exec_args(&["sh", "-c", &script])
     }
 
@@ -316,8 +381,12 @@ impl SshMuxTransport {
     pub fn build_control_exit_args(&self) -> Result<Vec<String>> {
         let mut args = self.build_base_args()?;
         let dest = args.pop().unwrap_or_default();
+        if args.last().is_some_and(|a| a == "--") {
+            args.pop();
+        }
         args.push("-O".to_owned());
         args.push("exit".to_owned());
+        args.push("--".to_owned());
         args.push(dest);
         Ok(args)
     }

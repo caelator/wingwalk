@@ -32,7 +32,8 @@ pub use canonicalizer::{
 pub use error::{Result, WatchError};
 pub use graph::{
     CausalEdgeKind, CausalNode, DEFAULT_DWELL_RADIUS_PX, DEFAULT_MAX_EVENTS, DwellSpan,
-    GraphMetrics, NodeMeta, W3C_RECENT_INPUT_WINDOW_MS, WatchCausalGraph,
+    GraphMetrics, MAX_DWELL_SPANS, MIN_RECORDED_DWELL_MS, NodeMeta, W3C_RECENT_INPUT_WINDOW_MS,
+    WatchCausalGraph, redact_sensitive_telemetry,
 };
 pub use keyframes::{KeyframeBudget, KeyframeReason, SelectedKeyframe, select_salient_keyframes};
 
@@ -903,5 +904,98 @@ mod tests {
             ),
             "/v1/users/:id/orders/:id"
         );
+        // UTF-8 multibyte word-boundary scan must NEVER panic on char boundaries.
+        assert!(!has_word_boundary_token("aé", "é"));
+        assert!(has_word_boundary_token("café é test", "é"));
+        assert!(!has_word_boundary_token("a日本語b", "日本語"));
+        assert!(has_word_boundary_token("foo 日本語 bar", "日本語"));
+    }
+
+    #[test]
+    fn dwell_spans_are_bounded_heartbeat_does_not_suppress_rage_click_and_digest_redacts_secrets() {
+        let (_, mut g) = make_graph();
+
+        // 1. Sub-200ms micro-dwells are ignored; sustained dwells are bounded at MAX_DWELL_SPANS.
+        for i in 0..3_000_u64 {
+            let x = if i % 2 == 0 { 10.0 } else { 300.0 };
+            g.record_pointer_move(i * 250, x, 50.0, None);
+        }
+        g.finalize_at(800_000);
+        assert!(g.dwell_spans().len() <= MAX_DWELL_SPANS);
+
+        // 2. Heartbeat StateDiff (`telemetry.timestamp`) must NEVER suppress RageClick.
+        let (_, mut g_rage) = make_graph();
+        for step in 0..3_u64 {
+            let t = 1_000 + step * 150;
+            g_rage.record_at(
+                t,
+                WatchEventKind::PointerClick {
+                    x: 120.0,
+                    y: 90.0,
+                    button: "left".into(),
+                    target: Some("#dead-submit".into()),
+                },
+            );
+            g_rage.record_at(
+                t + 20,
+                WatchEventKind::StateDiff {
+                    path: "telemetry.timestamp".into(),
+                    before: json!(step),
+                    after: json!(step + 1),
+                },
+            );
+        }
+        g_rage.finalize_at(2_000);
+        let rage_anoms = detect_causal_anomalies(&g_rage);
+        assert!(
+            rage_anoms
+                .iter()
+                .any(|a| a.kind == CausalAnomalyKind::RageClick),
+            "heartbeat StateDiff must not suppress RageClick"
+        );
+
+        // 3. Salient digest must redact query tokens, Bearer headers, and API keys.
+        let (_, mut g_sec) = make_graph();
+        g_sec.record_at(
+            100,
+            WatchEventKind::NetworkRequest {
+                method: "GET".into(),
+                url: "https://api.example.com/v1/me?token=supersecret99&page=2&api_key=abc12345"
+                    .into(),
+                status: Some(500),
+                duration_ms: Some(120),
+            },
+        );
+        let fake_sk = concat!("sk-pr", "oj-1234567890abcdef");
+        g_sec.record_at(
+            120,
+            WatchEventKind::ConsoleLog {
+                level: "error".into(),
+                message: format!(
+                    "Auth failed: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig key={fake_sk}"
+                ),
+            },
+        );
+        g_sec.finalize_at(500);
+        let sec_anoms = detect_causal_anomalies(&g_sec);
+        let digest = g_sec.render_salient_digest(&sec_anoms, 4_000);
+        assert!(
+            !digest.contains("supersecret99"),
+            "query token leaked: {digest}"
+        );
+        assert!(
+            !digest.contains("abc12345"),
+            "query api_key leaked: {digest}"
+        );
+        assert!(
+            !digest.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "bearer leaked: {digest}"
+        );
+        assert!(!digest.contains(fake_sk), "sk- key leaked: {digest}");
+        assert!(
+            digest.contains("page=2"),
+            "benign query param preserved: {digest}"
+        );
+        assert!(digest.contains("[REDACTED]"));
     }
 }

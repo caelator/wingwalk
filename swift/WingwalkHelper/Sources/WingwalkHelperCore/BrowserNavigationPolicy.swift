@@ -35,6 +35,27 @@ public struct BrowserNavigationPolicy: Sendable, Equatable {
         self.allowPrivateNetwork = allowPrivateNetwork
     }
 
+    /// Returns `true` when `url`'s host resolves syntactically to a loopback literal or `localhost`.
+    public func isLoopbackURL(_ url: URL) -> Bool {
+        guard let rawHost = url.host?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHost.isEmpty else {
+            return false
+        }
+        let host = normalizeHost(rawHost)
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return true
+        }
+        if let v4 = parseIPv4(host) {
+            return ((v4 >> 24) & 0xFF) == 127
+        }
+        if let v6 = parseIPv6(host) {
+            if v6[0..<15].allSatisfy({ $0 == 0 }) && v6[15] == 1 { return true }
+            if v6[0..<10].allSatisfy({ $0 == 0 }) && v6[10] == 0xFF && v6[11] == 0xFF {
+                return v6[12] == 127
+            }
+        }
+        return false
+    }
+
     /// Evaluates a URL string before constructing a request.
     public func evaluate(urlString: String, isMainFrame: Bool = true) -> NavigationDecision {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -176,9 +197,45 @@ public struct BrowserNavigationPolicy: Sendable, Equatable {
         if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
             return checkLoopbackPort(url: url, host: host)
         }
+        // Deprecated IPv4-compatible IPv6 ::a.b.c.d — ALWAYS blocked
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) {
+            return .block(reason: "IPv4-compatible IPv6 '\(host)' is blocked")
+        }
+        // IPv4-translated IPv6 ::ffff:0:a.b.c.d (RFC 2765) — ALWAYS blocked
+        if bytes[0..<8].allSatisfy({ $0 == 0 })
+            && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0 && bytes[11] == 0
+        {
+            return .block(reason: "IPv4-translated IPv6 '\(host)' is blocked")
+        }
+        // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215) — ALWAYS blocked
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && (bytes[4..<12].allSatisfy({ $0 == 0 }) || (bytes[4] == 0x00 && bytes[5] == 0x01))
+        {
+            return .block(reason: "NAT64 IPv6 '\(host)' is blocked")
+        }
+        // 6to4 transition prefix 2002::/16 (RFC 3056) — ALWAYS blocked
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            return .block(reason: "6to4 IPv6 '\(host)' is blocked")
+        }
+        // Teredo tunneling prefix 2001:0000::/32 (RFC 4380) — ALWAYS blocked
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
+            return .block(reason: "Teredo IPv6 '\(host)' is blocked")
+        }
+        // AWS IPv6 IMDS fd00:ec2::254 — ALWAYS blocked even when allowPrivateNetwork == true
+        let awsImdsV6: [UInt8] = [
+            0xFD, 0x00, 0x0E, 0xC2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54,
+        ]
+        if bytes == awsImdsV6 {
+            return .block(reason: "AWS IPv6 metadata host '\(host)' is blocked")
+        }
         // fe80::/10 (link-local) — ALWAYS blocked
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
             return .block(reason: "link-local IPv6 '\(host)' is blocked")
+        }
+        // fec0::/10 (deprecated site-local, RFC 3879) — ALWAYS blocked
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 {
+            return .block(reason: "deprecated site-local IPv6 '\(host)' is blocked")
         }
         // ff00::/8 (multicast)
         if bytes[0] == 0xFF {

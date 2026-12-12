@@ -48,9 +48,47 @@ mod tests {
         let args = tr.build_base_args().unwrap();
         assert!(args.iter().any(|a| a == "StrictHostKeyChecking=yes"));
         assert!(!args.iter().any(|a| a.contains("accept-new")));
+        assert!(args.iter().any(|a| a == "IdentitiesOnly=yes"));
+        assert!(args.iter().any(|a| a == "ForwardAgent=no"));
+        assert!(args.iter().any(|a| a == "ClearAllForwardings=yes"));
         assert!(args.iter().any(|a| a == "ControlMaster=auto"));
         assert!(args.iter().any(|a| a == "ControlPersist=60s"));
         assert!(args.iter().any(|a| a.starts_with("ControlPath=")));
+        assert_eq!(args[args.len() - 2], "--");
+
+        // Control exit keeps `--` separator before destination
+        let exit_args = tr.build_control_exit_args().unwrap();
+        assert!(exit_args.windows(2).any(|w| w == ["-O", "exit"]));
+        assert_eq!(exit_args[exit_args.len() - 2], "--");
+
+        // Overlong control_dir exceeding macOS 104B sun_path limit is rejected
+        let long_tr = SshMuxTransport::new(SshMuxConfig {
+            host: "192.0.2.10".into(),
+            user: None,
+            port: None,
+            identity_file: None,
+            control_dir: PathBuf::from(format!("/tmp/{}", "a".repeat(80))),
+            control_persist_secs: 60,
+            host_key_policy: HostKeyPolicy::StrictKnownHosts,
+            reconnect: ReconnectPolicy::default(),
+        })
+        .unwrap();
+        assert!(long_tr.build_base_args().is_err());
+
+        // Leading `-` identity_file and `%` in control_dir rejected
+        assert!(
+            SshMuxTransport::new(SshMuxConfig {
+                host: "192.0.2.10".into(),
+                user: None,
+                port: None,
+                identity_file: Some(PathBuf::from("-oProxyCommand=evil")),
+                control_dir: PathBuf::from("/tmp/ww-ssh"),
+                control_persist_secs: 60,
+                host_key_policy: HostKeyPolicy::StrictKnownHosts,
+                reconnect: ReconnectPolicy::default(),
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -71,10 +109,16 @@ mod tests {
         assert!(tr.build_tmux_stdin_paste_args("-t;id").is_err());
         assert!(tr.build_tmux_stdin_paste_args("sess:0.0;id").is_err());
 
-        // Safe stdin paste never embeds user input in argv
+        // Backslash + quote payload is safe in BOTH POSIX sh and fish (no unescaped `\'` inside quotes)
+        let fish_attack = "foo\\';id;#";
+        let quoted_fish = shell_single_quote(fish_attack);
+        assert!(quoted_fish.starts_with('\'') && quoted_fish.ends_with('\''));
+        assert_eq!(quoted_fish, r#"'foo'\\''\'';id;#'"#);
+
+        // Safe stdin paste never embeds user input in argv and uses an isolated named buffer
         let paste_args = tr.build_tmux_stdin_paste_args("dev:0.1").unwrap();
         let paste_cmd = paste_args.last().unwrap();
-        assert!(paste_cmd.contains("load-buffer -"));
+        assert!(paste_cmd.contains("load-buffer -b "));
         assert!(paste_cmd.contains("paste-buffer -p -d -t"));
         assert!(!paste_cmd.contains("send-keys"));
     }
@@ -105,12 +149,74 @@ mod tests {
                 .is_ok()
         );
 
-        // Pinned policy rejects mismatch
+        // Pinned policy rejects mismatch on fingerprint, host, OR port!
         let pinned = HostKeyPolicy::Pinned { pin: recorded };
         assert!(matches!(
             pinned.verify_or_record("192.0.2.10", 22, evil_fp),
             Err(TransportError::HostKeyPinMismatch { .. })
         ));
+        assert!(matches!(
+            pinned.verify_or_record("192.0.2.99", 22, good_fp),
+            Err(TransportError::HostKeyPinMismatch { .. })
+        ));
+        assert!(matches!(
+            pinned.verify_or_record("192.0.2.10", 2222, good_fp),
+            Err(TransportError::HostKeyPinMismatch { .. })
+        ));
+        assert!(matches!(
+            tofu_pinned.verify_or_record("192.0.2.99", 22, good_fp),
+            Err(TransportError::HostKeyPinMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn vt_terminal_preserves_crlf_lines_handles_cr_overwrite_and_extended_sgr() {
+        let mut vt = VtTerminalBuffer::new();
+        // Standard PTY/SSH CRLF (`\r\n`) MUST preserve the line instead of wiping it!
+        vt.push_bytes(b"hello world\r\nsecond line\r\n", false);
+        assert_eq!(vt.finalized_line_count(), 2);
+        assert_eq!(vt.tail_plain(2), "hello world\nsecond line");
+
+        // Inline progress overwrite (`10%\r100%\r\n`) still replaces active line cleanly.
+        vt.push_bytes(b"loading 10%\rloading 100%\r\n", false);
+        assert_eq!(vt.tail_plain(1), "loading 100%");
+
+        // 256-color and background RGB SGR must consume sub-parameters cleanly without corrupting text.
+        vt.push_bytes(b"\x1b[38;5;196;48;2;1;2;30mclean\x1b[0m\r\n", false);
+        assert_eq!(vt.tail_plain(1), "clean");
+
+        // Unterminated OSC/CSI sequences bail out cleanly and never wedge the terminal.
+        let mut osc_flood = vec![0x1b, b']'];
+        osc_flood.extend(std::iter::repeat_n(b'A', 5_000));
+        osc_flood.extend_from_slice(b"recovered\r\n");
+        vt.push_bytes(&osc_flood, false);
+        assert!(vt.tail_plain(1).contains("recovered"));
+    }
+
+    #[test]
+    fn device_http_url_blocks_ssrf_metadata_whitespace_and_invalid_ports() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[fe80::1]:8080/frame",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/meta",
+            "http://2852039166/latest/meta-data/",
+            "http://0xa9fea9fe/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://192.0.2.10:8080/foo bar",
+            "http://:8080/frame",
+            "http://192.0.2.10:99999/frame",
+            "http://192.0.2.10:0/frame",
+        ] {
+            assert!(
+                validate_device_http_url(bad).is_err(),
+                "expected URL `{bad}` to be rejected"
+            );
+        }
+        assert!(validate_device_http_url("http://192.0.2.10:8080/frame").is_ok());
+        assert!(validate_device_http_url("https://[2001:db8::1]:8443/stream").is_ok());
     }
 
     #[test]

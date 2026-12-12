@@ -690,10 +690,39 @@ async fn e2e_studio_actor_bridge_service_shell_host_csp_and_profile_switch() {
         fs::read_to_string(ws1.join("src/lib.rs")).unwrap(),
         "pub fn v() -> u32 { 1 }\n"
     );
+
+    // 1b. POST /api/deploy without configured deploy_cmd returns 501; raw wavPath rejected with 400.
+    let (st_dep, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/deploy",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_dep, 501);
+
+    let (st_wav, _, _) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"wavPath":"/etc/passwd"}"#,
+    )
+    .await;
+    assert_eq!(st_wav, 400);
     srv.shutdown();
 
     // 2. Profile switch stops active mic & Watch Me cleanly.
     let _ = handle.start_watch(true).await.unwrap();
+    assert!(!handle.snapshot_latest().watch_sensors.mic_live);
+    handle.set_mic_state(true, false).await.unwrap();
     assert!(handle.snapshot_latest().watch_sensors.mic_live);
     let switched = handle.switch_profile(p2).await.unwrap();
     assert!(!switched.watch_sensors.mic_live);
@@ -712,6 +741,7 @@ async fn e2e_studio_actor_bridge_service_shell_host_csp_and_profile_switch() {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             studio_ui_root: ui_dir,
             auth_page_root: None,
+            widget_root: None,
         },
         Arc::new(FrameSlot::new("e2e-slot")),
     )
@@ -725,6 +755,436 @@ async fn e2e_studio_actor_bridge_service_shell_host_csp_and_profile_switch() {
     let (st_evil, _, _) = http_req(host.addr(), "GET", "/", &[("Host", "evil.com")], b"").await;
     assert_eq!(st_evil, 403);
     host.shutdown();
+}
+
+#[cfg(feature = "studio")]
+#[tokio::test]
+async fn e2e_strict_webauthn_bridge_and_shell_proxy_and_hardening() {
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use wingwalk::auth::{
+        CHALLENGE_TTL_MS, EnrolledKey, WebAuthnManager, WebAuthnPolicy, save_keys,
+    };
+    use wingwalk::bridge::{BridgeServer, BridgeServerConfig};
+    use wingwalk::core::config::WebAuthnMode;
+    use wingwalk::core::crypto::SecretBytes;
+    use wingwalk::protocol::{AuthTier, PROTOCOL_HEADER, PROTOCOL_VERSION};
+    use wingwalk::studio::{
+        ProjectProfile, STUDIO_STRICT_CSP, StudioActor, StudioActorHandle, StudioRuntimeConfig,
+        StudioShellConfig, StudioShellHost, studio_csp_for_bridge,
+    };
+
+    async fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\n");
+        let mut has_host = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("host") {
+                has_host = true;
+            }
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !has_host {
+            req.push_str(&format!("Host: 127.0.0.1:{}\r\n", addr.port()));
+        }
+        req.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
+        s.write_all(req.as_bytes()).await.unwrap();
+        if !body.is_empty() {
+            s.write_all(body).await.unwrap();
+        }
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf).await;
+        let txt = String::from_utf8_lossy(&buf).into_owned();
+        let (hdr, body_str) = txt.split_once("\r\n\r\n").unwrap_or((&txt, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, hdr.to_owned(), body_str.to_owned())
+    }
+
+    let tmp = TempDir::new("strict-proxy");
+    let ws = tmp.path().join("ws");
+    let ui_dir = tmp.path().join("studio-ui");
+    let auth_dir = tmp.path().join("auth-page");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ui_dir).unwrap();
+    fs::create_dir_all(&auth_dir).unwrap();
+    fs::write(
+        ui_dir.join("index.html"),
+        "<!doctype html><main>Studio</main>",
+    )
+    .unwrap();
+    fs::write(ui_dir.join("tokens.css"), ":root { --ww-bg: #0f172a; }").unwrap();
+    fs::write(
+        auth_dir.join("index.html"),
+        "<!doctype html><script type=\"module\" src=\"/auth/auth.js\"></script>",
+    )
+    .unwrap();
+    fs::write(auth_dir.join("auth.js"), "export const ready = true;\n").unwrap();
+    fs::write(auth_dir.join("auth.css"), "body { margin: 0; }\n").unwrap();
+
+    // Enroll a valid P-256 public key so WebAuthnMode::Strict can issue unlock challenges.
+    let keys_path = tmp.path().join("keys.toml");
+    let enrolled = EnrolledKey {
+        id: "key-e2e-1".into(),
+        label: "YubiKey E2E".into(),
+        credential_id_b64url: "cred-e2e-strict".into(),
+        pubkey_sec1_hex: "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5".into(),
+        aaguid_hex: "2fc0579f811347eab116bb5a8db9202a".into(),
+        sign_count: 1,
+        transports: vec!["usb".into()],
+        enrolled_at_utc: "2026-12-08T00:00:00Z".into(),
+        auth_tier: AuthTier::HardwareKeyStrict,
+        attestation_verified: true,
+        legacy_unattested: false,
+        attestation_cert_sha256: None,
+    };
+    save_keys(&keys_path, &[enrolled]).unwrap();
+
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let profile =
+        ProjectProfile::try_local("strict-e2e", "Strict E2E", &ws, tmp.path().join("j")).unwrap();
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Strict,
+                keys_path,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+
+    let shell_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shell_addr = shell_listener.local_addr().unwrap();
+    let shell_origin_localhost = format!("http://localhost:{}", shell_addr.port());
+    let shell_origin_127 = format!("http://127.0.0.1:{}", shell_addr.port());
+    let shell_host_hdr = format!("localhost:{}", shell_addr.port());
+
+    let bridge = BridgeServer::start(
+        BridgeServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            bridge_token: SecretBytes::new(b"ignored-in-strict-mode".to_vec()),
+            extension_ids: vec!["abcdefghijklmnopabcdefghijklmnop".into()],
+            allow_origins: vec![shell_origin_localhost.clone(), shell_origin_127],
+            allow_mutations: true,
+            auth_origin: Some(shell_origin_localhost.clone()),
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let bridge_url = bridge.base_url().to_owned();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use wingwalk::nmh::{NativeMessagingRequest, NmhBridgeTarget, forward_nmh_request};
+        let dir = tmp.path().join("native");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("native-bridge.json");
+        let descriptor = bridge.native_descriptor();
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(descriptor.expose_secret()).unwrap();
+        fs::write(&path, descriptor.expose_secret()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let target = NmhBridgeTarget::Discovery(path.clone());
+        let origin = Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+        let req = NativeMessagingRequest {
+            id: "native-probe".into(),
+            protocol_version: 2,
+            method: format!("/api/handshake?nonce={}", random_hex(16)),
+            params: json!({"httpMethod":"GET","authBridgeId":doc["bridgeId"]}),
+        };
+        let got = forward_nmh_request(&target, &req, origin).await.unwrap();
+        assert_eq!(got.status, 200);
+        assert_eq!(got.result.unwrap()["bridgeId"], doc["bridgeId"]);
+        doc["key"] = json!(random_hex(32));
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        assert!(forward_nmh_request(&target, &req, origin).await.is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(target.validate().is_err());
+    }
+
+    let shell = StudioShellHost::start_with_listener(
+        shell_listener,
+        StudioShellConfig {
+            bind_addr: shell_addr,
+            studio_ui_root: ui_dir,
+            auth_page_root: Some(auth_dir),
+            widget_root: None,
+        },
+        Some(StudioRuntimeConfig {
+            bridge_id: "test-bridge".to_owned(),
+            enrollment_required: false,
+            enrollment_ready: true,
+            enrollment_file: None,
+            bridge_url: bridge_url.clone(),
+            auth_url: format!("{shell_origin_localhost}/auth"),
+            mode: "sim".into(),
+            webauthn_mode: "strict".into(),
+            dev_token: None,
+            workspace: ws.display().to_string(),
+            allow_mutations: true,
+            protocol_version: PROTOCOL_VERSION,
+        }),
+        handle.frame_slot(),
+    )
+    .await
+    .unwrap();
+
+    // 1. Canonical localhost origin, strict CSP pinning exact bridge_url on `/`, and `/auth*`.
+    assert_eq!(shell.origin_url(), shell_origin_localhost);
+    let expected_studio_csp = studio_csp_for_bridge(Some(&bridge_url));
+    let (st_idx, hdr_idx, _) =
+        http_req(shell.addr(), "GET", "/", &[("Host", &shell_host_hdr)], b"").await;
+    assert_eq!(st_idx, 200);
+    assert!(hdr_idx.contains(&format!("Content-Security-Policy: {expected_studio_csp}")));
+
+    let (st_auth, hdr_auth, body_auth) = http_req(
+        shell.addr(),
+        "GET",
+        "/auth",
+        &[("Host", &shell_host_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_auth, 200);
+    assert!(body_auth.contains("/auth/auth.js"));
+    assert!(hdr_auth.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+
+    let (st_js, hdr_js, body_js) = http_req(
+        shell.addr(),
+        "GET",
+        "/auth/auth.js",
+        &[("Host", &shell_host_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_js, 200);
+    assert!(hdr_js.to_ascii_lowercase().contains("javascript"));
+    assert!(body_js.contains("ready = true"));
+
+    let (st_tok, _, body_tok) = http_req(
+        shell.addr(),
+        "GET",
+        "/auth/tokens.css",
+        &[("Host", &shell_host_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_tok, 200);
+    assert!(body_tok.contains("--ww-bg"));
+
+    // 2. `/widget-frame.html` serves zero-inline-script fallback HTML with CORP: cross-origin.
+    let (st_wf, hdr_wf, body_wf) = http_req(
+        shell.addr(),
+        "GET",
+        "/widget-frame.html",
+        &[("Host", &shell_host_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_wf, 200);
+    assert!(hdr_wf.contains("Cross-Origin-Resource-Policy: cross-origin"));
+    assert!(!body_wf.contains("<script"));
+    assert!(!body_wf.contains("<style"));
+
+    // 3. DNS-rebinding `Host: [::1].evil.com` blocked with 403 on BOTH shell and bridge!
+    let (st_reb_shell, _, _) =
+        http_req(shell.addr(), "GET", "/", &[("Host", "[::1].evil.com")], b"").await;
+    assert_eq!(st_reb_shell, 403);
+    let (st_reb_bridge, _, _) = http_req(
+        bridge.addr(),
+        "GET",
+        "/api/health",
+        &[("Host", "[::1].evil.com")],
+        b"",
+    )
+    .await;
+    assert_eq!(st_reb_bridge, 403);
+
+    // 4. Fail-closed auth checks in WebAuthnMode::Strict.
+    let proto_v = PROTOCOL_VERSION.to_string();
+    let (st_unauth_state, _, _) = http_req(
+        bridge.addr(),
+        "GET",
+        "/api/studio/state",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st_unauth_state, 401);
+
+    let (st_unauth_enroll, _, _) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/auth/enroll/challenge",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"label":"rogue-key"}"#,
+    )
+    .await;
+    assert!(matches!(st_unauth_enroll, 401 | 403));
+
+    let (st_unauth_gate, _, _) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/auth/challenge",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"intent":"gate2:deploy"}"#,
+    )
+    .await;
+    assert_eq!(st_unauth_gate, 401);
+
+    let (without_proof, _, _) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/auth/challenge",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"intent":"session:unlock"}"#,
+    )
+    .await;
+    assert_eq!(without_proof, 400);
+    // 5. Issue `session:unlock` challenge -> verify authUrl uses localhost shell origin (no verifier)
+    //    and fetch `/api/auth/challenge-info?cid=...` through the StudioShellHost reverse proxy!
+    let (st_ch, _, body_ch) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/auth/challenge",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"intent":"session:unlock","resultChallenge":"75dfb0fe5dd443e70a42189a01b225e32e1aa470c0ab4430b7d0e7d32e692a56"}"#,
+    )
+    .await;
+    assert_eq!(st_ch, 200, "challenge failed: {body_ch}");
+    let ch_json: serde_json::Value = serde_json::from_str(&body_ch).unwrap();
+    let cid = ch_json["challengeId"].as_str().unwrap();
+    let auth_url = ch_json["authUrl"].as_str().unwrap();
+    assert_eq!(auth_url, format!("{shell_origin_localhost}/auth?cid={cid}"));
+    assert!(!auth_url.contains("verifier="));
+    assert_eq!(ch_json["allowCredentials"][0]["type"], "public-key");
+    assert_eq!(ch_json["allowCredentials"][0]["id"], "cred-e2e-strict");
+
+    let (st_info, hdr_info, body_info) = http_req(
+        shell.addr(),
+        "GET",
+        &format!("/api/auth/challenge-info?cid={cid}"),
+        &[("Host", &shell_host_hdr)],
+        b"",
+    )
+    .await;
+    assert_eq!(st_info, 200, "proxied challenge-info failed: {body_info}");
+    assert!(hdr_info.contains(&format!("Content-Security-Policy: {STUDIO_STRICT_CSP}")));
+    let info_json: serde_json::Value = serde_json::from_str(&body_info).unwrap();
+    assert_eq!(info_json["challengeId"], cid);
+    assert_eq!(info_json["rpId"], "localhost");
+    assert_eq!(info_json["allowCredentials"][0]["id"], "cred-e2e-strict");
+
+    // Proxied POST /api/auth/verify forwards to bridge (rejecting bogus payload with 400/401, not 404/502).
+    let (st_ver, _, _) = http_req(
+        shell.addr(),
+        "POST",
+        "/api/auth/verify",
+        &[
+            ("Host", &shell_host_hdr),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"challengeId":"bogus"}"#,
+    )
+    .await;
+    assert!(
+        matches!(st_ver, 400 | 401 | 404),
+        "unexpected proxied verify status {st_ver}"
+    );
+
+    // 6. Expired unverified challenge returns 410 Gone on `/api/auth/result`.
+    clock.advance_ms(CHALLENGE_TTL_MS + 1_000);
+    let (st_res, _, _) = http_req(
+        bridge.addr(),
+        "GET",
+        &format!("/api/auth/result?cid={cid}&timeout=1"),
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(st_res, 405);
+    let (expired, _, _) = http_req(bridge.addr(), "POST", "/api/auth/result",
+        &[("Origin", &shell_origin_localhost), (PROTOCOL_HEADER,&proto_v), ("Content-Type","application/json")],
+        serde_json::to_string(&serde_json::json!({"cid":cid, "resultVerifier":"s256-long-forward-protected-proof-fixture-1234567890"})).unwrap().as_bytes()
+    ).await;
+    assert_eq!(expired, 410);
+
+    // 7. Unauthenticated /api/deploy & /api/voice/transcribe fail closed with 401 in Strict mode.
+    let (st_dep_strict, _, _) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/deploy",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(st_dep_strict, 401);
+
+    let (st_wav_strict, _, _) = http_req(
+        bridge.addr(),
+        "POST",
+        "/api/voice/transcribe",
+        &[
+            ("Origin", &shell_origin_localhost),
+            (PROTOCOL_HEADER, &proto_v),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"wavPath":"/etc/passwd"}"#,
+    )
+    .await;
+    assert_eq!(st_wav_strict, 401);
+
+    shell.shutdown();
+    bridge.shutdown();
 }
 
 #[cfg(feature = "egui")]

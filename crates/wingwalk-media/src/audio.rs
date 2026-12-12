@@ -14,12 +14,10 @@ pub const VAD_FRAME_SAMPLES_16K: usize = 320;
 /// 240 ms VAD hangover (12 frames of 20 ms).
 pub const VAD_HANGOVER_FRAMES: usize = 12;
 
-/// Wait-free, `#![forbid(unsafe_code)]` Single-Producer Single-Consumer ring buffer for real-time audio.
-///
-/// Uses `Box<[AtomicU32]>` storing `f32::to_bits()` with `Acquire`/`Release` head/tail atomics.
-/// Guaranteed **0 mutex locks** and **0 heap allocations** inside `push_slice` (safe for CoreAudio,
-/// PipeWire, and WASAPI real-time audio callbacks).
-pub struct SpscAudioRing {
+/// Maximum RIFF/WAVE payload bytes representable in a standard 32-bit RIFF header (`u32::MAX - 36`).
+pub const MAX_WAV_DATA_BYTES: u64 = (u32::MAX - 36) as u64;
+
+struct SpscInner {
     buf: Box<[AtomicU32]>,
     mask: usize,
     head: AtomicUsize,
@@ -27,36 +25,23 @@ pub struct SpscAudioRing {
     xruns: AtomicU64,
 }
 
-impl SpscAudioRing {
-    /// Creates a new ring buffer with power-of-two capacity (`>= 64`).
-    #[must_use]
-    pub fn with_capacity_pow2(min_capacity: usize) -> Self {
-        let cap = min_capacity.max(64).next_power_of_two();
-        let buf: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
-        Self {
-            buf: buf.into_boxed_slice(),
-            mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            xruns: AtomicU64::new(0),
-        }
-    }
-
-    /// Usable sample capacity (`buf.len() - 1`).
-    #[must_use]
-    pub fn capacity(&self) -> usize {
+impl SpscInner {
+    fn capacity(&self) -> usize {
         self.buf.len() - 1
     }
 
-    /// Number of samples dropped due to ring overflow (`xruns`).
-    #[must_use]
-    pub fn xruns(&self) -> u64 {
+    fn xruns(&self) -> u64 {
         self.xruns.load(Ordering::Relaxed)
     }
 
-    /// Real-time producer push: **zero locks, zero heap allocations**.
-    /// Returns the number of samples written; excess samples increment `xruns`.
-    pub fn push_slice(&self, samples: &[f32]) -> usize {
+    fn len(&self) -> usize {
+        // Load tail before head so concurrent monotonic updates never wrap negatively.
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Acquire);
+        head.wrapping_sub(tail).min(self.capacity())
+    }
+
+    fn push_slice_exclusive(&self, samples: &[f32]) -> usize {
         let mut head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         let cap = self.buf.len();
@@ -74,8 +59,7 @@ impl SpscAudioRing {
         to_write
     }
 
-    /// Consumer pop: drains up to `dst.len()` samples into `dst`, returning count popped.
-    pub fn pop_slice(&self, dst: &mut [f32]) -> usize {
+    fn pop_slice_exclusive(&self, dst: &mut [f32]) -> usize {
         let head = self.head.load(Ordering::Acquire);
         let mut tail = self.tail.load(Ordering::Relaxed);
         let avail = head.wrapping_sub(tail);
@@ -88,13 +72,149 @@ impl SpscAudioRing {
         self.tail.store(tail, Ordering::Release);
         to_read
     }
+}
+
+/// Unique (`!Clone`) wait-free producer half of [`SpscAudioRing`].
+///
+/// Exclusive `&mut self` ownership guarantees at compile time that at most one producer can
+/// write to the ring concurrently.
+pub struct AudioProducer {
+    inner: Arc<SpscInner>,
+}
+
+impl AudioProducer {
+    /// Usable sample capacity (`buf.len() - 1`).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Number of samples dropped due to ring overflow (`xruns`).
+    #[must_use]
+    pub fn xruns(&self) -> u64 {
+        self.inner.xruns()
+    }
+
+    /// Real-time producer push: **zero locks, zero heap allocations**.
+    pub fn push_slice(&mut self, samples: &[f32]) -> usize {
+        self.inner.push_slice_exclusive(samples)
+    }
+
+    /// Current approximate unread sample count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Unique (`!Clone`) wait-free consumer half of [`SpscAudioRing`].
+///
+/// Exclusive `&mut self` ownership guarantees at compile time that at most one consumer can
+/// drain the ring concurrently.
+pub struct AudioConsumer {
+    inner: Arc<SpscInner>,
+}
+
+impl AudioConsumer {
+    /// Usable sample capacity (`buf.len() - 1`).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Number of samples dropped due to ring overflow (`xruns`).
+    #[must_use]
+    pub fn xruns(&self) -> u64 {
+        self.inner.xruns()
+    }
+
+    /// Consumer pop: drains up to `dst.len()` samples into `dst`, returning count popped.
+    pub fn pop_slice(&mut self, dst: &mut [f32]) -> usize {
+        self.inner.pop_slice_exclusive(dst)
+    }
+
+    /// Current approximate unread sample count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Wait-free, `#![forbid(unsafe_code)]` Single-Producer Single-Consumer ring buffer for real-time audio.
+///
+/// Uses `Box<[AtomicU32]>` storing `f32::to_bits()` with `Acquire`/`Release` head/tail atomics.
+/// Enforces single-producer/single-consumer exclusivity at compile time via `&mut self` or
+/// [`Self::split`] into unique `!Clone` [`AudioProducer`] and [`AudioConsumer`] halves.
+pub struct SpscAudioRing {
+    inner: Arc<SpscInner>,
+}
+
+impl SpscAudioRing {
+    /// Creates a new ring buffer with power-of-two capacity (`64..=16_777_216`).
+    #[must_use]
+    pub fn with_capacity_pow2(min_capacity: usize) -> Self {
+        let cap = min_capacity.clamp(64, 1 << 24).next_power_of_two();
+        let buf: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
+        Self {
+            inner: Arc::new(SpscInner {
+                buf: buf.into_boxed_slice(),
+                mask: cap - 1,
+                head: AtomicUsize::new(0),
+                tail: AtomicUsize::new(0),
+                xruns: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Splits this ring into unique `!Clone` [`AudioProducer`] and [`AudioConsumer`] endpoints
+    /// for safe cross-thread SPSC streaming.
+    #[must_use]
+    pub fn split(self) -> (AudioProducer, AudioConsumer) {
+        let prod = AudioProducer {
+            inner: Arc::clone(&self.inner),
+        };
+        let cons = AudioConsumer { inner: self.inner };
+        (prod, cons)
+    }
+
+    /// Usable sample capacity (`buf.len() - 1`).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Number of samples dropped due to ring overflow (`xruns`).
+    #[must_use]
+    pub fn xruns(&self) -> u64 {
+        self.inner.xruns()
+    }
+
+    /// Real-time producer push (requires `&mut self` for single-producer exclusivity).
+    pub fn push_slice(&mut self, samples: &[f32]) -> usize {
+        self.inner.push_slice_exclusive(samples)
+    }
+
+    /// Consumer pop (requires `&mut self` for single-consumer exclusivity).
+    pub fn pop_slice(&mut self, dst: &mut [f32]) -> usize {
+        self.inner.pop_slice_exclusive(dst)
+    }
 
     /// Current unread sample count.
     #[must_use]
     pub fn len(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        head.wrapping_sub(tail)
+        self.inner.len()
     }
 
     /// Returns `true` when empty.
@@ -116,6 +236,7 @@ pub struct PolyphaseFirResampler {
     kernel: Vec<f32>,
     half_taps: usize,
     history: Vec<f32>,
+    pending_interleaved: Vec<f32>,
     phase: f64,
 }
 
@@ -167,6 +288,7 @@ impl PolyphaseFirResampler {
             kernel,
             half_taps,
             history: vec![0.0; half_taps * 2],
+            pending_interleaved: Vec::with_capacity(usize::from(channels)),
             phase: 0.0,
         })
     }
@@ -177,16 +299,42 @@ impl PolyphaseFirResampler {
             return;
         }
         let ch = self.channels;
-        let mono_frames = interleaved.len() / ch;
-        if mono_frames == 0 {
-            return;
-        }
+        let sanitize = |s: f32| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        };
 
         let start_hist_len = self.history.len();
-        self.history.reserve(mono_frames);
-        for frame in interleaved.chunks_exact(ch) {
-            let sum: f32 = frame.iter().copied().sum();
-            self.history.push((sum / ch as f32).clamp(-1.0, 1.0));
+        if self.pending_interleaved.is_empty() {
+            let mono_frames = interleaved.len() / ch;
+            self.history.reserve(mono_frames);
+            let mut chunks = interleaved.chunks_exact(ch);
+            for frame in &mut chunks {
+                let sum: f32 = frame.iter().copied().map(sanitize).sum();
+                self.history.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            if !chunks.remainder().is_empty() {
+                self.pending_interleaved
+                    .extend(chunks.remainder().iter().copied().map(sanitize));
+            }
+        } else {
+            self.pending_interleaved
+                .extend(interleaved.iter().copied().map(sanitize));
+            let mono_frames = self.pending_interleaved.len() / ch;
+            self.history.reserve(mono_frames);
+            let consumed_samples = mono_frames * ch;
+            for frame in self.pending_interleaved[..consumed_samples].chunks_exact(ch) {
+                let sum: f32 = frame.iter().copied().sum();
+                self.history.push((sum / ch as f32).clamp(-1.0, 1.0));
+            }
+            self.pending_interleaved.drain(..consumed_samples);
+        }
+
+        if self.history.len() == start_hist_len {
+            return;
         }
 
         if self.src_rate == self.dst_rate {
@@ -224,12 +372,11 @@ impl PolyphaseFirResampler {
         }
 
         let consumed = (center.floor() as usize).saturating_sub(self.half_taps);
-        if consumed > 0 && consumed <= self.history.len() {
-            self.history.drain(..consumed);
-            self.phase = center - (self.half_taps + consumed) as f64;
-        } else {
-            self.phase = center - self.half_taps as f64;
+        let drained = consumed.min(self.history.len());
+        if drained > 0 {
+            self.history.drain(..drained);
         }
+        self.phase = center - (self.half_taps + drained) as f64;
     }
 }
 
@@ -255,8 +402,18 @@ impl<W: Write + Seek> StreamingWavWriter<W> {
         })
     }
 
-    /// Streams PCM16 samples directly to the underlying writer in O(1) memory.
+    /// Streams PCM16 samples directly to the underlying writer in O(1) memory, refusing to
+    /// exceed the 4 GiB RIFF/WAVE payload limit.
     pub fn write_samples(&mut self, samples: &[i16]) -> Result<()> {
+        let new_bytes = self
+            .samples_written
+            .saturating_add(samples.len() as u64)
+            .saturating_mul(2);
+        if new_bytes > MAX_WAV_DATA_BYTES {
+            return Err(MediaError::InvalidAudioConfig(format!(
+                "WAV stream exceeds 32-bit RIFF payload limit ({new_bytes} > {MAX_WAV_DATA_BYTES})"
+            )));
+        }
         let mut chunk_bytes = [0u8; 2048];
         for part in samples.chunks(chunk_bytes.len() / 2) {
             let mut off = 0usize;
@@ -278,18 +435,31 @@ impl<W: Write + Seek> StreamingWavWriter<W> {
         self.samples_written
     }
 
-    /// Patches the RIFF/data byte lengths at offset 0 and flushes the stream.
-    pub fn finish(mut self) -> Result<u64> {
+    fn patch_header(&mut self) -> Result<()> {
         let data_bytes = self
             .samples_written
             .saturating_mul(2)
-            .min(u64::from(u32::MAX - 36)) as u32;
+            .min(MAX_WAV_DATA_BYTES) as u32;
         let header = build_wav_header(self.sample_rate, data_bytes);
         self.writer.seek(SeekFrom::Start(0))?;
         self.writer.write_all(&header)?;
         self.writer.flush()?;
         self.finished = true;
+        Ok(())
+    }
+
+    /// Patches the RIFF/data byte lengths at offset 0 and flushes the stream.
+    pub fn finish(mut self) -> Result<u64> {
+        self.patch_header()?;
         Ok(self.samples_written)
+    }
+}
+
+impl<W: Write + Seek> Drop for StreamingWavWriter<W> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.patch_header();
+        }
     }
 }
 
@@ -385,12 +555,19 @@ impl AudioClockAligner {
         self.map_audio_ms_to_session_ms(audio_ms)
     }
 
+    /// Sample rate (Hz) configured on this aligner.
+    #[must_use]
+    pub const fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
     /// Returns signed clock drift (`session_elapsed - expected_from_samples`) in milliseconds.
     #[must_use]
     pub fn drift_ms(&self, total_samples_captured: u64) -> i64 {
         let sample_session_ms = self.map_sample_index_to_session_ms(total_samples_captured);
         let now_session_ms = self.session_clock.elapsed_ms();
-        now_session_ms as i64 - sample_session_ms as i64
+        (i128::from(now_session_ms) - i128::from(sample_session_ms))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -398,6 +575,8 @@ impl AudioClockAligner {
 pub struct StreamingVad {
     threshold_db: f32,
     aligner: AudioClockAligner,
+    frame_samples: usize,
+    frame_duration_ms: u64,
     pending: Vec<i16>,
     processed_samples: u64,
     active_start_ms: Option<u64>,
@@ -408,13 +587,19 @@ pub struct StreamingVad {
 }
 
 impl StreamingVad {
-    /// Creates a new streaming VAD anchored to `aligner`.
+    /// Creates a new streaming VAD anchored to `aligner`, deriving 20 ms frame length from
+    /// `aligner.sample_rate_hz()`.
     #[must_use]
     pub fn new(threshold_db: f32, aligner: AudioClockAligner) -> Self {
+        let sr = aligner.sample_rate_hz() as usize;
+        let frame_samples = (sr.saturating_mul(20) / 1000).max(1);
+        let frame_duration_ms = ((frame_samples as u64).saturating_mul(1000) / sr as u64).max(1);
         Self {
             threshold_db,
             aligner,
-            pending: Vec::with_capacity(VAD_FRAME_SAMPLES_16K * 2),
+            frame_samples,
+            frame_duration_ms,
+            pending: Vec::with_capacity(frame_samples * 2),
             processed_samples: 0,
             active_start_ms: None,
             last_voice_end_ms: 0,
@@ -424,27 +609,27 @@ impl StreamingVad {
         }
     }
 
-    /// Feeds 16 kHz mono PCM16 samples and appends any completed [`AlignedSpeechSpan`]s to `out`.
+    /// Feeds mono PCM16 samples at `aligner.sample_rate_hz()` and appends completed
+    /// [`AlignedSpeechSpan`]s to `out` in O(N) time.
     pub fn push_pcm16(&mut self, pcm: &[i16], out: &mut Vec<AlignedSpeechSpan>) {
         self.pending.extend_from_slice(pcm);
-        let mut float_buf = [0.0_f32; VAD_FRAME_SAMPLES_16K];
-        while self.pending.len() >= VAD_FRAME_SAMPLES_16K {
-            for (dst, &src) in float_buf
-                .iter_mut()
-                .zip(&self.pending[..VAD_FRAME_SAMPLES_16K])
-            {
+        let frame_len = self.frame_samples;
+        let mut float_buf = vec![0.0_f32; frame_len];
+        let mut offset = 0_usize;
+
+        while self.pending.len().saturating_sub(offset) >= frame_len {
+            let slice = &self.pending[offset..offset + frame_len];
+            for (dst, &src) in float_buf.iter_mut().zip(slice) {
                 *dst = f32::from(src) / f32::from(i16::MAX);
             }
             let frame_start = self
                 .aligner
                 .map_sample_index_to_session_ms(self.processed_samples);
-            self.processed_samples = self
-                .processed_samples
-                .saturating_add(VAD_FRAME_SAMPLES_16K as u64);
+            self.processed_samples = self.processed_samples.saturating_add(frame_len as u64);
             let frame_end = self
                 .aligner
                 .map_sample_index_to_session_ms(self.processed_samples);
-            self.pending.drain(..VAD_FRAME_SAMPLES_16K);
+            offset += frame_len;
 
             let (rms_db, peak_db) = compute_rms_and_peak_db(&float_buf);
             if rms_db >= self.threshold_db {
@@ -463,7 +648,9 @@ impl StreamingVad {
                 if self.silence_frames >= VAD_HANGOVER_FRAMES {
                     out.push(AlignedSpeechSpan {
                         start_ms: start,
-                        end_ms: self.last_voice_end_ms.max(start + 20),
+                        end_ms: self
+                            .last_voice_end_ms
+                            .max(start.saturating_add(self.frame_duration_ms)),
                         peak_db: self.active_peak_db,
                         rms_db: self.active_rms_db,
                     });
@@ -474,6 +661,9 @@ impl StreamingVad {
                 }
             }
         }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
     }
 
     /// Flushes any trailing active speech span when recording stops.
@@ -481,7 +671,9 @@ impl StreamingVad {
         if let Some(start) = self.active_start_ms.take() {
             out.push(AlignedSpeechSpan {
                 start_ms: start,
-                end_ms: self.last_voice_end_ms.max(start + 20),
+                end_ms: self
+                    .last_voice_end_ms
+                    .max(start.saturating_add(self.frame_duration_ms)),
                 peak_db: self.active_peak_db,
                 rms_db: self.active_rms_db,
             });

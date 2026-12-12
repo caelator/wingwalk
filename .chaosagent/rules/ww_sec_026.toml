@@ -1,0 +1,31 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-026"
+
+[[rules]]
+id = "WW-SEC-026"
+title = "No fail-open optional sender.id guard in MV3 extension message handlers"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = [
+    "ts",
+    "tsx",
+    "js",
+    "mjs",
+]
+pattern = 'if\s*\(\s*sender\.id\s*&&\s*sender\.id\s*!==?'
+skip_tests = true
+summary = "Checking `if (sender.id && sender.id !== extensionId)` fails open whenever `sender.id` is undefined, allowing untrusted external senders to invoke privileged extension verbs."
+remediation = "Always fail closed with strict `if (sender.id !== extensionId)`."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/apps/extension/src/background-core.ts"
+code = "if (sender.id && sender.id !== extensionId) return { ok: false };"
+
+[[rules.tests.negative]]
+filename = "web/apps/extension/src/background-core.ts"
+code = "if (sender.id !== extensionId) return { ok: false };"

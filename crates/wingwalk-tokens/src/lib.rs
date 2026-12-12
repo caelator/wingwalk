@@ -250,6 +250,7 @@ pub struct ElevationTokens {
 pub struct TargetMinimums {
     pub min_hit_px: u16,
     pub standard_hit_px: u16,
+    pub touch_hit_px: u16,
     pub primary_cta_height_px: u16,
     pub safety_bar_height_px: u16,
     pub focus_ring_width_px: u16,
@@ -415,6 +416,7 @@ fn write_scale_vars(out: &mut String, indent: &str) {
         "{indent}--ww-standard-hit: {}px;",
         TARGETS.standard_hit_px
     );
+    let _ = writeln!(out, "{indent}--ww-touch-hit: {}px;", TARGETS.touch_hit_px);
     let _ = writeln!(
         out,
         "{indent}--ww-primary-cta-height: {}px;",
@@ -459,6 +461,11 @@ pub fn to_css_variables_for(theme: ThemeKind, selector: &str) -> String {
     let _ = writeln!(out, "{selector} {{");
     write_theme_vars(&mut out, "  ", theme.tokens());
     write_scale_vars(&mut out, "  ");
+    if theme == ThemeKind::HighContrast {
+        let _ = writeln!(out, "  --ww-shadow-sm: none;");
+        let _ = writeln!(out, "  --ww-shadow-md: none;");
+        let _ = writeln!(out, "  --ww-shadow-lg: none;");
+    }
     let _ = writeln!(out, "}}");
     out
 }
@@ -484,7 +491,10 @@ pub fn to_css_variables() -> String {
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(out, "@media (prefers-color-scheme: light) {{");
-    let _ = writeln!(out, "  :root:not([data-ww-theme]), :host {{");
+    let _ = writeln!(
+        out,
+        "  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {{"
+    );
     write_theme_vars(&mut out, "    ", &LIGHT_THEME);
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}\n");
@@ -497,11 +507,21 @@ pub fn to_css_variables() -> String {
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(out, "@media (prefers-contrast: more) {{");
-    let _ = writeln!(out, "  :root, :host {{");
+    let _ = writeln!(
+        out,
+        "  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {{"
+    );
     write_theme_vars(&mut out, "    ", &HIGH_CONTRAST_THEME);
     let _ = writeln!(out, "    --ww-shadow-sm: none;");
     let _ = writeln!(out, "    --ww-shadow-md: none;");
     let _ = writeln!(out, "    --ww-shadow-lg: none;");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(out, "@media (pointer: coarse) {{");
+    let _ = writeln!(out, "  :root, :host {{");
+    let _ = writeln!(out, "    --ww-min-hit: {}px;", TARGETS.touch_hit_px);
+    let _ = writeln!(out, "    --ww-standard-hit: {}px;", TARGETS.touch_hit_px);
     let _ = writeln!(out, "  }}");
     let _ = writeln!(out, "}}\n");
 
@@ -766,6 +786,8 @@ mod tests {
         let motion = std::hint::black_box(MOTION);
         assert_eq!(std::hint::black_box(SCHEMA_VERSION), 1);
         assert!(targets.min_hit_px >= 28);
+        assert!(targets.touch_hit_px >= 44);
+        assert_eq!(std::hint::black_box(TOUCH_HIT_PX), targets.touch_hit_px);
         assert_eq!(targets.safety_bar_height_px, 36);
         assert!(targets.min_surface_opacity >= 0.85);
         assert!(targets.focus_ring_width_px >= 2);
@@ -806,11 +828,14 @@ mod tests {
             "@media (prefers-contrast: more)",
             "@media (prefers-reduced-motion: reduce)",
             "@media (prefers-reduced-transparency: reduce)",
+            ":root:not([data-ww-theme]), :host(:not([data-ww-theme]))",
+            "@media (pointer: coarse)",
             "--ww-bg-canvas: #0B0E14;",
             "--ww-focus-ring: #60A5FA;",
             "--ww-risk-t3-critical-bg:",
             "--ww-sensor-mic-live-dot:",
             "--ww-min-hit: 28px;",
+            "--ww-touch-hit: 44px;",
             "--ww-safety-bar-height: 36px;",
             "--ww-motion-fast: 0ms;",
             "--ww-allow-pulse: 0;",
@@ -824,5 +849,10 @@ mod tests {
         let scoped = to_css_variables_for(ThemeKind::Light, ":host");
         assert!(scoped.starts_with(":host {"));
         assert!(scoped.contains("--ww-bg-canvas: #F6F8FB;"));
+
+        let hc_scoped = to_css_variables_for(ThemeKind::HighContrast, ":host");
+        assert!(hc_scoped.contains("--ww-shadow-sm: none;"));
+        assert!(hc_scoped.contains("--ww-shadow-md: none;"));
+        assert!(hc_scoped.contains("--ww-shadow-lg: none;"));
     }
 }

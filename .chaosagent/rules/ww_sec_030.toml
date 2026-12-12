@@ -1,0 +1,32 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-030"
+
+[[rules]]
+id = "WW-SEC-030"
+title = "Exclude enrollment secrets from launcher readiness"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\bpub\s+bootstrap_token\s*:|\.insert\(\s*"bootstrapToken"|"bootstrapToken"\s*:'
+skip_tests = true
+summary = "Readiness events persist in logs and may expose the first enrollment credential."
+remediation = "Publish the location of a private single-use handoff file without including its contents."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "struct StudioReadinessPayload { pub bootstrap_token: Option<String> }"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "obj.insert(\"bootstrapToken\".into(), json!(token));"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "let ready = json!({\"bootstrapToken\": token});"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-app/src/lib.rs"
+code = "struct StudioReadinessPayload { pub enrollment_file: Option<String> }"

@@ -1,0 +1,25 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-036"
+
+[[rules]]
+id = "WW-SEC-036"
+title = "Require Studio to reject in-place repair configuration"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.isolated_worktree\s*=\s*profile\.config\.repair\.isolated_worktree'
+forbid_file_matches = '!\s*profile\.config\.repair\.isolated_worktree\b'
+skip_tests = true
+summary = "In-place staging can change live files before approval and erase unrelated work on rejection."
+remediation = "Reject disabled isolation before opening a workspace or switching to another profile."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "fn policy(profile:&ProjectProfile) { policy.isolated_worktree = profile.config.repair.isolated_worktree; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "fn policy(profile:&ProjectProfile) { if !profile.config.repair.isolated_worktree { return Err(denied); }\n policy.isolated_worktree = profile.config.repair.isolated_worktree; }"

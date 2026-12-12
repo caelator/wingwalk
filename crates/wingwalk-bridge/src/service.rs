@@ -17,6 +17,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Authenticated request metadata passed into [`BridgeService`] handlers.
 #[derive(Clone, Debug)]
 pub struct RequestContext {
+    pub page_origin: Option<String>,
     pub caller_origin: String,
     pub site: Option<String>,
     pub key_id: Option<String>,
@@ -59,6 +60,17 @@ pub struct ChallengeWysiwysContext {
     pub summary: String,
 }
 
+impl ChallengeWysiwysContext {
+    /// Canonical hash over this fixed-order struct, including commands, generation
+    /// metadata, file set, scope and all details displayed at approval.
+    #[must_use]
+    pub fn binding_digest(&self) -> String {
+        wingwalk_core::crypto::sha256_hex(
+            &serde_json::to_vec(self).expect("serializable challenge context"),
+        )
+    }
+}
+
 /// Push event broadcast over `/api/events` SSE streams (zero polling).
 #[derive(Clone, Debug)]
 pub struct BridgeEvent {
@@ -87,6 +99,20 @@ pub trait BridgeService: Send + Sync + 'static {
         ctx: RequestContext,
         canonical_id: String,
     ) -> BoxFuture<'a, Result<Value>>;
+
+    /// List or inspect the authenticated caller's jobs, optionally requesting cancellation.
+    fn jobs<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _body: Value,
+        _cancel: bool,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async {
+            Err(crate::BridgeError::NotImplemented(
+                "job tracking unavailable".into(),
+            ))
+        })
+    }
 
     fn explain<'a>(&'a self, ctx: RequestContext, body: Value) -> BoxFuture<'a, Result<Value>>;
 

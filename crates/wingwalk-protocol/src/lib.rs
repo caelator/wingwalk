@@ -30,7 +30,8 @@ pub use risk::{
 };
 pub use surface::{SelectionRegion, SurfaceKind, VisualAttachment};
 pub use validate::{
-    sanitize_effort_override, sanitize_model_override, validate_loopback_origin,
-    validate_rel_repo_path, validate_session_id, validate_ssh_host, validate_ssh_user,
+    sanitize_effort_override, sanitize_model_override, validate_chrome_extension_origin,
+    validate_loopback_origin, validate_rel_repo_path, validate_session_id, validate_ssh_host,
+    validate_ssh_user, validate_web_origin,
 };
 pub use watch::{AnomalyKind, DetectedAnomaly, WatchEvent, WatchEventKind};

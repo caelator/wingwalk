@@ -7,12 +7,21 @@
 
 use crate::error::{CoreError, Result};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::fs;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use wingwalk_protocol::{DeliberationMode, RoutingMode, validate_ssh_host, validate_ssh_user};
+use wingwalk_protocol::{
+    AuthTier, DeliberationMode, RoutingMode, validate_chrome_extension_origin,
+    validate_loopback_origin, validate_ssh_host, validate_ssh_user, validate_web_origin,
+};
 
 /// Current declarative configuration schema version (`wingwalk.toml`).
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Hard upper bound on trusted `wingwalk.toml` file size loaded from disk (1 MiB).
+pub const MAX_TRUSTED_CONFIG_BYTES: usize = 1024 * 1024;
 
 const fn default_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
@@ -203,13 +212,13 @@ impl Default for CouncilConfig {
     }
 }
 
-/// WebAuthn enforcement level on the localhost bridge.
+/// WebAuthn enforcement level on the localhost bridge (fail-closed default: `Strict`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebAuthnMode {
-    #[default]
     Off,
     GatesOnly,
+    #[default]
     Strict,
 }
 
@@ -244,9 +253,15 @@ impl UserVerificationPolicy {
 #[serde(default)]
 pub struct WebAuthnConfig {
     pub mode: WebAuthnMode,
+    #[serde(default)]
+    pub auth_tier: AuthTier,
     pub user_verification: UserVerificationPolicy,
     pub require_yubikey_aaguid: bool,
     pub allowed_aaguids: Vec<String>,
+    #[serde(default)]
+    pub trust_anchors_pem_path: Option<String>,
+    #[serde(default)]
+    pub pinned_leaf_fingerprints_sha256: Vec<String>,
     pub keys_path: Option<PathBuf>,
     pub session_ttl_secs: u64,
 }
@@ -254,10 +269,13 @@ pub struct WebAuthnConfig {
 impl Default for WebAuthnConfig {
     fn default() -> Self {
         Self {
-            mode: WebAuthnMode::Off,
+            mode: WebAuthnMode::Strict,
+            auth_tier: AuthTier::HardwareKeyStrict,
             user_verification: UserVerificationPolicy::Required,
             require_yubikey_aaguid: false,
             allowed_aaguids: Vec::new(),
+            trust_anchors_pem_path: None,
+            pinned_leaf_fingerprints_sha256: Vec::new(),
             keys_path: None,
             session_ttl_secs: 28_800,
         }
@@ -265,7 +283,7 @@ impl Default for WebAuthnConfig {
 }
 
 /// `[bridge]` localhost web/webview server configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BridgeConfig {
     pub port: u16,
@@ -273,6 +291,18 @@ pub struct BridgeConfig {
     pub extension_ids: Vec<String>,
     pub token: Option<String>,
     pub allow_mutations: bool,
+}
+
+impl fmt::Debug for BridgeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BridgeConfig")
+            .field("port", &self.port)
+            .field("allow_origins", &self.allow_origins)
+            .field("extension_ids", &self.extension_ids)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("allow_mutations", &self.allow_mutations)
+            .finish()
+    }
 }
 
 /// Target transport kind for desktop, browser, SSH, sandbox, and streamed targets.
@@ -616,19 +646,265 @@ fn validate_command_argv(label: &str, cmd: Option<&Vec<String>>) -> Result<()> {
     Ok(())
 }
 
+fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_metadata_v4(v4);
+            }
+            let segs = v6.segments();
+            // Unspecified `::`, link-local `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`
+            v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+fn is_blocked_metadata_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 0.0.0.0/8, 169.254.0.0/16 (link-local/IMDS), 100.100.100.200 (Alibaba IMDS)
+    o[0] == 0
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
+}
+
+fn validate_streamed_frame_url(label: &str, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(CoreError::Config(format!(
+            "`{label}` must be a non-empty HTTP(S) URL without surrounding whitespace"
+        )));
+    }
+    if !trimmed.is_ascii() || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(CoreError::Config(format!(
+            "`{label}` contains invalid whitespace, control, or non-ASCII characters"
+        )));
+    }
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        r
+    } else {
+        return Err(CoreError::Config(format!(
+            "`{label}` must use http:// or https:// scheme"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err(CoreError::Config(format!(
+            "`{label}` has invalid authority `{authority}`"
+        )));
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_host, after_close)) = after_open.split_once(']') else {
+            return Err(CoreError::Config(format!(
+                "`{label}` has malformed IPv6 host"
+            )));
+        };
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p) = after_close.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(CoreError::Config(format!(
+                "`{label}` has malformed IPv6 authority"
+            )));
+        };
+        (v6_host, port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty() {
+        return Err(CoreError::Config(format!("`{label}` must include a host")));
+    }
+    if let Some(p) = port_opt {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| CoreError::Config(format!("`{label}` has invalid port `{p}`")))?;
+        if port == 0 {
+            return Err(CoreError::Config(format!("`{label}` cannot use port 0")));
+        }
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_metadata_ip(ip)
+    {
+        return Err(CoreError::Config(format!(
+            "`{label}` targets blocked link-local/metadata IP `{ip}`"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn current_euid() -> Option<u32> {
+    use std::sync::OnceLock;
+    static EUID: OnceLock<Option<u32>> = OnceLock::new();
+    *EUID.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = fs::metadata("/proc/self") {
+                return Some(meta.uid());
+            }
+        }
+        let out = std::process::Command::new("/usr/bin/id")
+            .arg("-u")
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn open_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    const O_NOFOLLOW: i32 = 0;
+
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).open(path)
+}
+
+pub(crate) fn read_bounded(file: fs::File, max_bytes: usize, label: &Path) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(CoreError::Config(format!(
+            "config file exceeds {max_bytes} byte limit: {}",
+            label.display()
+        )));
+    }
+    Ok(buf)
+}
+
 impl WingwalkConfig {
     /// Parses and validates a TOML configuration string.
     pub fn from_toml_str(input: &str) -> Result<Self> {
         let cfg: Self = toml::from_str(input)?;
+        if cfg.schema_version == 0 || cfg.schema_version > CONFIG_SCHEMA_VERSION {
+            return Err(CoreError::Config(format!(
+                "unsupported schema_version {}: expected 1..={CONFIG_SCHEMA_VERSION}",
+                cfg.schema_version
+            )));
+        }
         validate_command_argv("repair.verify_cmd", cfg.repair.verify_cmd.as_ref())?;
         validate_command_argv("repair.build_cmd", cfg.repair.build_cmd.as_ref())?;
         validate_command_argv("repair.deploy_cmd", cfg.repair.deploy_cmd.as_ref())?;
         validate_command_argv("repair.relaunch_cmd", cfg.repair.relaunch_cmd.as_ref())?;
+        validate_command_argv("voice.stt_cmd", cfg.voice.stt_cmd.as_ref())?;
+        let mut ids = std::collections::BTreeSet::new();
+        for seat in &cfg.council.seats {
+            if seat.id.trim().is_empty()
+                || !ids.insert(&seat.id)
+                || seat.timeout_secs.is_some_and(|s| !(1..=3600).contains(&s))
+                || seat.model.as_ref().is_some_and(|m| {
+                    m.is_empty() || m.starts_with('-') || m.chars().any(char::is_whitespace)
+                })
+            {
+                return Err(CoreError::Config(
+                    "invalid or duplicate council seat, timeout or model".into(),
+                ));
+            }
+        }
+        if cfg.council.default_seat_count == Some(0)
+            || [
+                cfg.council.fast_timeout_secs,
+                cfg.council.collaborate_timeout_secs,
+                cfg.council.murderboard_timeout_secs,
+                cfg.council.heartbeat_secs,
+                cfg.council.checkin_warn_secs,
+            ]
+            .iter()
+            .any(|s| !(1..=86400).contains(s))
+        {
+            return Err(CoreError::Config("invalid council count or timeout".into()));
+        }
+        for origin in &cfg.bridge.allow_origins {
+            // Bridge CORS stays strictly local: loopback origins or exact extension origins only.
+            if validate_loopback_origin(origin).is_err() {
+                validate_chrome_extension_origin(origin).map_err(|_| {
+                    CoreError::Config(format!(
+                        "`bridge.allow_origins` entry `{origin}` must be a loopback origin or \
+                         chrome-extension://<32-char-id>"
+                    ))
+                })?;
+            }
+        }
+        for st in &cfg.streamed_targets {
+            validate_streamed_frame_url("streamed_targets.frame_url", &st.frame_url)?;
+        }
         for site in &cfg.sites {
             validate_command_argv("sites.verify_cmd", site.verify_cmd.as_ref())?;
             validate_command_argv("sites.build_cmd", site.build_cmd.as_ref())?;
             validate_command_argv("sites.deploy_cmd", site.deploy_cmd.as_ref())?;
             validate_command_argv("sites.relaunch_cmd", site.relaunch_cmd.as_ref())?;
+            for origin in &site.origins {
+                validate_web_origin(origin)?;
+            }
+            if let Some(ref st) = site.streamed {
+                validate_streamed_frame_url("sites.streamed.frame_url", &st.frame_url)?;
+            }
             if let Some(ref ssh) = site.ssh {
                 validate_ssh_host(&ssh.host)?;
                 if let Some(ref user) = ssh.user {
@@ -639,15 +915,25 @@ impl WingwalkConfig {
         Ok(cfg)
     }
 
-    /// Loads a trusted `wingwalk.toml` file from disk, refusing symlinks and group/world-writable files.
+    /// Loads a trusted `wingwalk.toml` file from disk via `O_NOFOLLOW` + `fstat`, refusing
+    /// symlinks, non-regular files, oversized configs (>1 MiB), foreign owners, and
+    /// group/world-writable files.
     pub fn load_trusted(path: &Path) -> Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
+        let pre_meta = fs::symlink_metadata(path)?;
+        if pre_meta.file_type().is_symlink() {
             return Err(CoreError::Config(format!(
                 "refusing to load symlinked config: {}",
                 path.display()
             )));
         }
+        if !pre_meta.is_file() {
+            return Err(CoreError::Config(format!(
+                "refusing non-regular config file: {}",
+                path.display()
+            )));
+        }
+        let file = open_file_nofollow(path)?;
+        let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(CoreError::Config(format!(
                 "refusing non-regular config file: {}",
@@ -656,15 +942,30 @@ impl WingwalkConfig {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             if (meta.permissions().mode() & 0o022) != 0 {
                 return Err(CoreError::Config(format!(
                     "refusing to load group/world-writable config file: {}",
                     path.display()
                 )));
             }
+            let Some(euid) = current_euid() else {
+                return Err(CoreError::Config(
+                    "unable to determine effective user ID for config ownership check".into(),
+                ));
+            };
+            let owner = meta.uid();
+            if owner != euid && owner != 0 {
+                return Err(CoreError::Config(format!(
+                    "refusing config owned by uid {owner} (expected {euid} or root): {}",
+                    path.display()
+                )));
+            }
         }
-        let body = fs::read_to_string(path)?;
+        let bytes = read_bounded(file, MAX_TRUSTED_CONFIG_BYTES, path)?;
+        let body = String::from_utf8(bytes)
+            .map_err(|e| CoreError::Config(format!("config is not valid UTF-8: {e}")))?;
+        let (body, _) = crate::migrate::migrate_v1_wingwalk_toml(&body)?;
         let mut cfg = Self::from_toml_str(&body)?;
         if cfg.wingwalk.workspace == Path::new(".")
             && let Some(parent) = path.parent()
@@ -678,5 +979,138 @@ impl WingwalkConfig {
     /// Serializes this configuration as formatted TOML.
     pub fn to_toml_pretty(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::random_hex;
+
+    #[test]
+    fn webauthn_defaults_fail_closed_and_bridge_debug_redacts_token() {
+        let cfg = WingwalkConfig::default();
+        assert_eq!(cfg.webauthn.mode, WebAuthnMode::Strict);
+        assert_eq!(cfg.webauthn.auth_tier, AuthTier::HardwareKeyStrict);
+        assert!(cfg.webauthn.trust_anchors_pem_path.is_none());
+        assert!(cfg.webauthn.pinned_leaf_fingerprints_sha256.is_empty());
+        assert!(!cfg.repair.auto_test_in_worktree);
+
+        let b = BridgeConfig {
+            token: Some("super-secret-bearer-token".into()),
+            ..Default::default()
+        };
+        let dbg = format!("{b:?}");
+        assert!(!dbg.contains("super-secret-bearer-token"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn from_toml_str_validates_schema_version_origins_frame_url_and_stt_cmd() {
+        assert!(WingwalkConfig::from_toml_str("schema_version = 99\n").is_err());
+        assert!(WingwalkConfig::from_toml_str("schema_version = 0\n").is_err());
+        assert!(WingwalkConfig::from_toml_str("[voice]\nstt_cmd = []\n").is_err());
+        assert!(
+            WingwalkConfig::from_toml_str("[bridge]\nallow_origins = [\"https://evil.test\"]\n")
+                .is_err()
+        );
+        // Remote site origins are legitimate targets; bridge CORS stays loopback/extension-only.
+        assert!(
+            WingwalkConfig::from_toml_str(
+                "[[sites]]\nname = \"s\"\norigins = [\"https://staging.example.com\"]\n"
+            )
+            .is_ok()
+        );
+        for bad_site_origin in [
+            "https://user@example.com",
+            "https://example.com/path",
+            "https://example.com:0",
+        ] {
+            assert!(
+                WingwalkConfig::from_toml_str(&format!(
+                    "[[sites]]\nname = \"s\"\norigins = [\"{bad_site_origin}\"]\n"
+                ))
+                .is_err(),
+                "expected rejection for site origin `{bad_site_origin}`"
+            );
+        }
+        assert!(
+            WingwalkConfig::from_toml_str(
+                "[bridge]\nallow_origins = [\"chrome-extension://abcdefghijklmnopabcdefghijklmnop\"]\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            WingwalkConfig::from_toml_str(
+                "[bridge]\nallow_origins = [\"https://staging.example.com\"]\n"
+            )
+            .is_err()
+        );
+        assert!(
+            WingwalkConfig::from_toml_str(
+                "[[streamed_targets]]\nframe_url = \"http://169.254.169.254/latest/meta-data\"\n"
+            )
+            .is_err()
+        );
+        assert!(WingwalkConfig::from_toml_str("[[streamed_targets]]\nframe_url = \"\"\n").is_err());
+
+        let valid = WingwalkConfig::from_toml_str(
+            r#"
+schema_version = 2
+[bridge]
+allow_origins = ["http://localhost:3000"]
+[voice]
+stt_cmd = ["whisper", "--model", "base"]
+[webauthn]
+auth_tier = "platform_passkey"
+trust_anchors_pem_path = "/etc/wingwalk/roots.pem"
+pinned_leaf_fingerprints_sha256 = ["deadbeef"]
+[[sites]]
+name = "tv"
+kind = "streamed"
+origins = ["http://127.0.0.1:8080"]
+[sites.streamed]
+frame_url = "http://127.0.0.1:18765/frame"
+"#,
+        )
+        .unwrap();
+        assert_eq!(valid.webauthn.mode, WebAuthnMode::Strict);
+        assert_eq!(valid.webauthn.auth_tier, AuthTier::PlatformPasskey);
+        assert_eq!(
+            valid.webauthn.trust_anchors_pem_path.as_deref(),
+            Some("/etc/wingwalk/roots.pem")
+        );
+        assert_eq!(
+            valid.webauthn.pinned_leaf_fingerprints_sha256,
+            vec!["deadbeef"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_trusted_rejects_symlinks_world_writable_and_oversized_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("wingwalk-cfg-test-{}", random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join("wingwalk.toml");
+        fs::write(&real, "schema_version = 2\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(WingwalkConfig::load_trusted(&real).is_ok());
+
+        let link = dir.join("link.toml");
+        symlink(&real, &link).unwrap();
+        assert!(WingwalkConfig::load_trusted(&link).is_err());
+
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(WingwalkConfig::load_trusted(&real).is_err());
+
+        let big = dir.join("big.toml");
+        fs::write(&big, vec![b'#'; MAX_TRUSTED_CONFIG_BYTES + 16]).unwrap();
+        fs::set_permissions(&big, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(WingwalkConfig::load_trusted(&big).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

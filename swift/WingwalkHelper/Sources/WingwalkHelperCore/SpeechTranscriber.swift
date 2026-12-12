@@ -107,6 +107,24 @@ public enum SpeechTranscriberError: Error, Sendable, Equatable, CustomStringConv
 
 /// On-device macOS `SFSpeechRecognizer` wrapper absorbing the legacy runtime-JIT Swift from `src/voice.rs`.
 public enum SpeechTranscriber {
+    /// Creates a dedicated serial background `OperationQueue` for `SFSpeechRecognizer` callbacks
+    /// so synchronous CLI waits (`DispatchGroup.wait` on the main thread) never deadlock on `OperationQueue.main`.
+    public static func makeBackgroundRecognitionQueue() -> OperationQueue {
+        let q = OperationQueue()
+        q.name = "io.wingwalk.speech-recognition"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        return q
+    }
+
+    /// Assigns a dedicated serial background queue to `recognizer.queue` (never `OperationQueue.main`).
+    @discardableResult
+    public static func configureBackgroundQueue(for recognizer: SFSpeechRecognizer) -> OperationQueue {
+        let q = makeBackgroundRecognitionQueue()
+        recognizer.queue = q
+        return q
+    }
+
     /// Pure fail-closed check verifying on-device recognition is both required by policy and supported.
     public static func validateOnDeviceCapability(
         supportsOnDevice: Bool,
@@ -137,12 +155,15 @@ public enum SpeechTranscriber {
         for tok in tokens {
             let cleaned = tok.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleaned.isEmpty { continue }
-            let sMs = UInt64(max(0.0, tok.timestampSec * 1000.0).rounded())
-            let eMs = UInt64(max(0.0, (tok.timestampSec + max(0.0, tok.durationSec)) * 1000.0).rounded())
+            guard tok.timestampSec.isFinite else { continue }
+            let durSec = tok.durationSec.isFinite ? max(0.0, tok.durationSec) : 0.0
+            let sMs = UInt64(min(Double(UInt64.max / 2), max(0.0, tok.timestampSec * 1000.0)).rounded())
+            let eMs = UInt64(min(Double(UInt64.max / 2), max(0.0, (tok.timestampSec + durSec) * 1000.0)).rounded())
 
+            let (gapLimit, gapOverflow) = curEndMs.addingReportingOverflow(policy.pauseGapMs)
             if curWords.isEmpty {
                 curStartMs = sMs
-            } else if sMs > curEndMs + policy.pauseGapMs || curWords.count >= policy.maxWordsPerSegment {
+            } else if (!gapOverflow && sMs > gapLimit) || curWords.count >= policy.maxWordsPerSegment {
                 let avgConf: Float? = curConfCount > 0 ? (curConfSum / Float(curConfCount)) : nil
                 out.append(SpeechSegment(
                     startMs: curStartMs,
@@ -251,6 +272,10 @@ public enum SpeechTranscriber {
                 onDevice: true
             )
         }
+        // CRITICAL: SFSpeechRecognizer.queue defaults to OperationQueue.main; without a dedicated
+        // background OperationQueue, doneGroup.wait() on the CLI main thread deadlocks until timeout.
+        let bgQueue = configureBackgroundQueue(for: recognizer)
+        _ = bgQueue
         guard recognizer.isAvailable else {
             return SpeechTranscriptionPayload(
                 text: "",

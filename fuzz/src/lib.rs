@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::BufReader;
 use wingwalk_auth::{
-    AttestationPolicy, RegistrationVerifyInput, encode_b64url, parse_cose_es256_pubkey,
-    parse_pem_certs, parse_x509_der, verify_registration,
+    AssertionVerifyInput, AttestationPolicy, EnrolledKey, RegistrationVerifyInput, encode_b64url,
+    parse_cose_es256_pubkey, parse_pem_certs, parse_x509_der, verify_assertion, verify_cert_chain,
+    verify_registration,
 };
 use wingwalk_bridge::{
     PRE_AUTH_MAX_BODY_BYTES, read_bounded_body, read_request_head, validate_loopback_host_header,
@@ -52,39 +53,105 @@ pub fn fuzz_http_parser_once(data: &[u8]) {
     });
 }
 
-/// 2. `wingwalk-auth` CBOR COSE ES256 key, X.509 DER TLV / PEM, and registration verifier.
+/// 2. `wingwalk-auth` CBOR COSE ES256 key, X.509 DER TLV / PEM, chain, registration, and assertion verifiers.
 pub fn fuzz_webauthn_cbor_x5c_once(data: &[u8]) {
     let _ = parse_cose_es256_pubkey(data);
-    let _ = parse_x509_der(data);
+    if let Ok(parsed) = parse_x509_der(data) {
+        let _ = verify_cert_chain(&[data.to_vec()], &[parsed], 1_767_225_600);
+    }
 
     if let Ok(as_text) = std::str::from_utf8(data) {
         let _ = parse_pem_certs(as_text);
     }
 
-    // Split fuzz bytes into attestationObject + clientDataJSON to exercise full registration path.
+    let policy = AttestationPolicy::default();
+    let challenge = "fuzz-challenge";
+    let rp_id = "localhost";
+    let origin = "http://localhost:8080";
+
+    // Path A: Valid `clientDataJSON` so arbitrary fuzz bytes directly reach `decode_cbor_exact`,
+    // `authData`, COSE key parsing, `x5c` extraction, and `verify_attestation`.
+    let valid_create_cd = format!(
+        r#"{{"type":"webauthn.create","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+    );
+    let valid_create_cd_b64 = encode_b64url(valid_create_cd.as_bytes());
+    let full_att_b64 = encode_b64url(data);
+    let _ = verify_registration(&RegistrationVerifyInput {
+        label: "fuzz-key",
+        attestation_object_b64url: &full_att_b64,
+        client_data_json_b64url: &valid_create_cd_b64,
+        transports: &[],
+        expected_challenge_b64url: challenge,
+        expected_rp_id: rp_id,
+        expected_origin: origin,
+        require_uv: true,
+        attestation_policy: &policy,
+        now_unix_secs: 1_767_225_600,
+    });
+
+    // Path B: Split fuzz bytes into attestationObject + untrusted clientDataJSON.
     let split = data.len() / 2;
     let att_b64 = encode_b64url(&data[..split]);
     let cd_b64 = encode_b64url(&data[split..]);
-    let policy = AttestationPolicy::default();
-    let input = RegistrationVerifyInput {
+    let _ = verify_registration(&RegistrationVerifyInput {
         label: "fuzz-key",
         attestation_object_b64url: &att_b64,
         client_data_json_b64url: &cd_b64,
         transports: &[],
-        expected_challenge_b64url: "fuzz-challenge",
-        expected_rp_id: "localhost",
-        expected_origin: "http://localhost:8080",
+        expected_challenge_b64url: challenge,
+        expected_rp_id: rp_id,
+        expected_origin: origin,
         require_uv: true,
         attestation_policy: &policy,
         now_unix_secs: 1_767_225_600,
+    });
+
+    // Path C: Exercise `verify_assertion` with valid `clientDataJSON` against fuzzed authData + sig.
+    let valid_get_cd = format!(
+        r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+    );
+    let valid_get_cd_b64 = encode_b64url(valid_get_cd.as_bytes());
+    let dummy_key = EnrolledKey {
+        id: "fuzz-k".into(),
+        label: "Fuzz".into(),
+        credential_id_b64url: "ZnV6eg".into(),
+        pubkey_sec1_hex: "04\
+6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296\
+4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+            .into(),
+        aaguid_hex: "00000000000000000000000000000000".into(),
+        sign_count: 0,
+        transports: Vec::new(),
+        enrolled_at_utc: "2026-01-01T00:00:00Z".into(),
+        auth_tier: wingwalk_protocol::AuthTier::HardwareKeyStrict,
+        attestation_verified: true,
+        legacy_unattested: false,
+        attestation_cert_sha256: None,
     };
-    let _ = verify_registration(&input);
+    let _ = verify_assertion(
+        &dummy_key,
+        &AssertionVerifyInput {
+            credential_id_b64url: "ZnV6eg",
+            authenticator_data_b64url: &att_b64,
+            client_data_json_b64url: &valid_get_cd_b64,
+            signature_b64url: &cd_b64,
+            expected_challenge_b64url: challenge,
+            expected_rp_id: rp_id,
+            expected_origin: origin,
+            require_uv: true,
+            policy_tier: wingwalk_protocol::AuthTier::HardwareKeyStrict,
+        },
+    );
 }
 
 /// 3. `wingwalk-repair` Myers O(ND) diff generator, hunk parser, risk classifier & path/hygiene gates.
 pub fn fuzz_unified_diff_once(data: &[u8]) {
     // Cap raw fuzz slice length to keep worst-case O(ND) inputs bounded during rapid fuzzing.
     let bounded = &data[..data.len().min(4096)];
+    let raw_all = String::from_utf8_lossy(bounded);
+    // Fuzz raw untrusted unified diff bytes directly (not only self-generated diffs!).
+    let _ = parse_unified_diff_lines(&raw_all);
+
     let split = bounded.len() / 2;
     let old_s = String::from_utf8_lossy(&bounded[..split]);
     let new_s = String::from_utf8_lossy(&bounded[split..]);
@@ -133,11 +200,11 @@ pub fn fuzz_wwp2_framing_once(data: &[u8]) {
         }
     }
 
-    // Split-chunk feed (5-byte chunks) must produce identical frame sequence on valid prefixes.
+    // Split-chunk feed (1-byte chunks) must match whole-buffer frames AND error status.
     let mut split = Wwp2StreamDecoder::new(WWP2_MAX_FRAME_BYTES);
     let mut split_frames = Vec::new();
     let mut split_err = false;
-    for chunk in data.chunks(5) {
+    for chunk in data.chunks(1) {
         split.push_bytes(chunk);
         loop {
             match split.next_frame() {
@@ -154,10 +221,14 @@ pub fn fuzz_wwp2_framing_once(data: &[u8]) {
         }
     }
 
-    if !whole_err && !split_err {
+    if data.len() <= WWP2_MAX_FRAME_BYTES {
+        assert_eq!(
+            whole_err, split_err,
+            "WWP2 framing error outcome must be invariant to 1-byte chunk boundaries"
+        );
         assert_eq!(
             whole_frames, split_frames,
-            "WWP2 framing must be invariant to chunk boundaries"
+            "WWP2 framing decoded frames must be invariant to 1-byte chunk boundaries"
         );
     }
 }

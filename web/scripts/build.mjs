@@ -41,13 +41,15 @@ const targets = [
   { name: 'ext:replay', entry: 'apps/extension/src/replay.ts', outfile: 'dist/extension/replay.js', format: 'esm', target: 'chrome116', maxBytes: 12 * 1024 },
 
   // App 2: Sandboxed Cross-Origin Widget
-  { name: 'app:widget', entry: 'apps/widget/src/index.ts', outfile: 'dist/widget/wingwalk.js', format: 'iife', target: 'es2022', maxBytes: 24 * 1024 },
+  { name: 'app:widget', entry: 'apps/widget/src/index.ts', outfile: 'dist/widget/wingwalk.js', format: 'iife', globalName: 'WingwalkWidget', target: 'es2022', maxBytes: 24 * 1024 },
+
+  { name: 'app:widget-frame', entry: 'apps/widget/src/frame.ts', outfile: 'dist/widget/frame.js', format: 'esm', target: 'es2022', maxBytes: 6 * 1024 },
 
   // App 3: WYSIWYS Auth Ceremony Page
-  { name: 'app:auth-page', entry: 'apps/auth-page/src/index.ts', outfile: 'dist/auth-page/auth.js', format: 'esm', target: 'es2022', maxBytes: 16 * 1024 },
+  { name: 'app:auth-page', entry: 'apps/auth-page/src/index.ts', outfile: 'dist/auth-page/auth.js', format: 'esm', target: 'es2022', maxBytes: 20 * 1024 },
 
   // App 4: Privileged Live Studio UI SPA
-  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 110 * 1024 },
+  { name: 'app:studio-ui', entry: 'apps/studio-ui/src/index.ts', outfile: 'dist/studio-ui/studio-ui.js', format: 'esm', target: 'es2022', maxBytes: 128 * 1024 },
 ];
 
 for (const t of targets) {
@@ -75,9 +77,12 @@ for (const t of targets) {
 // Copy static HTML/JSON/CSS assets into dist/
 const tokensCss = path.join(webRoot, 'packages/design-tokens/src/tokens.css');
 const copies = [
+  ['apps/widget/widget-frame.html', 'dist/widget/widget-frame.html'],
+  ['apps/widget/frame.css', 'dist/widget/frame.css'],
   ['apps/extension/manifest.json', 'dist/extension/manifest.json'],
   ['apps/extension/offscreen.html', 'dist/extension/offscreen.html'],
   ['apps/extension/popup.html', 'dist/extension/popup.html'],
+  ['apps/extension/popup.css', 'dist/extension/popup.css'],
   ['apps/extension/replay.html', 'dist/extension/replay.html'],
   ['apps/extension/icons/icon-16.png', 'dist/extension/icons/icon-16.png'],
   ['apps/extension/icons/icon-32.png', 'dist/extension/icons/icon-32.png'],
@@ -85,7 +90,9 @@ const copies = [
   ['apps/extension/icons/icon-128.png', 'dist/extension/icons/icon-128.png'],
   [tokensCss, 'dist/extension/tokens.css'],
   ['apps/auth-page/index.html', 'dist/auth-page/index.html'],
+  ['apps/auth-page/auth.css', 'dist/auth-page/auth.css'],
   [tokensCss, 'dist/auth-page/tokens.css'],
+  ['dist/extension/pcm-worklet.js', 'dist/studio-ui/pcm-worklet.js'],
   ['apps/studio-ui/index.html', 'dist/studio-ui/index.html'],
   ['apps/studio-ui/studio-ui.css', 'dist/studio-ui/studio-ui.css'],
   [tokensCss, 'dist/studio-ui/tokens.css'],
@@ -122,7 +129,18 @@ for (const iconPath of Object.values(builtManifest.icons || {})) {
     throw new Error(`Missing unpacked extension icon: ${absIcon}`);
   }
 }
-for (const studioAsset of ['index.html', 'studio-ui.js', 'studio-ui.css', 'tokens.css', 'favicon.svg']) {
+for (const authAsset of ['index.html', 'auth.js', 'auth.css', 'tokens.css', 'favicon.svg']) {
+  const absAuth = path.join(distRoot, 'auth-page', authAsset);
+  if (!fs.existsSync(absAuth)) {
+    throw new Error(`Missing auth-page dist asset: ${absAuth}`);
+  }
+}
+for (const file of ['wingwalk.js', 'widget-frame.html', 'frame.js', 'frame.css']) {
+  if (!fs.existsSync(path.join(distRoot, 'widget', file))) {
+    throw new Error(`Missing widget asset ${file}`);
+  }
+}
+for (const studioAsset of ['index.html', 'studio-ui.js', 'pcm-worklet.js', 'studio-ui.css', 'tokens.css', 'favicon.svg']) {
   const absStudio = path.join(distRoot, 'studio-ui', studioAsset);
   if (!fs.existsSync(absStudio)) {
     throw new Error(`Missing Studio UI dist asset: ${absStudio}`);

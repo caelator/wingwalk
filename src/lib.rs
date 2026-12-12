@@ -2,8 +2,9 @@
 
 //! Wingwalk v2 facade crate (`#![forbid(unsafe_code)]`).
 //!
-//! Unifies the 18 modular Wingwalk workspace crates behind a lean public surface and provides
-//! the 2-line `egui` embeddable plugin ([`WingwalkPlugin`], enabled by the default `egui` feature).
+//! Unifies the 16 library Wingwalk workspace crates behind a lean feature-gated public surface
+//! and provides the 2-line `egui` embeddable plugin ([`WingwalkPlugin`], enabled by the default
+//! `egui` feature).
 //!
 //! ## 2-Line `egui` Quickstart
 //! ```no_run
@@ -18,15 +19,24 @@
 //! `release-embed` feature is explicitly enabled. Setting `WINGWALK_DISABLED=1` disables the
 //! overlay at runtime in all build profiles.
 
-pub use wingwalk_auth as auth;
-pub use wingwalk_core as core;
-pub use wingwalk_council as council;
-pub use wingwalk_media as media;
-pub use wingwalk_platform as platform;
 pub use wingwalk_protocol as protocol;
-pub use wingwalk_repair as repair;
-pub use wingwalk_sandbox as sandbox;
 pub use wingwalk_tokens as tokens;
+
+#[cfg(feature = "runtime")]
+pub use wingwalk_auth as auth;
+#[cfg(feature = "runtime")]
+pub use wingwalk_core as core;
+#[cfg(feature = "runtime")]
+pub use wingwalk_council as council;
+#[cfg(feature = "runtime")]
+pub use wingwalk_media as media;
+#[cfg(feature = "runtime")]
+pub use wingwalk_platform as platform;
+#[cfg(feature = "runtime")]
+pub use wingwalk_repair as repair;
+#[cfg(feature = "runtime")]
+pub use wingwalk_sandbox as sandbox;
+#[cfg(feature = "runtime")]
 pub use wingwalk_watch as watch;
 
 #[cfg(feature = "bridge")]
@@ -42,10 +52,10 @@ pub use wingwalk_studio as studio;
 #[cfg(feature = "transports")]
 pub use wingwalk_transports as transports;
 
-/// Environment variable that disables [`WingwalkPlugin`] at runtime when set to `1`, `true`, or `yes`.
+/// Environment variable that disables [`WingwalkPlugin`] at runtime when set to `1`, `true`, `yes`, or `on`.
 pub const DISABLED_ENV_VAR: &str = "WINGWALK_DISABLED";
 
-/// Returns `true` when `WINGWALK_DISABLED` is set to a truthy value (`1`, `true`, `yes`).
+/// Returns `true` when `WINGWALK_DISABLED` is set to a truthy value (`1`, `true`, `yes`, or `on`).
 #[must_use]
 pub fn is_env_disabled() -> bool {
     std::env::var(DISABLED_ENV_VAR)

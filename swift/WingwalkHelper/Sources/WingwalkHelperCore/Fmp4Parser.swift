@@ -78,12 +78,21 @@ public struct FragmentSample: Sendable, Equatable {
     public let size: UInt32
     public let ctsOffset: Int64
     public let isSync: Bool
+    /// Explicit `trun` `data_offset` (relative to `moof` start) for the first sample of a `trun` run.
+    public let dataOffsetOverride: Int?
 
-    public init(duration: UInt32, size: UInt32, ctsOffset: Int64, isSync: Bool) {
+    public init(
+        duration: UInt32,
+        size: UInt32,
+        ctsOffset: Int64,
+        isSync: Bool,
+        dataOffsetOverride: Int? = nil
+    ) {
         self.duration = duration
         self.size = size
         self.ctsOffset = ctsOffset
         self.isSync = isSync
+        self.dataOffsetOverride = dataOffsetOverride
     }
 }
 
@@ -273,14 +282,15 @@ public enum Fmp4Parser {
                                         if sp + 8 <= sChild.end {
                                             for entry in iterBoxes(moov, start: sp + 8, end: sChild.end) {
                                                 if entry.type == "avc1" || entry.type == "avc3" || entry.type == "hvc1" || entry.type == "hev1" {
-                                                    let ep = entry.start
-                                                    if ep + 86 <= entry.end {
-                                                        width = readU16BE(moov, ep + 32)
-                                                        height = readU16BE(moov, ep + 34)
+                                                    // Use `entry.payloadStart` (handles both 8-byte standard and 16-byte extended-size boxes).
+                                                    let ep = entry.payloadStart
+                                                    if ep + 78 <= entry.end {
+                                                        width = readU16BE(moov, ep + 24)
+                                                        height = readU16BE(moov, ep + 26)
                                                         let isHevc = (entry.type == "hvc1" || entry.type == "hev1")
                                                         let wantAtom = isHevc ? "hvcC" : "avcC"
                                                         codecType = isHevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
-                                                        for sub in iterBoxes(moov, start: ep + 86, end: entry.end)
+                                                        for sub in iterBoxes(moov, start: ep + 78, end: entry.end)
                                                             where sub.type == wantAtom
                                                         {
                                                             configAtomKey = wantAtom
@@ -397,9 +407,11 @@ public enum Fmp4Parser {
                 let rawCount = readU32BE(buf, p + 4)
                 var cur = p + 8
 
+                var trunDataOffset: Int?
                 if (flags & 0x000001) != 0 {
                     guard cur + 4 <= trun.end else { throw Fmp4ParseError.truncatedTrun }
                     let off = Int(readI32BE(buf, cur))
+                    trunDataOffset = off
                     if firstDataOffset == nil {
                         firstDataOffset = off
                     }
@@ -468,7 +480,8 @@ public enum Fmp4Parser {
                         duration: dur,
                         size: sz,
                         ctsOffset: cts,
-                        isSync: !nonSync
+                        isSync: !nonSync,
+                        dataOffsetOverride: idx == 0 ? trunDataOffset : nil
                     ))
                 }
             }

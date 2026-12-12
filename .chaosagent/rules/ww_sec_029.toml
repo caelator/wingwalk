@@ -1,0 +1,25 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-029"
+
+[[rules]]
+id = "WW-SEC-029"
+title = "Consume WebAuthn gate approvals for the requesting origin"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.consume_gate_approval\s*\('
+require_file_matches = 'BridgeRuntime|BridgeServer'
+skip_tests = true
+summary = "An origin-blind consumer can accept a valid authorization issued to another client."
+remediation = "Use consume_gate_approval_for_origin with the authenticated caller and the full action tuple."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "fn gate(rt: &BridgeRuntime) { rt.webauthn.consume_gate_approval(tok, intent, site, id, digest, tier)?; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-bridge/src/server.rs"
+code = "fn gate(rt: &BridgeRuntime) { rt.webauthn.consume_gate_approval_for_origin(tok, &auth.caller_origin, intent, site, id, digest, tier)?; }"

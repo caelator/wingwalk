@@ -1,16 +1,17 @@
 import type { Diagnosis, ExplainSessionDto } from '@wingwalk/protocol';
 
 export interface CouncilDrawerCallbacks {
+  readonly role?: 'region' | 'dialog';
   readonly onSubmitQuestionAnswer?: (answer: string) => void;
   readonly onMurderboardAckChange?: (acknowledged: boolean) => void;
-  readonly onStageRepair?: (overrideMurderboard: boolean) => void;
+  readonly onStageRepair?: () => void;
   readonly onCheckin?: (action: 'extend' | 'proceed' | 'cancel', extraSecs?: number) => void;
 }
 
 /**
  * Dissent-First Council Drawer:
  * - Renders `session.idleWarning` + `Keep Waiting` / `Proceed` / `Cancel` controls during `loading`.
- * - Renders `diagnosis.murderboardObjections` (including `counterexample`) + explicit ack gate.
+ * - Renders `diagnosis.murderboardObjections` (including `counterexample`).
  * - Renders `diagnosis.questionForUser` with Enter-to-submit reply input preserved across SSE ticks.
  * - Renders individual `diagnosis.seatNotes` for transparent deliberation.
  */
@@ -31,8 +32,10 @@ export class DissentFirstCouncilDrawer {
   private readonly seatNotesSection: HTMLDivElement;
   private readonly actionSection: HTMLDivElement;
   private lastDiagnosisSig = '';
+  private lastCanonicalId = '';
   private murderboardAck = false;
   private currentDiagnosis: Diagnosis | null = null;
+  private lastMutationsEnabled = false;
 
   constructor(doc: Document, callbacks: CouncilDrawerCallbacks = {}) {
     this.doc = doc;
@@ -40,7 +43,7 @@ export class DissentFirstCouncilDrawer {
 
     const drawer = doc.createElement('section');
     drawer.className = 'ww-drawer ww-interactive';
-    drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('role', callbacks.role ?? 'region');
     drawer.setAttribute('aria-label', 'Wingwalk AI Council');
 
     this.statusSection = doc.createElement('div');
@@ -147,15 +150,44 @@ export class DissentFirstCouncilDrawer {
     return this.murderboardAck;
   }
 
+  setMurderboardAcknowledged(acknowledged: boolean): void {
+    if (this.murderboardAck === acknowledged) return;
+    this.murderboardAck = acknowledged;
+    this.lastDiagnosisSig = '';
+    if (this.currentDiagnosis) {
+      this.renderActions(this.currentDiagnosis, this.lastMutationsEnabled);
+    }
+  }
+
   /**
    * Incremental update safe to call on every 250ms SSE tick without touching `questionInput` focus.
    */
   updateSession(session: ExplainSessionDto | null, mutationsEnabled: boolean): void {
+    this.lastMutationsEnabled = mutationsEnabled;
     if (!session) {
       this.statusTextEl.textContent = 'Ready for inspection.';
       this.idleWarningEl.hidden = true;
       this.checkinControlsEl.hidden = true;
+      this.headlineEl.textContent = '';
+      this.summaryEl.textContent = '';
+      this.questionSection.hidden = true;
+      this.questionPromptEl.textContent = '';
+      this.objectionsSection.hidden = true;
+      this.objectionsSection.replaceChildren();
+      this.seatNotesSection.hidden = true;
+      this.seatNotesSection.replaceChildren();
+      this.actionSection.replaceChildren();
+      this.lastDiagnosisSig = '';
+      this.lastCanonicalId = '';
+      this.currentDiagnosis = null;
+      this.murderboardAck = false;
       return;
+    }
+
+    if (session.canonicalId !== this.lastCanonicalId) {
+      this.lastCanonicalId = session.canonicalId;
+      this.murderboardAck = false;
+      this.lastDiagnosisSig = '';
     }
 
     if (session.loading) {
@@ -186,16 +218,18 @@ export class DissentFirstCouncilDrawer {
     this.currentDiagnosis = diag;
     const sig = diag
       ? JSON.stringify({
+          id: session.canonicalId,
           h: diag.headline,
           w: diag.whatHappened,
           q: diag.questionForUser,
           b: diag.murderboardBlocked,
           o: diag.murderboardObjections,
-          n: diag.seatNotes.length,
+          n: diag.seatNotes.map((sn) => `${sn.seatId}:${sn.summary}`),
           c: diag.canFix,
           m: mutationsEnabled,
+          a: this.murderboardAck,
         })
-      : 'none';
+      : `none:${session.canonicalId}`;
 
     if (sig === this.lastDiagnosisSig) {
       return;
@@ -217,13 +251,13 @@ export class DissentFirstCouncilDrawer {
       this.questionSection.hidden = true;
     }
 
-    // Dissent-First Murderboard Objections (including `counterexample`!) + explicit ack checkbox
+    // Dissent-First Murderboard Objections (including `counterexample`!)
     if (diag && (diag.murderboardBlocked || diag.murderboardObjections.length > 0)) {
       this.objectionsSection.hidden = false;
       this.objectionsSection.replaceChildren();
       const title = this.doc.createElement('strong');
       title.textContent = diag.murderboardBlocked
-        ? 'Murderboard Blocked (T3 Critical) — Explicit Override Required'
+        ? 'Murderboard Blocked (T3 Critical) — resolve objections before staging'
         : 'Murderboard Panelist Objections';
       this.objectionsSection.appendChild(title);
 
@@ -240,24 +274,6 @@ export class DissentFirstCouncilDrawer {
         }
       }
 
-      if (diag.murderboardBlocked) {
-        const label = this.doc.createElement('label');
-        label.style.display = 'flex';
-        label.style.alignItems = 'center';
-        label.style.gap = '6px';
-        const cb = this.doc.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = this.murderboardAck;
-        cb.addEventListener('change', () => {
-          this.murderboardAck = cb.checked;
-          this.callbacks.onMurderboardAckChange?.(cb.checked);
-          this.renderActions(diag, mutationsEnabled);
-        });
-        const txt = this.doc.createElement('span');
-        txt.textContent = 'I reviewed the Murderboard objections and accept responsibility to override.';
-        label.append(cb, txt);
-        this.objectionsSection.appendChild(label);
-      }
     } else {
       this.objectionsSection.hidden = true;
     }
@@ -289,17 +305,17 @@ export class DissentFirstCouncilDrawer {
       this.actionSection.appendChild(ro);
       return;
     }
-    const blocked = diag.murderboardBlocked && !this.murderboardAck;
+    const blocked = diag.murderboardBlocked;
     const stageBtn = this.doc.createElement('button');
     stageBtn.type = 'button';
     stageBtn.className = 'ww-btn warn';
     stageBtn.disabled = blocked;
     stageBtn.textContent = diag.murderboardBlocked
-      ? 'Override Murderboard & Preview Fix'
+      ? 'Resolve blocking objections first'
       : 'Preview Fix Safely';
     stageBtn.addEventListener('click', () => {
-      if (this.currentDiagnosis?.murderboardBlocked && !this.murderboardAck) return;
-      this.callbacks.onStageRepair?.(Boolean(this.currentDiagnosis?.murderboardBlocked && this.murderboardAck));
+      if (this.currentDiagnosis?.murderboardBlocked) return;
+      this.callbacks.onStageRepair?.();
     });
     this.actionSection.appendChild(stageBtn);
   }

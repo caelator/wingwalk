@@ -6,13 +6,10 @@
 //! Legacy `hud` subcommand is explicitly retired and rejected.
 
 use std::fs;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use wingwalk_app::{AppLaunchArgs, LauncherError, run_app};
-use wingwalk_auth::{WebAuthnManager, WebAuthnPolicy, load_keys, verify_git_signed_head};
-use wingwalk_bridge::{BridgeServer, BridgeServerConfig};
+use wingwalk_auth::{load_keys, verify_git_signed_head};
 use wingwalk_core::SystemClock;
 use wingwalk_core::config::{
     CONFIG_SCHEMA_VERSION, WebAuthnMode, WingwalkConfig, detect_stack, stack_defaults,
@@ -24,12 +21,15 @@ use wingwalk_repair::{
     DEFAULT_BACKUP_TTL_MS, SystemProcessLiveness, audit_repo_for_github_push,
     gc_orphaned_worktrees_and_backups,
 };
-use wingwalk_sandbox::{ensure_private_dir, write_private_file};
-use wingwalk_studio::{ProjectProfile, StudioActor, StudioActorHandle};
+use wingwalk_sandbox::write_private_file;
+use wingwalk_studio::CouncilRunMode;
 
 /// CLI parsing & execution errors.
 #[derive(Debug, Error)]
 pub enum CliError {
+    #[error("{0}")]
+    Help(String),
+
     #[error("{0}")]
     Usage(String),
 
@@ -112,6 +112,8 @@ pub enum CliCommand {
         port: u16,
         allow_mutations: bool,
         webauthn_mode: WebAuthnMode,
+        council_mode: CouncilRunMode,
+        print_bootstrap_token: bool,
     },
     Key {
         action: KeySubcommand,
@@ -130,6 +132,7 @@ pub enum CliCommand {
     },
     Migrate {
         config_dir: PathBuf,
+        config_dir_explicit: bool,
         workspace: Option<PathBuf>,
         dry_run: bool,
     },
@@ -137,6 +140,7 @@ pub enum CliCommand {
         workspace: PathBuf,
         journal_dir: PathBuf,
         ttl_hours: u64,
+        purge_legacy_media: bool,
     },
 }
 
@@ -154,7 +158,7 @@ where
 
     match sub {
         "hud" => Err(CliError::RetiredHudSubcommand),
-        "-h" | "--help" | "help" => Err(CliError::Usage(usage_text())),
+        "-h" | "--help" | "help" => Err(CliError::Help(usage_text())),
         "app" => parse_app(rest),
         "init" => parse_init(rest),
         "serve" => parse_serve(rest),
@@ -193,6 +197,7 @@ fn next_val<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
 
 fn parse_app(args: &[String]) -> Result<CliCommand> {
     let parsed = AppLaunchArgs::parse(args).map_err(|e| match e {
+        LauncherError::Help(msg) => CliError::Help(msg),
         LauncherError::Usage(msg) => CliError::Usage(msg),
         other => CliError::Launcher(other),
     })?;
@@ -207,7 +212,7 @@ fn parse_init(args: &[String]) -> Result<CliCommand> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
+                return Err(CliError::Help(
                     "Usage: wingwalk init [--workspace <dir>] [--output <file>] [--force]".into(),
                 ));
             }
@@ -230,12 +235,14 @@ fn parse_serve(args: &[String]) -> Result<CliCommand> {
     let mut port = 0_u16;
     let mut allow_mutations = false;
     let mut webauthn_mode = WebAuthnMode::Strict;
+    let mut council_mode = CouncilRunMode::Sim;
+    let mut print_bootstrap_token = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
-                    "Usage: wingwalk serve [--workspace <dir>] [--port <u16>] [--allow-mutations] [--webauthn-mode strict|gates-only|off]".into(),
+                return Err(CliError::Help(
+                    "Usage: wingwalk serve [--workspace <dir>] [--port <u16>] [--sim|--live] [--allow-mutations] [--webauthn-mode strict|gates-only|off] [--print-bootstrap-token]".into(),
                 ));
             }
             "--workspace" => workspace = PathBuf::from(next_val(args, &mut i, "--workspace")?),
@@ -245,10 +252,13 @@ fn parse_serve(args: &[String]) -> Result<CliCommand> {
                     .parse::<u16>()
                     .map_err(|_| CliError::Usage(format!("invalid --port `{raw}`")))?;
             }
+            "--sim" => council_mode = CouncilRunMode::Sim,
+            "--live" => council_mode = CouncilRunMode::Live,
+            "--print-bootstrap-token" => print_bootstrap_token = true,
             "--allow-mutations" => allow_mutations = true,
             "--webauthn-mode" => {
                 let raw = next_val(args, &mut i, "--webauthn-mode")?;
-                webauthn_mode = match raw {
+                webauthn_mode = match raw.to_ascii_lowercase().as_str() {
                     "strict" => WebAuthnMode::Strict,
                     "gates-only" | "gates_only" => WebAuthnMode::GatesOnly,
                     "off" => WebAuthnMode::Off,
@@ -268,6 +278,8 @@ fn parse_serve(args: &[String]) -> Result<CliCommand> {
         port,
         allow_mutations,
         webauthn_mode,
+        council_mode,
+        print_bootstrap_token,
     })
 }
 
@@ -278,7 +290,7 @@ fn parse_key(args: &[String]) -> Result<CliCommand> {
         ));
     };
     if matches!(first, "-h" | "--help") {
-        return Err(CliError::Usage(
+        return Err(CliError::Help(
             "Usage: wingwalk key <list|status> [--keys-path <file>]".into(),
         ));
     }
@@ -292,7 +304,7 @@ fn parse_key(args: &[String]) -> Result<CliCommand> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
+                return Err(CliError::Help(
                     "Usage: wingwalk key <list|status> [--keys-path <file>]".into(),
                 ));
             }
@@ -313,7 +325,7 @@ fn parse_security(args: &[String]) -> Result<CliCommand> {
         ));
     };
     if matches!(first, "-h" | "--help") {
-        return Err(CliError::Usage(
+        return Err(CliError::Help(
             "Usage: wingwalk security <audit|verify-head> [--workspace <dir>] [--allowed-signers <file>]".into(),
         ));
     }
@@ -323,7 +335,7 @@ fn parse_security(args: &[String]) -> Result<CliCommand> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
+                return Err(CliError::Help(
                     "Usage: wingwalk security <audit|verify-head> [--workspace <dir>] [--allowed-signers <file>]".into(),
                 ));
             }
@@ -361,7 +373,7 @@ fn parse_nmh_install(args: &[String]) -> Result<CliCommand> {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
+                return Err(CliError::Help(
                     "Usage: wingwalk nmh-install --extension-id <id> --binary <abs-path> [--browser all|chrome|chromium|arc|brave] [--home <dir>] [--dry-run]".into(),
                 ));
             }
@@ -405,18 +417,22 @@ fn parse_nmh_install(args: &[String]) -> Result<CliCommand> {
 
 fn parse_migrate(args: &[String]) -> Result<CliCommand> {
     let mut config_dir = default_config_dir();
+    let mut config_dir_explicit = false;
     let mut workspace = None;
     let mut dry_run = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
+                return Err(CliError::Help(
                     "Usage: wingwalk migrate [--config-dir <dir>] [--workspace <dir>] [--dry-run]"
                         .into(),
                 ));
             }
-            "--config-dir" => config_dir = PathBuf::from(next_val(args, &mut i, "--config-dir")?),
+            "--config-dir" => {
+                config_dir = PathBuf::from(next_val(args, &mut i, "--config-dir")?);
+                config_dir_explicit = true;
+            }
             "--workspace" => {
                 workspace = Some(PathBuf::from(next_val(args, &mut i, "--workspace")?))
             }
@@ -427,6 +443,7 @@ fn parse_migrate(args: &[String]) -> Result<CliCommand> {
     }
     Ok(CliCommand::Migrate {
         config_dir,
+        config_dir_explicit,
         workspace,
         dry_run,
     })
@@ -436,18 +453,20 @@ fn parse_clean(args: &[String]) -> Result<CliCommand> {
     let mut workspace = PathBuf::from(".");
     let mut journal_dir = default_config_dir().join("journal");
     let mut ttl_hours = DEFAULT_BACKUP_TTL_MS / (3600 * 1000);
+    let mut purge_legacy_media = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                return Err(CliError::Usage(
-                    "Usage: wingwalk clean [--workspace <dir>] [--journal-dir <dir>] [--ttl-hours <u64>]".into(),
+                return Err(CliError::Help(
+                    "Usage: wingwalk clean [--workspace <dir>] [--journal-dir <dir>] [--ttl-hours <u64>] [--purge-legacy-media]\nThe optional purge removes expired legacy images and speech from the entire journal, with a 24-hour minimum age.".into(),
                 ));
             }
             "--workspace" => workspace = PathBuf::from(next_val(args, &mut i, "--workspace")?),
             "--journal-dir" => {
                 journal_dir = PathBuf::from(next_val(args, &mut i, "--journal-dir")?)
             }
+            "--purge-legacy-media" => purge_legacy_media = true,
             "--ttl-hours" => {
                 let raw = next_val(args, &mut i, "--ttl-hours")?;
                 ttl_hours = raw
@@ -462,6 +481,7 @@ fn parse_clean(args: &[String]) -> Result<CliCommand> {
         workspace,
         journal_dir,
         ttl_hours,
+        purge_legacy_media,
     })
 }
 
@@ -469,6 +489,61 @@ fn default_config_dir() -> PathBuf {
     wingwalk_sandbox::home_dir()
         .map(|h| h.join(".config").join("wingwalk"))
         .unwrap_or_else(|| PathBuf::from(".wingwalk"))
+}
+
+fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(pmeta) = fs::symlink_metadata(parent)
+            && (pmeta.file_type().is_symlink() || !pmeta.is_dir())
+        {
+            return Err(CliError::Usage(format!(
+                "refusing to write under symlinked or non-directory parent: {}",
+                parent.display()
+            )));
+        }
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CliError::Usage(format!(
+                    "refusing to overwrite symlink or non-regular file: {}",
+                    dest.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wingwalk");
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", random_hex(6)));
+    write_private_file(&tmp, bytes)?;
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn format_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for w in warnings {
+        out.push_str("\n  warning: ");
+        out.push_str(w);
+    }
+    out
 }
 
 /// Executes a parsed [`CliCommand`] synchronously or against the provided runtime for long-lived commands.
@@ -495,18 +570,14 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
             let dest = output
                 .clone()
                 .unwrap_or_else(|| workspace.join("wingwalk.toml"));
-            if dest.exists() && !force {
+            if fs::symlink_metadata(&dest).is_ok() && !force {
                 return Err(CliError::Usage(format!(
                     "refusing to overwrite existing {} (pass --force)",
                     dest.display()
                 )));
             }
             let rendered = toml::to_string_pretty(&cfg)?;
-            if dest.exists() {
-                fs::write(&dest, rendered.as_bytes())?;
-            } else {
-                write_private_file(&dest, rendered.as_bytes())?;
-            }
+            write_private_file_atomic(&dest, rendered.as_bytes())?;
             Ok(format!(
                 "Initialized v{CONFIG_SCHEMA_VERSION} config ({preset:?}) at {}",
                 dest.display()
@@ -531,12 +602,17 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
             SecuritySubcommand::Audit => {
                 let audit = audit_repo_for_github_push(workspace)?;
                 if !audit.clean {
-                    return Err(CliError::AuditFailed(audit.findings.join("; ")));
+                    let mut reasons = vec![format!(
+                        "dirty_files={}, findings={}",
+                        audit.dirty_files.len(),
+                        audit.findings.len()
+                    )];
+                    reasons.extend(audit.findings);
+                    return Err(CliError::AuditFailed(reasons.join("; ")));
                 }
                 Ok(format!(
-                    "clean-room audit PASS (branch={}, remote={}, dirty={})",
+                    "clean-room audit PASS (branch={}, dirty_files={})",
                     audit.branch,
-                    audit.remote,
                     audit.dirty_files.len()
                 ))
             }
@@ -569,10 +645,7 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
             for &b in browsers {
                 let dest = manifest_install_path(b, &home);
                 if !dry_run {
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&dest, rendered.as_bytes())?;
+                    write_private_file_atomic(&dest, rendered.as_bytes())?;
                 }
                 installed.push(dest.display().to_string());
             }
@@ -581,78 +654,90 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
         }
         CliCommand::Migrate {
             config_dir,
+            config_dir_explicit,
             workspace,
             dry_run,
         } => {
+            let mut sections = Vec::new();
             if let Some(ws) = workspace {
                 let toml_path = ws.join("wingwalk.toml");
-                let meta = match fs::symlink_metadata(&toml_path) {
-                    Ok(m) => m,
+                match fs::symlink_metadata(&toml_path) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return Err(CliError::Usage(format!(
+                                "refusing to migrate non-regular or symlinked config: {}",
+                                toml_path.display()
+                            )));
+                        }
+                        let raw = fs::read_to_string(&toml_path)?;
+                        let (migrated, warnings) = migrate_v1_wingwalk_toml(&raw)?;
+                        let warn_text = format_warnings(&warnings);
+                        if *dry_run {
+                            sections.push(format!(
+                                "migrate dry-run ({}): would migrate {} (warnings={}){warn_text}",
+                                ws.display(),
+                                toml_path.display(),
+                                warnings.len()
+                            ));
+                        } else {
+                            let backup_path = ws.join(".wingwalk.toml.v1.bak");
+                            if fs::symlink_metadata(&backup_path).is_err() {
+                                write_private_file(&backup_path, raw.as_bytes())?;
+                            }
+                            write_private_file_atomic(&toml_path, migrated.as_bytes())?;
+                            sections.push(format!(
+                                "migrated workspace config {} (warnings={}){warn_text}",
+                                toml_path.display(),
+                                warnings.len()
+                            ));
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(format!(
+                        sections.push(format!(
                             "migrate ({}): no wingwalk.toml found in {}",
                             if *dry_run { "dry-run" } else { "workspace" },
                             ws.display()
                         ));
                     }
                     Err(e) => return Err(e.into()),
-                };
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(CliError::Usage(format!(
-                        "refusing to migrate non-regular or symlinked config: {}",
-                        toml_path.display()
-                    )));
                 }
-                let raw = fs::read_to_string(&toml_path)?;
-                let (migrated, warnings) = migrate_v1_wingwalk_toml(&raw)?;
+            }
+            if workspace.is_none() || *config_dir_explicit {
                 if *dry_run {
-                    return Ok(format!(
-                        "migrate dry-run ({}): would migrate {} (warnings={})",
-                        ws.display(),
-                        toml_path.display(),
-                        warnings.len()
+                    let report = wingwalk_core::migrate::preview_v1_config_dir(config_dir)?;
+                    let paths = |items: &[PathBuf]| {
+                        items
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    sections.push(format!(
+                        "migrate dry-run ({}): would inspect [{}], tag {} legacy keys, remove [{}]{}",
+                        config_dir.display(), paths(&report.migrated_files), report.tagged_legacy_keys,
+                        paths(&report.removed_stale_artifacts), format_warnings(&report.warnings)
+                    ));
+                } else {
+                    let report = migrate_v1_config_dir(config_dir)?;
+                    let warn_text = format_warnings(&report.warnings);
+                    sections.push(format!(
+                        "migrated files={} removed_stale_artifacts={} warnings={}{warn_text}",
+                        report.migrated_files.len(),
+                        report.removed_stale_artifacts.len(),
+                        report.warnings.len()
                     ));
                 }
-                let backup_path = ws.join(".wingwalk.toml.v1.bak");
-                if !backup_path.exists() {
-                    write_private_file(&backup_path, raw.as_bytes())?;
-                }
-                let tmp_path = ws.join(format!(".wingwalk.toml.tmp-{}", random_hex(6)));
-                write_private_file(&tmp_path, migrated.as_bytes())?;
-                fs::rename(&tmp_path, &toml_path)?;
-                return Ok(format!(
-                    "migrated workspace config {} (warnings={})",
-                    toml_path.display(),
-                    warnings.len()
-                ));
             }
-            if *dry_run {
-                let mut candidates = Vec::new();
-                for name in ["wingwalk.toml", "keys.toml"] {
-                    let p = config_dir.join(name);
-                    if p.is_file() {
-                        candidates.push(p.display().to_string());
-                    }
-                }
-                return Ok(format!(
-                    "migrate dry-run ({}): would inspect [{}]",
-                    config_dir.display(),
-                    candidates.join(", ")
-                ));
-            }
-            let report = migrate_v1_config_dir(config_dir)?;
-            Ok(format!(
-                "migrated files={} removed_stale_artifacts={}",
-                report.migrated_files.len(),
-                report.removed_stale_artifacts.len()
-            ))
+            Ok(sections.join("\n"))
         }
         CliCommand::Clean {
             workspace,
             journal_dir,
             ttl_hours,
+            purge_legacy_media,
         } => {
             let ttl_ms = ttl_hours.saturating_mul(3600).saturating_mul(1000);
+            let _evidence = wingwalk_studio::preserve_job_backups(journal_dir)?;
             let report = gc_orphaned_worktrees_and_backups(
                 workspace,
                 journal_dir,
@@ -660,8 +745,15 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
                 &SystemClock,
                 &SystemProcessLiveness,
             )?;
+            let sandboxes =
+                wingwalk_sandbox::EphemeralSandbox::prune_orphans(&[workspace, journal_dir])?;
+            let legacy_media = if *purge_legacy_media {
+                wingwalk_repair::gc::purge_legacy_media(journal_dir, ttl_ms, &SystemClock)?
+            } else {
+                0
+            };
             Ok(format!(
-                "cleaned worktrees={} backups={} (kept live worktrees={}, active backups={})",
+                "cleaned worktrees={} backups={} sandboxes={sandboxes} legacy_media={legacy_media} (kept live worktrees={}, active backups={})",
                 report.pruned_worktrees.len(),
                 report.pruned_backups.len(),
                 report.skipped_live_worktrees.len(),
@@ -672,58 +764,36 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
             run_app(app_args.clone())?;
             Ok("wingwalk-app exited cleanly".to_owned())
         }
-        CliCommand::Serve { .. } => Err(CliError::Usage(
-            "async command must be executed via `execute_async_command`".into(),
-        )),
-    }
-}
-
-/// Executes long-running async CLI commands (`serve`, `app`) on a Tokio runtime.
-pub async fn execute_async_command(cmd: CliCommand) -> Result<String> {
-    match cmd {
         CliCommand::Serve {
             workspace,
             port,
             allow_mutations,
             webauthn_mode,
+            council_mode,
+            print_bootstrap_token,
         } => {
-            let cfg_dir = default_config_dir();
-            ensure_private_dir(&cfg_dir)?;
-            let journal_dir = cfg_dir.join("journal");
-            let profile = ProjectProfile::local("cli-serve", "Workspace", &workspace, journal_dir);
-            let clock = Arc::new(SystemClock);
-            let actor = StudioActor::new(profile, clock.clone())?;
-            let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
-            let webauthn = Arc::new(WebAuthnManager::with_clock(
-                WebAuthnPolicy {
-                    mode: webauthn_mode,
-                    keys_path: cfg_dir.join("keys.toml"),
+            wingwalk_app::run_launcher(
+                AppLaunchArgs {
+                    workspace: workspace.clone(),
+                    bridge_port: *port,
+                    allow_mutations: *allow_mutations,
+                    council_mode: *council_mode,
+                    webauthn_mode: *webauthn_mode,
+                    headless: true,
                     ..Default::default()
                 },
-                clock,
-            )?);
-            let srv = BridgeServer::start(
-                BridgeServerConfig {
-                    bind_addr: SocketAddr::from(([127, 0, 0, 1], port)),
-                    allow_mutations,
-                    ..Default::default()
-                },
-                handle.bridge_service(),
-                webauthn,
-            )
-            .await?;
-            let url = srv.base_url().to_owned();
-            eprintln!("wingwalk bridge listening on {url}");
-            let _ = tokio::signal::ctrl_c().await;
-            srv.shutdown();
-            Ok(format!("stopped bridge {url}"))
+                *print_bootstrap_token,
+            )?;
+            Ok("stopped bridge".into())
         }
-        CliCommand::App(app_args) => {
-            run_app(app_args)?;
-            Ok("wingwalk-app exited cleanly".to_owned())
-        }
-        other => execute_sync_command(&other),
     }
+}
+
+/// Async callers must start and drop the launcher's runtime on a blocking thread.
+pub async fn execute_async_command(cmd: CliCommand) -> Result<String> {
+    tokio::task::spawn_blocking(move || execute_sync_command(&cmd))
+        .await
+        .map_err(|err| CliError::Usage(format!("command failed: {err}")))?
 }
 
 #[cfg(test)]
@@ -764,9 +834,11 @@ mod tests {
                 "/tmp/ws",
                 "--port",
                 "0",
+                "--live",
+                "--print-bootstrap-token",
                 "--allow-mutations",
                 "--webauthn-mode",
-                "gates-only"
+                "GATES-ONLY"
             ])
             .unwrap(),
             CliCommand::Serve {
@@ -774,6 +846,8 @@ mod tests {
                 port: 0,
                 allow_mutations: true,
                 webauthn_mode: WebAuthnMode::GatesOnly,
+                council_mode: CouncilRunMode::Live,
+                print_bootstrap_token: true,
             }
         );
         assert_eq!(
@@ -814,6 +888,7 @@ mod tests {
             parse_cli_args(["migrate", "--config-dir", "/tmp/cfg", "--dry-run"]).unwrap(),
             CliCommand::Migrate {
                 config_dir: PathBuf::from("/tmp/cfg"),
+                config_dir_explicit: true,
                 workspace: None,
                 dry_run: true,
             }
@@ -822,11 +897,17 @@ mod tests {
             parse_cli_args(["migrate", "--workspace", "/tmp/ws", "--dry-run"]).unwrap(),
             CliCommand::Migrate {
                 config_dir: default_config_dir(),
+                config_dir_explicit: false,
                 workspace: Some(PathBuf::from("/tmp/ws")),
                 dry_run: true,
             }
         );
+        assert!(matches!(
+            parse_cli_args(["--help"]),
+            Err(CliError::Help(ref msg)) if msg.contains("Usage:")
+        ));
         for sub in [
+            "app",
             "init",
             "serve",
             "key",
@@ -837,8 +918,8 @@ mod tests {
         ] {
             let err = parse_cli_args([sub, "--help"]).unwrap_err();
             assert!(
-                matches!(err, CliError::Usage(ref msg) if msg.contains("Usage:")),
-                "`{sub} --help` must return usage text, got {err:?}"
+                matches!(err, CliError::Help(ref msg) if msg.contains("Usage:")),
+                "`{sub} --help` must return CliError::Help (stdout, exit 0), got {err:?}"
             );
         }
         assert_eq!(
@@ -847,8 +928,16 @@ mod tests {
                 workspace: PathBuf::from("/tmp/ws"),
                 journal_dir: default_config_dir().join("journal"),
                 ttl_hours: 24,
+                purge_legacy_media: false,
             }
         );
+        assert!(matches!(
+            parse_cli_args(["clean", "--purge-legacy-media"]),
+            Ok(CliCommand::Clean {
+                purge_legacy_media: true,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -856,7 +945,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ww-cli-test-{}", random_hex(8)));
         fs::create_dir_all(&dir).unwrap();
         let v1_cfg = dir.join("wingwalk.toml");
-        fs::write(&v1_cfg, "[wingwalk]\nworkspace = \".\"\n").unwrap();
+        let v1_body = "[wingwalk]\nworkspace = \".\"\n";
+        fs::write(&v1_cfg, v1_body).unwrap();
 
         // 1. Migrate dry-run reports candidate without mutating disk!
         let mig_cmd = parse_cli_args([
@@ -896,6 +986,43 @@ mod tests {
         let json_txt = fs::read_to_string(&expected_path).unwrap();
         assert!(json_txt.contains(&format!("chrome-extension://{VALID_EXT_ID}/")));
 
+        // 3. When BOTH --workspace and --config-dir are specified, BOTH migrate cleanly!
+        let cfg_dir = dir.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("wingwalk.toml"), v1_body).unwrap();
+        let both_cmd = parse_cli_args([
+            "migrate",
+            "--workspace",
+            dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .unwrap();
+        let both_out = execute_sync_command(&both_cmd).unwrap();
+        assert!(both_out.contains("would migrate"));
+        assert!(both_out.contains("would inspect"));
+
+        // 4. `init --force` refuses symlink destinations (fail-closed).
+        #[cfg(unix)]
+        {
+            let target = dir.join("real-target.toml");
+            fs::write(&target, "# keep\n").unwrap();
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let init_cmd = parse_cli_args([
+                "init",
+                "--workspace",
+                dir.to_str().unwrap(),
+                "--output",
+                link.to_str().unwrap(),
+                "--force",
+            ])
+            .unwrap();
+            assert!(execute_sync_command(&init_cmd).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "# keep\n");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -928,6 +1055,43 @@ mod tests {
             fs::read_to_string(dir.join(".wingwalk.toml.v1.bak")).unwrap(),
             v1_body
         );
+
+        // 3. When BOTH --workspace and --config-dir are specified, BOTH migrate cleanly!
+        let cfg_dir = dir.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("wingwalk.toml"), v1_body).unwrap();
+        let both_cmd = parse_cli_args([
+            "migrate",
+            "--workspace",
+            dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .unwrap();
+        let both_out = execute_sync_command(&both_cmd).unwrap();
+        assert!(both_out.contains("would migrate"));
+        assert!(both_out.contains("would inspect"));
+
+        // 4. `init --force` refuses symlink destinations (fail-closed).
+        #[cfg(unix)]
+        {
+            let target = dir.join("real-target.toml");
+            fs::write(&target, "# keep\n").unwrap();
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let init_cmd = parse_cli_args([
+                "init",
+                "--workspace",
+                dir.to_str().unwrap(),
+                "--output",
+                link.to_str().unwrap(),
+                "--force",
+            ])
+            .unwrap();
+            assert!(execute_sync_command(&init_cmd).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), "# keep\n");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

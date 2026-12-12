@@ -1,19 +1,17 @@
 [package]
 name = "wingwalk-media"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Unified LiveSurface/CaptureSource traits, zero-copy Arc<FrameHandle>, wait-free SPSC audio ring, polyphase FIR resampler, and deterministic replay timing for Wingwalk."
 repository = "https://github.com/caelator/wingwalk"
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 [dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 thiserror = "2.0"
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }

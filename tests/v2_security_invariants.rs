@@ -15,9 +15,9 @@ use std::process::Command;
 use std::sync::Arc;
 use wingwalk::auth::{
     ActionIntent, AssertionVerifyInput, AttestationPolicy, AuthError, ChallengeIssueRequest,
-    EnrolledKey, RegistrationVerifyInput, WORKDAY_SESSION_CAP_SECS, WebAuthnManager,
-    WebAuthnPolicy, encode_b64url, save_keys, verify_assertion, verify_git_signed_head,
-    verify_registration,
+    EnrolledKey, HARDENED_GIT_FLAGS, RegistrationVerifyInput, WORKDAY_SESSION_CAP_SECS,
+    WebAuthnManager, WebAuthnPolicy, encode_b64url, save_keys, verify_assertion,
+    verify_git_signed_head, verify_registration,
 };
 use wingwalk::core::clock::MockClock;
 use wingwalk::core::config::{RepairConfig, UserVerificationPolicy, WebAuthnMode};
@@ -33,8 +33,9 @@ use wingwalk::repair::{
     snapshot_merkle_tree,
 };
 use wingwalk::sandbox::{
-    AdapterSandboxExtra, EphemeralSandbox, OsSandboxMode, SandboxContext, build_bwrap_args,
-    build_seatbelt_profile, build_verify_bwrap_args, sanitize_text, wrap_untrusted_telemetry,
+    AdapterSandboxExtra, EphemeralSandbox, OsSandboxMode, SandboxContext, SandboxError,
+    build_bwrap_args, build_seatbelt_profile, build_verify_bwrap_args, resolve_sbpl_path,
+    run_command_captured, sanitize_text, wrap_untrusted_telemetry,
 };
 
 struct TempDir {
@@ -279,7 +280,8 @@ fn inv01_fail_closed_pre_approval_and_t0_to_t3_classification() {
 fn inv02_03_05_20_sandbox_profiles_telemetry_fencing_and_keychain_opt_in() {
     let sb = EphemeralSandbox::new("inv-sb").unwrap();
     let ws = EphemeralSandbox::new("inv-ws").unwrap();
-    let mut ctx = SandboxContext::new();
+    let fake_home = PathBuf::from("/Users/test-home");
+    let mut ctx = SandboxContext::new().with_real_home(Some(fake_home.clone()));
     ctx.egress_proxy_port = Some(51234);
 
     // INV-02: macOS Seatbelt starts from `(deny default)` and emits sensitive denies AFTER workspace allows.
@@ -379,11 +381,55 @@ fn inv02_03_05_20_sandbox_profiles_telemetry_fencing_and_keychain_opt_in() {
         adapter_capabilities(&CliAdapter::Claude).auth_requirement,
         AuthRequirement::EnvOrEgressProxy
     );
+    let resolved_kc = resolve_sbpl_path(&fake_home.join("Library/Keychains"));
+    let kc_str = resolved_kc.to_string_lossy();
     assert!(
-        !profile.contains("(allow file-read* (subpath \"")
-            || !profile.contains("Library/Keychains\"))")
-            || profile.contains("(deny file-read* (subpath \""),
-        "INV-20: Keychain read must remain denied by default"
+        !profile.contains(&format!("(allow file-read* (subpath \"{kc_str}\"))")),
+        "INV-20: Keychain read must NOT be allowed by default"
+    );
+    assert!(
+        profile.contains(&format!("(deny file-read* (subpath \"{kc_str}\")")),
+        "INV-20: Keychain read must be explicitly denied by default"
+    );
+    assert!(
+        profile.contains(&format!("(deny file-write* (subpath \"{kc_str}\")")),
+        "INV-20: Keychain write must be explicitly denied by default"
+    );
+    // Even with explicit keychain read opt-in, Keychain write MUST remain denied.
+    let profile_kc_optin = build_seatbelt_profile(
+        &ctx,
+        &OsSandboxMode::WorkspaceWrite {
+            sandbox_dir: sb.path(),
+            workspace_root: ws.path(),
+            extra_read_dirs: &[],
+            adapter_config_dir: None,
+        },
+        &AdapterSandboxExtra {
+            allow_keychain_read: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        profile_kc_optin.contains(&format!("(deny file-write* (subpath \"{kc_str}\")")),
+        "INV-20: Keychain write must stay denied even when allow_keychain_read=true"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn inv03_process_group_timeout_terminates_grandchild_without_deadlock() {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 30 & wait"]);
+    let started = std::time::Instant::now();
+    let res = run_command_captured(cmd, None, std::time::Duration::from_millis(150)).await;
+    assert!(
+        matches!(res, Err(SandboxError::Timeout(_))),
+        "INV-03: expected Timeout, got {res:?}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "INV-03: -pgid termination must reap grandchild pipes without hanging ({:?})",
+        started.elapsed()
     );
 }
 
@@ -496,6 +542,66 @@ fn inv06_webauthn_attestation_counter_ttl_pkce_and_hardened_git_signed_head() {
         "INV-06: 5->4 rollback must fail counter monotonicity check, got {err_rollback}"
     );
 
+    // 2b. Unattested / legacy v1 migrated keys MUST be rejected under HardwareKeyStrict
+    //     both in `verify_assertion` and `WebAuthnManager::issue_challenge`.
+    let legacy_unattested_key = EnrolledKey {
+        id: "yk-legacy-v1".into(),
+        attestation_verified: false,
+        legacy_unattested: true,
+        ..enrolled.clone()
+    };
+    assert!(
+        matches!(
+            verify_assertion(
+                &legacy_unattested_key,
+                &AssertionVerifyInput {
+                    credential_id_b64url: &cred_id_b64,
+                    authenticator_data_b64url: &make_ad(2),
+                    client_data_json_b64url: &encode_b64url(get_cd.as_bytes()),
+                    signature_b64url: &dummy_sig,
+                    expected_challenge_b64url: challenge,
+                    expected_rp_id: rp_id,
+                    expected_origin: origin,
+                    require_uv: true,
+                    policy_tier: AuthTier::HardwareKeyStrict,
+                }
+            ),
+            Err(AuthError::PolicyViolation(_))
+        ),
+        "INV-06: legacy unattested v1 key must fail verify_assertion in HardwareKeyStrict"
+    );
+    let legacy_keys_path = dir.path().join("legacy-keys.toml");
+    save_keys(&legacy_keys_path, &[legacy_unattested_key]).unwrap();
+    let legacy_mgr = WebAuthnManager::with_clock(
+        WebAuthnPolicy {
+            mode: WebAuthnMode::Strict,
+            auth_tier: AuthTier::HardwareKeyStrict,
+            user_verification: UserVerificationPolicy::Required,
+            keys_path: legacy_keys_path,
+            ..Default::default()
+        },
+        Arc::new(MockClock::new(1_767_225_600_000)),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            legacy_mgr.issue_challenge(ChallengeIssueRequest {
+                intent: ActionIntent::Gate2Deploy,
+                site: Some("prod".into()),
+                canonical_id: Some("p-1".into()),
+                artifact_digest: Some("sha256:00".into()),
+                risk_tier: RiskTier::T3CriticalBlastRadius,
+                summary: "legacy deploy attempt".into(),
+                rp_id: rp_id.into(),
+                ceremony_origin: origin.into(),
+                caller_origin: origin.into(),
+                result_challenge_sha256_hex: None,
+            }),
+            Err(AuthError::PolicyViolation(_))
+        ),
+        "INV-06: legacy unattested v1 key must be excluded from HardwareKeyStrict challenges"
+    );
+
     // 3. Workday TTL hard cap `.min(28_800)` + PKCE challenge validation in WebAuthnManager.
     let keys_path = dir.path().join("keys.toml");
     save_keys(&keys_path, &[enrolled_5]).unwrap();
@@ -530,7 +636,15 @@ fn inv06_webauthn_attestation_counter_ttl_pkce_and_hardened_git_signed_head() {
     );
 
     // 4. Hardened `verify_git_signed_head` neutralizes malicious repo-local `.git/config`
-    //    (`core.fsmonitor` / `gpg.ssh.program`) and verifies a real SSH-signed HEAD commit!
+    //    (`core.fsmonitor`, `gpg.ssh.program`, `gpg.x509.program`) and verifies a real SSH-signed HEAD commit!
+    assert!(
+        HARDENED_GIT_FLAGS.contains(&"gpg.x509.program=/usr/bin/false"),
+        "INV-06: HARDENED_GIT_FLAGS must neutralize gpg.x509.program"
+    );
+    assert!(
+        HARDENED_GIT_FLAGS.contains(&"safe.bareRepository=explicit"),
+        "INV-06: HARDENED_GIT_FLAGS must enforce safe.bareRepository=explicit"
+    );
     let repo = dir.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
     git_in(&repo, &["init", "-q", "-b", "main"]);
@@ -557,6 +671,18 @@ fn inv06_webauthn_attestation_counter_ttl_pkce_and_hardened_git_signed_head() {
     git_in(
         &repo,
         &["config", "gpg.ssh.program", poison.to_str().unwrap()],
+    );
+    git_in(&repo, &["config", "gpg.format", "x509"]);
+    git_in(
+        &repo,
+        &["config", "gpg.x509.program", poison.to_str().unwrap()],
+    );
+
+    // Unsigned HEAD with allowed_signers=None must ALSO reject and never run gpg.x509.program.
+    assert!(verify_git_signed_head(&repo, None, None).is_err());
+    assert!(
+        !pwn_marker.exists(),
+        "INV-06: poisoned gpg.x509.program must never execute when allowed_signers is None"
     );
 
     let key_path = dir.path().join("id_ed25519");
@@ -960,6 +1086,20 @@ mod full_stack_invariants {
                 upstream_override: Some(upstream_addr),
                 inject_header_name: "Authorization".into(),
                 inject_header_value: SecretBytes::new(b"Bearer real-server-only-key".to_vec()),
+            })
+            .allow_route(EgressRoute {
+                host: "api.anthropic.com".into(),
+                port: 443,
+                upstream_override: None,
+                inject_header_name: "x-api-key".into(),
+                inject_header_value: SecretBytes::new(b"real-anthropic-key".to_vec()),
+            })
+            .allow_route(EgressRoute {
+                host: "api.nonloopback.example".into(),
+                port: 443,
+                upstream_override: Some(SocketAddr::from(([198, 51, 100, 9], 443))),
+                inject_header_name: "x-api-key".into(),
+                inject_header_value: SecretBytes::new(b"never-sent".to_vec()),
             });
 
         // SSRF checks: cloud metadata, loopback, RFC1918, and unallowlisted hosts MUST be blocked!
@@ -993,6 +1133,61 @@ mod full_stack_invariants {
         assert!(
             !resp.contains(&job_tok),
             "per-job token must be stripped before upstream"
+        );
+
+        // CONNECT tunneling MUST be rejected with 405 Method Not Allowed.
+        let mut s_conn = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_conn
+            .write_all(b"CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r_conn = String::new();
+        s_conn.read_to_string(&mut r_conn).await.unwrap();
+        assert!(
+            r_conn.starts_with("HTTP/1.1 405"),
+            "INV-04: CONNECT must fail closed with 405, got {r_conn}"
+        );
+
+        // Missing upstream_override MUST fail closed (502) — never plaintext TCP to internet.
+        let mut s_no_ov = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_no_ov
+            .write_all(
+                format!(
+                    "GET https://api.anthropic.com:443/v1/messages HTTP/1.1\r\n\
+                     Host: api.anthropic.com:443\r\n\
+                     Authorization: Bearer {job_tok}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_no_ov = String::new();
+        s_no_ov.read_to_string(&mut r_no_ov).await.unwrap();
+        assert!(
+            r_no_ov.starts_with("HTTP/1.1 502"),
+            "INV-04: missing upstream_override must fail closed with 502, got {r_no_ov}"
+        );
+
+        // Non-loopback upstream_override MUST fail closed (403).
+        let mut s_non_lo = TcpStream::connect(proxy.addr()).await.unwrap();
+        s_non_lo
+            .write_all(
+                format!(
+                    "GET https://api.nonloopback.example:443/v1 HTTP/1.1\r\n\
+                     Host: api.nonloopback.example:443\r\n\
+                     Authorization: Bearer {job_tok}\r\n\
+                     Connection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_non_lo = String::new();
+        s_non_lo.read_to_string(&mut r_non_lo).await.unwrap();
+        assert!(
+            r_non_lo.starts_with("HTTP/1.1 403"),
+            "INV-04: non-loopback upstream_override must fail closed with 403, got {r_non_lo}"
         );
     }
 
@@ -1119,6 +1314,58 @@ mod full_stack_invariants {
             http_call(srv.addr(), "GET", "/api/auth/result?cid=123", &[], b"").await;
         assert_eq!(st_get_res, 405);
 
+        // Unauthenticated POST /api/auth/enroll/challenge MUST be rejected (401/403).
+        let (st_enr_unauth, _, _) = http_call(
+            srv.addr(),
+            "POST",
+            "/api/auth/enroll/challenge",
+            &[("Origin", origin), ("Content-Type", "application/json")],
+            b"{}",
+        )
+        .await;
+        assert!(
+            matches!(st_enr_unauth, 401 | 403),
+            "INV-15: unauthenticated /api/auth/enroll/challenge must reject with 401/403, got {st_enr_unauth}"
+        );
+
+        // Fresh server with zero enrolled keys and no bootstrap token MUST also fail closed (401/403).
+        let empty_mgr = Arc::new(
+            WebAuthnManager::with_clock(
+                WebAuthnPolicy {
+                    mode: WebAuthnMode::Strict,
+                    auth_tier: AuthTier::HardwareKeyStrict,
+                    keys_path: dir.path().join("empty-keys.toml"),
+                    ..Default::default()
+                },
+                Arc::new(MockClock::new(1_767_225_600_000)),
+            )
+            .unwrap(),
+        );
+        let empty_srv = BridgeServer::start(
+            BridgeServerConfig {
+                bridge_token: SecretBytes::new(token.as_bytes().to_vec()),
+                allow_origins: vec![origin.into()],
+                ..Default::default()
+            },
+            Arc::new(InvBridgeService),
+            empty_mgr,
+        )
+        .await
+        .unwrap();
+        let (st_enr_empty, _, _) = http_call(
+            empty_srv.addr(),
+            "POST",
+            "/api/auth/enroll/challenge",
+            &[("Origin", origin), ("Content-Type", "application/json")],
+            b"{}",
+        )
+        .await;
+        assert!(
+            matches!(st_enr_empty, 401 | 403),
+            "INV-15: bootstrapless /api/auth/enroll/challenge must fail closed with 401/403, got {st_enr_empty}"
+        );
+        empty_srv.shutdown();
+
         // INV-16: Gate 2 /api/deploy enforces WebAuthn: without token -> 202 gateRequired (T3),
         // WYSIWYS challenge-info exposes files/riskFlags/commandsToRun, forged token -> 401!
         let auth_hdr = format!("Bearer {token}");
@@ -1131,7 +1378,7 @@ mod full_stack_invariants {
                 ("Authorization", &auth_hdr),
                 ("Content-Type", "application/json"),
             ],
-            br#"{"canonicalId":"inv-deploy-1","artifactDigest":"sha256:feedface"}"#,
+            br#"{"canonicalId":"inv-deploy-1","artifactDigest":"sha256:feedface","resultChallenge":"75dfb0fe5dd443e70a42189a01b225e32e1aa470c0ab4430b7d0e7d32e692a56"}"#,
         )
         .await;
         assert_eq!(st_g2, 202);
@@ -1208,6 +1455,43 @@ mod full_stack_invariants {
             acc.push_str(&String::from_utf8_lossy(&b[..k]));
         }
         assert!(push_t0.elapsed() < Duration::from_secs(1));
+
+        // Logout MUST revoke and immediately close the live SSE stream (EOF within 2s).
+        let (st_logout, _, _) = http_call(
+            srv.addr(),
+            "POST",
+            "/api/auth/logout",
+            &[
+                ("Origin", origin),
+                ("Authorization", &auth_hdr),
+                ("Content-Type", "application/json"),
+            ],
+            b"{}",
+        )
+        .await;
+        assert_eq!(st_logout, 200, "INV-16b: logout must succeed");
+        let eof_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_eof = false;
+        while Instant::now() < eof_deadline {
+            let rem = eof_deadline.saturating_duration_since(Instant::now());
+            let mut drain = [0_u8; 256];
+            match tokio::time::timeout(rem, sse.read(&mut drain)).await {
+                Ok(Ok(0)) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(_)) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        assert!(
+            saw_eof,
+            "INV-16b: SSE stream must terminate promptly (EOF) after POST /api/auth/logout"
+        );
 
         // INV-17: Chrome NMH enforces 1 MiB message cap & pins `chrome-extension://<id>/`.
         let oversize = vec![b'x'; NMH_MAX_MESSAGE_BYTES + 1];

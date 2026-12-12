@@ -4,13 +4,17 @@ use crate::error::{Result, SandboxError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use wingwalk_core::crypto::{SecretBytes, ct_eq, random_hex};
+use zeroize::Zeroizing;
 
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_PROXY_CONNS: usize = 32;
+const PROXY_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upstream route configuration for one allowlisted LLM API host.
 #[derive(Clone, Debug)]
@@ -38,8 +42,9 @@ pub struct EgressProxyConfig {
 
 impl EgressProxyConfig {
     /// Registers an allowlisted upstream host + server-side injected credential header.
-    pub fn allow_route(mut self, route: EgressRoute) -> Self {
-        self.routes.insert(route.host.to_ascii_lowercase(), route);
+    pub fn allow_route(mut self, mut route: EgressRoute) -> Self {
+        route.host = route.host.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.routes.insert(route.host.clone(), route);
         self
     }
 
@@ -71,22 +76,45 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_multicast()
         || ip.is_documentation()
+        // "This network" 0.0.0.0/8
+        || o[0] == 0
         // Carrier-grade NAT 100.64.0.0/10
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        // IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // Benchmarking 198.18.0.0/15
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        // Reserved / Class E 240.0.0.0/4
+        || o[0] >= 240
 }
 
 fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_forbidden_v4(v4);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    let seg1 = segs[1];
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
-        // Unique local address fc00::/7
+        // IPv4-compatible ::a.b.c.d (deprecated RFC 4291)
+        || segs[0..6] == [0; 6]
+        // Unique local address fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
         || (seg0 & 0xfe00) == 0xfc00
         // Link-local fe80::/10
         || (seg0 & 0xffc0) == 0xfe80
+        // Site-local deprecated fec0::/10
+        || (seg0 & 0xffc0) == 0xfec0
+        // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2..6] == [0; 4])
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2] == 0x0001)
+        // 6to4 2002::/16
+        || seg0 == 0x2002
+        // Teredo 2001:0000::/32
+        || (seg0 == 0x2001 && seg1 == 0x0000)
+        // Documentation 2001:db8::/32
+        || (seg0 == 0x2001 && seg1 == 0x0db8)
 }
 
 /// Validates an egress target `(host, port)` against SSRF rules (loopback, private RFC1918,
@@ -100,6 +128,7 @@ pub fn validate_egress_target<'a>(
         .trim()
         .trim_start_matches('[')
         .trim_end_matches(']')
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if host.is_empty()
         || host
@@ -161,19 +190,33 @@ impl EgressCredentialProxy {
 
         let cfg = Arc::new(config);
         let tok = job_token.clone();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     accept = listener.accept() => {
                         match accept {
-                            Ok((stream, _)) => {
+                            Ok((mut stream, _)) => {
+                                let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                                    let _ = write_simple_resp(
+                                        &mut stream,
+                                        503,
+                                        "Service Unavailable",
+                                        "proxy concurrency limit reached",
+                                    )
+                                    .await;
+                                    continue;
+                                };
                                 let cfg_c = Arc::clone(&cfg);
                                 let tok_c = tok.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = handle_proxy_conn(stream, cfg_c, tok_c).await;
                                 });
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
                         }
                     }
                     res = shutdown_rx.changed() => {
@@ -246,18 +289,84 @@ fn parse_target_host_port(target: &str, host_hdr: Option<&str>) -> Result<(Strin
 
 fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
     let trimmed = authority.trim();
-    if trimmed.is_empty() || trimmed.contains('@') {
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err(SandboxError::Proxy("invalid authority".into()));
     }
-    if let Some((host, port_s)) = trimmed.rsplit_once(':')
-        && !host.contains(':')
-    {
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let Some((ipv6_part, rest)) = after_open.split_once(']') else {
+            return Err(SandboxError::Proxy(
+                "unterminated IPv6 bracket in authority".into(),
+            ));
+        };
+        if ipv6_part.parse::<Ipv6Addr>().is_err() {
+            return Err(SandboxError::Proxy(
+                "invalid IPv6 literal in authority".into(),
+            ));
+        }
+        if rest.is_empty() {
+            return Ok((ipv6_part.to_ascii_lowercase(), default_port));
+        }
+        let Some(port_s) = rest.strip_prefix(':') else {
+            return Err(SandboxError::Proxy("invalid IPv6 authority suffix".into()));
+        };
         let port = port_s
             .parse::<u16>()
-            .map_err(|_| SandboxError::Proxy("invalid port".into()))?;
-        return Ok((host.to_ascii_lowercase(), port));
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| SandboxError::Proxy("invalid port".into()))?;
+        return Ok((ipv6_part.to_ascii_lowercase(), port));
     }
-    Ok((trimmed.to_ascii_lowercase(), default_port))
+    if let Some((host, port_s)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(SandboxError::Proxy(
+                "unbracketed IPv6 literal in authority".into(),
+            ));
+        }
+        let port = port_s
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| SandboxError::Proxy("invalid port".into()))?;
+        return Ok((host.trim_end_matches('.').to_ascii_lowercase(), port));
+    }
+    Ok((
+        trimmed.trim_end_matches('.').to_ascii_lowercase(),
+        default_port,
+    ))
+}
+
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_header_value(v: &str) -> bool {
+    !v.bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
 }
 
 async fn write_simple_resp(
@@ -271,9 +380,12 @@ async fn write_simple_resp(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
+    let _ = tokio::time::timeout(PROXY_IO_TIMEOUT, async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await;
     Ok(())
 }
 
@@ -284,13 +396,49 @@ async fn handle_proxy_conn(
 ) -> Result<()> {
     let mut reader = BufReader::new(&mut client);
     let mut req_line = String::new();
-    let n = (&mut reader).take(4096).read_line(&mut req_line).await?;
+    let n = match tokio::time::timeout(
+        PROXY_IO_TIMEOUT,
+        (&mut reader).take(4096).read_line(&mut req_line),
+    )
+    .await
+    {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(SandboxError::Io(e)),
+        Err(_) => {
+            return write_simple_resp(
+                reader.get_mut(),
+                408,
+                "Request Timeout",
+                "request timed out",
+            )
+            .await;
+        }
+    };
     if n == 0 {
         return Ok(());
     }
-    let mut parts = req_line.trim_end_matches(['\r', '\n']).split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
+    if !req_line.ends_with('\n') {
+        return write_simple_resp(
+            reader.get_mut(),
+            414,
+            "URI Too Long",
+            "request line exceeds limit",
+        )
+        .await;
+    }
+    let trimmed_req = req_line.trim_end_matches('\n');
+    let trimmed_req = trimmed_req.strip_suffix('\r').unwrap_or(trimmed_req);
+    if trimmed_req.bytes().any(|b| b == b'\r' || b == 0) {
+        return write_simple_resp(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "invalid control byte in request line",
+        )
+        .await;
+    }
+    let parts: Vec<&str> = trimmed_req.split(' ').collect();
+    if parts.len() != 3 {
         return write_simple_resp(
             reader.get_mut(),
             400,
@@ -298,18 +446,44 @@ async fn handle_proxy_conn(
             "malformed request line",
         )
         .await;
-    };
-    let method = method.to_owned();
-    let target = target.to_owned();
-    let version = version.to_owned();
+    }
+    let method = parts[0].to_owned();
+    let target = parts[1].to_owned();
+    let version = parts[2].to_owned();
 
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut total_hdr_bytes = req_line.len();
     loop {
         let mut line = String::new();
-        let read_n = (&mut reader).take(8192).read_line(&mut line).await?;
+        let read_n = match tokio::time::timeout(
+            PROXY_IO_TIMEOUT,
+            (&mut reader).take(8192).read_line(&mut line),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(SandboxError::Io(e)),
+            Err(_) => {
+                return write_simple_resp(
+                    reader.get_mut(),
+                    408,
+                    "Request Timeout",
+                    "header read timed out",
+                )
+                .await;
+            }
+        };
         if read_n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if !line.ends_with('\n') {
+            return write_simple_resp(
+                reader.get_mut(),
+                431,
+                "Headers Too Large",
+                "header line too large",
+            )
+            .await;
         }
         total_hdr_bytes += read_n;
         if total_hdr_bytes > MAX_PROXY_HEADER_BYTES {
@@ -321,9 +495,48 @@ async fn handle_proxy_conn(
             )
             .await;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_owned(), v.trim().to_owned()));
+        let raw_hdr = line.trim_end_matches('\n');
+        let raw_hdr = raw_hdr.strip_suffix('\r').unwrap_or(raw_hdr);
+        let Some((k, v)) = raw_hdr.split_once(':') else {
+            return write_simple_resp(reader.get_mut(), 400, "Bad Request", "malformed header")
+                .await;
+        };
+        // Reject obs-ws before colon and non-token header names.
+        if !is_valid_http_token(k) || !is_valid_header_value(v) {
+            return write_simple_resp(
+                reader.get_mut(),
+                400,
+                "Bad Request",
+                "invalid header name or value",
+            )
+            .await;
         }
+        headers.push((k.to_owned(), v.trim().to_owned()));
+    }
+
+    // Method/version policy is evaluated AFTER consuming the header block so the client never
+    // observes a TCP reset caused by closing with unread request bytes.
+    if method.eq_ignore_ascii_case("CONNECT") {
+        return write_simple_resp(
+            reader.get_mut(),
+            405,
+            "Method Not Allowed",
+            "CONNECT tunneling is disabled; use loopback reverse-proxy mode",
+        )
+        .await;
+    }
+    if !matches!(
+        method.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) || !matches!(version.as_str(), "HTTP/1.1" | "HTTP/1.0")
+    {
+        return write_simple_resp(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "unsupported HTTP method or version",
+        )
+        .await;
     }
 
     // 1. Authenticate per-job token in constant time (accepts Proxy-Authorization or Authorization).
@@ -347,7 +560,69 @@ async fn handle_proxy_conn(
         .await;
     }
 
-    // 2. Validate allowlisted host + SSRF guard.
+    // 2. Reject HTTP smuggling vectors (Transfer-Encoding or duplicate/malformed Content-Length).
+    if headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
+        return write_simple_resp(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "Transfer-Encoding is not supported",
+        )
+        .await;
+    }
+    let cl_headers: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if cl_headers.len() > 1 {
+        return write_simple_resp(
+            reader.get_mut(),
+            400,
+            "Bad Request",
+            "duplicate Content-Length header",
+        )
+        .await;
+    }
+    let content_len = if let Some(&raw_cl) = cl_headers.first() {
+        if raw_cl.is_empty() || !raw_cl.bytes().all(|b| b.is_ascii_digit()) {
+            return write_simple_resp(
+                reader.get_mut(),
+                400,
+                "Bad Request",
+                "invalid Content-Length header",
+            )
+            .await;
+        }
+        match raw_cl.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => {
+                return write_simple_resp(
+                    reader.get_mut(),
+                    400,
+                    "Bad Request",
+                    "Content-Length overflow",
+                )
+                .await;
+            }
+        }
+    } else {
+        0
+    };
+    if content_len > MAX_PROXY_BODY_BYTES {
+        return write_simple_resp(
+            reader.get_mut(),
+            413,
+            "Payload Too Large",
+            "body exceeds limit",
+        )
+        .await;
+    }
+
+    // 3. Validate allowlisted host + SSRF guard.
     let explicit_target_hdr = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-wingwalk-upstream-host"))
@@ -360,62 +635,106 @@ async fn handle_proxy_conn(
     });
     let (target_host, target_port, forward_path) = match parse_target_host_port(&target, host_hdr) {
         Ok(v) => v,
-        Err(e) => {
-            return write_simple_resp(reader.get_mut(), 400, "Bad Request", &e.to_string()).await;
+        Err(_) => {
+            return write_simple_resp(reader.get_mut(), 400, "Bad Request", "invalid target").await;
         }
     };
+    if !forward_path.starts_with('/')
+        || forward_path
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return write_simple_resp(reader.get_mut(), 400, "Bad Request", "invalid forward path")
+            .await;
+    }
 
     let route = match validate_egress_target(&cfg, &target_host, target_port) {
         Ok(r) => r,
-        Err(e) => {
-            return write_simple_resp(reader.get_mut(), 403, "Forbidden", &e.to_string()).await;
+        Err(_) => {
+            return write_simple_resp(
+                reader.get_mut(),
+                403,
+                "Forbidden",
+                "egress target forbidden by proxy policy",
+            )
+            .await;
         }
     };
 
-    // 3. Read bounded request body.
-    let content_len = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    if content_len > MAX_PROXY_BODY_BYTES {
+    // 4. Fail-closed upstream enforcement: refuse plaintext TCP to non-loopback / un-overridden
+    //    internet hosts so injected upstream credentials can NEVER traverse plaintext TCP.
+    let Some(upstream_addr) = route.upstream_override else {
         return write_simple_resp(
             reader.get_mut(),
-            413,
-            "Payload Too Large",
-            "body exceeds limit",
+            502,
+            "Bad Gateway",
+            "egress proxy refuses plaintext upstream connection without loopback override",
+        )
+        .await;
+    };
+    if !upstream_addr.ip().is_loopback() {
+        return write_simple_resp(
+            reader.get_mut(),
+            403,
+            "Forbidden",
+            "egress proxy upstream override must be loopback",
         )
         .await;
     }
-    let mut body = vec![0_u8; content_len];
+
+    // 5. Read bounded request body incrementally (never eagerly pre-allocate full 16 MiB).
+    let mut body = Vec::with_capacity(content_len.min(64 * 1024));
     if content_len > 0 {
-        reader.read_exact(&mut body).await?;
+        let read_res = tokio::time::timeout(
+            PROXY_IO_TIMEOUT,
+            (&mut reader)
+                .take(content_len as u64)
+                .read_to_end(&mut body),
+        )
+        .await;
+        match read_res {
+            Ok(Ok(_)) if body.len() == content_len => {}
+            Ok(Ok(_)) => {
+                return write_simple_resp(
+                    reader.get_mut(),
+                    400,
+                    "Bad Request",
+                    "truncated request body",
+                )
+                .await;
+            }
+            Ok(Err(e)) => return Err(SandboxError::Io(e)),
+            Err(_) => {
+                return write_simple_resp(
+                    reader.get_mut(),
+                    408,
+                    "Request Timeout",
+                    "body read timed out",
+                )
+                .await;
+            }
+        }
     }
 
-    // 4. Resolve upstream address (re-verifying resolved IPs against SSRF unless explicit test override).
-    let upstream_addr = if let Some(ov) = route.upstream_override {
-        ov
-    } else {
-        let mut resolved = tokio::net::lookup_host((route.host.as_str(), route.port))
-            .await
-            .map_err(|e| SandboxError::Proxy(format!("DNS lookup failed: {e}")))?;
-        let Some(first_safe) = resolved.find(|a| !is_forbidden_egress_ip(a.ip())) else {
-            return write_simple_resp(
-                &mut client,
-                403,
-                "Forbidden",
-                "resolved upstream IP is forbidden by SSRF guard",
-            )
-            .await;
+    let mut upstream =
+        match tokio::time::timeout(PROXY_IO_TIMEOUT, TcpStream::connect(upstream_addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(SandboxError::Io(e)),
+            Err(_) => {
+                return write_simple_resp(
+                    &mut client,
+                    504,
+                    "Gateway Timeout",
+                    "upstream connect timed out",
+                )
+                .await;
+            }
         };
-        first_safe
-    };
 
-    let mut upstream = TcpStream::connect(upstream_addr).await?;
-    let mut out_req = format!(
+    let mut out_req = Zeroizing::new(format!(
         "{method} {forward_path} {version}\r\nHost: {}\r\n",
         route.host
-    );
+    ));
     for (k, v) in &headers {
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("proxy-authorization")
@@ -429,28 +748,42 @@ async fn handle_proxy_conn(
         }
         out_req.push_str(&format!("{k}: {v}\r\n"));
     }
-    // Server-side credential injection from parent-owned SecretBytes.
+    // Server-side credential injection from parent-owned SecretBytes into Zeroizing buffer.
     let injected_val = std::str::from_utf8(route.inject_header_value.expose_secret())
         .map_err(|_| SandboxError::Proxy("non-UTF8 upstream credential".into()))?;
+    if !is_valid_http_token(&route.inject_header_name) || !is_valid_header_value(injected_val) {
+        return Err(SandboxError::Proxy(
+            "invalid injected credential header".into(),
+        ));
+    }
     out_req.push_str(&format!(
         "{}: {injected_val}\r\nConnection: close\r\n\r\n",
         route.inject_header_name
     ));
-    upstream.write_all(out_req.as_bytes()).await?;
-    if !body.is_empty() {
-        upstream.write_all(&body).await?;
-    }
-    upstream.flush().await?;
+    tokio::time::timeout(PROXY_IO_TIMEOUT, async {
+        upstream.write_all(out_req.as_bytes()).await?;
+        if !body.is_empty() {
+            upstream.write_all(&body).await?;
+        }
+        upstream.flush().await
+    })
+    .await
+    .map_err(|_| SandboxError::Proxy("upstream write timed out".into()))??;
+    drop(out_req);
 
-    // Stream upstream response back to child.
+    // Stream upstream response back to child with bounded I/O timeouts.
     let mut resp_buf = [0_u8; 8192];
     loop {
-        let rn = upstream.read(&mut resp_buf).await?;
+        let rn = tokio::time::timeout(PROXY_IO_TIMEOUT, upstream.read(&mut resp_buf))
+            .await
+            .map_err(|_| SandboxError::Proxy("upstream read timed out".into()))??;
         if rn == 0 {
             break;
         }
-        client.write_all(&resp_buf[..rn]).await?;
+        tokio::time::timeout(PROXY_IO_TIMEOUT, client.write_all(&resp_buf[..rn]))
+            .await
+            .map_err(|_| SandboxError::Proxy("client write timed out".into()))??;
     }
-    client.flush().await?;
+    let _ = tokio::time::timeout(PROXY_IO_TIMEOUT, client.flush()).await;
     Ok(())
 }

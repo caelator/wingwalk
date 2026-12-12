@@ -22,6 +22,12 @@ use wingwalk_protocol::{PROTOCOL_HEADER, PROTOCOL_VERSION};
 pub const DEFAULT_REQUEST_HEAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for receiving a complete HTTP request body (mitigates body slowloris).
 pub const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default timeout for writing HTTP responses / SSE frames (mitigates slow-reader stalls).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum unread request bytes drained during RFC 9112 §9.6 lingering close.
+pub const MAX_LINGER_DRAIN_BYTES: usize = 64 * 1024;
+/// Maximum duration spent draining unread request bytes during lingering close.
+pub const LINGER_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Maximum length of the HTTP request line (`METHOD /path HTTP/1.1`).
 pub const MAX_REQUEST_LINE_BYTES: usize = 4_096;
@@ -142,9 +148,10 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
             "unsupported HTTP version: {version}"
         )));
     }
-    if !raw_target.starts_with('/') {
+    if !raw_target.starts_with('/') || raw_target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return Err(BridgeError::BadRequest(
-            "request target must be origin-form starting with '/'".into(),
+            "request target must be origin-form starting with '/' and contain no control characters"
+                .into(),
         ));
     }
 
@@ -179,14 +186,20 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
         let Some((name, val)) = line.split_once(':') else {
             return Err(BridgeError::BadRequest("malformed HTTP header line".into()));
         };
-        let key = name.trim().to_ascii_lowercase();
-        let val = val.trim().to_owned();
-        if key.is_empty() || key.bytes().any(|b| !b.is_ascii_graphic()) {
+        // RFC 9112 §5.1: no whitespace is permitted between header field-name and colon.
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| !b.is_ascii_graphic() || b.is_ascii_whitespace())
+        {
             return Err(BridgeError::BadRequest("invalid HTTP header name".into()));
         }
+        let key = name.to_ascii_lowercase();
+        let val = val.trim().to_owned();
 
-        if key == "host" && headers.contains_key("host") {
-            return Err(BridgeError::BadRequest("duplicate Host header".into()));
+        if matches!(key.as_str(), "host" | "origin" | "authorization") && headers.contains_key(&key)
+        {
+            return Err(BridgeError::BadRequest(format!("duplicate {key} header")));
         }
         if key == "transfer-encoding" {
             return Err(BridgeError::BadRequest(
@@ -195,6 +208,11 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
             ));
         }
         if key == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(BridgeError::BadRequest(
+                    "invalid Content-Length header".into(),
+                ));
+            }
             let parsed = val
                 .parse::<usize>()
                 .map_err(|_| BridgeError::BadRequest("invalid Content-Length header".into()))?;
@@ -223,7 +241,7 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
 }
 
 /// Parses an HTTP/1.1 request head with a strict overall read deadline (returning
-/// `std::io::ErrorKind::TimedOut` on elapsed timeout so callers emit `408 Request Timeout`).
+/// [`BridgeError::RequestTimeout`] so callers emit `408 Request Timeout`).
 pub async fn read_request_head_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     timeout: Duration,
@@ -231,12 +249,9 @@ pub async fn read_request_head_with_timeout<R: AsyncRead + Unpin>(
     tokio::time::timeout(timeout, read_request_head(reader))
         .await
         .map_err(|_| {
-            BridgeError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "HTTP request header read exceeded {}ms timeout",
-                    timeout.as_millis()
-                ),
+            BridgeError::RequestTimeout(format!(
+                "HTTP request header read exceeded {}ms timeout",
+                timeout.as_millis()
             ))
         })?
 }
@@ -266,7 +281,7 @@ pub async fn read_bounded_body<R: AsyncRead + Unpin>(
 }
 
 /// Reads the request body up to `max_bytes` within `timeout`, returning `413` if oversized or
-/// `std::io::ErrorKind::TimedOut` (`408 Request Timeout`) if the client stalls mid-body.
+/// [`BridgeError::RequestTimeout`] (`408 Request Timeout`) if the client stalls mid-body.
 pub async fn read_bounded_body_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     head: &HttpRequestHead,
@@ -282,14 +297,29 @@ pub async fn read_bounded_body_with_timeout<R: AsyncRead + Unpin>(
     tokio::time::timeout(timeout, read_bounded_body(reader, head, max_bytes))
         .await
         .map_err(|_| {
-            BridgeError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!(
-                    "HTTP request body read exceeded {}ms timeout",
-                    timeout.as_millis()
-                ),
+            BridgeError::RequestTimeout(format!(
+                "HTTP request body read exceeded {}ms timeout",
+                timeout.as_millis()
             ))
         })?
+}
+
+/// Performs an RFC 9112 §9.6 bounded lingering close: half-closes the write side and drains a
+/// bounded amount of unread client request bytes so clients receive `413`/`431`/`401` responses
+/// cleanly instead of `ERR_CONNECTION_RESET`.
+pub async fn linger_close_stream<S: AsyncRead + AsyncWrite + Unpin>(reader: &mut BufReader<S>) {
+    let _ = reader.get_mut().shutdown().await;
+    let _ = tokio::time::timeout(LINGER_DRAIN_TIMEOUT, async {
+        let mut drained = 0usize;
+        let mut sink = [0u8; 4096];
+        while drained < MAX_LINGER_DRAIN_BYTES {
+            match reader.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
+    })
+    .await;
 }
 
 /// Validates the HTTP `Host` header against DNS rebinding (`127.0.0.1`, `localhost`, `[::1]` only).
@@ -403,7 +433,7 @@ pub async fn write_json_response<W: AsyncWrite + Unpin>(
     .await
 }
 
-/// Writes an HTTP/1.1 response with standard hardened headers.
+/// Writes an HTTP/1.1 response with standard hardened headers and a bounded write timeout.
 pub async fn write_raw_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     status: u16,
@@ -412,30 +442,48 @@ pub async fn write_raw_response<W: AsyncWrite + Unpin>(
     cors_origin: Option<&str>,
     body: &[u8],
 ) -> Result<()> {
+    let is_bodiless = status == 204 || (100..200).contains(&status);
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         {PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n\
-         Cache-Control: no-store\r\n\
+         Content-Type: {content_type}\r\n"
+    );
+    // RFC 9110 §8.6: MUST NOT send Content-Length on 1xx or 204 No Content responses.
+    if !is_bodiless {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str(&format!(
+        "{PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n\
+         Cache-Control: private, no-store\r\n\
+         X-Frame-Options: DENY\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Vary: Origin\r\n\
-         Connection: close\r\n",
-        body.len()
-    );
+         Connection: close\r\n"
+    ));
     if let Some(origin) = cors_origin {
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type, {PROTOCOL_HEADER}, X-Wingwalk-Filename, X-Wingwalk-Site\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, {PROTOCOL_HEADER}, X-Wingwalk-Filename, X-Wingwalk-Site, X-Wingwalk-Bootstrap-Token\r\n\
              Access-Control-Expose-Headers: {PROTOCOL_HEADER}\r\n"
         ));
     }
     head.push_str("\r\n");
-    writer.write_all(head.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await?;
+    tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, async {
+        writer.write_all(head.as_bytes()).await?;
+        if !is_bodiless && !body.is_empty() {
+            writer.write_all(body).await?;
+        }
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| {
+        BridgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "HTTP response write timed out",
+        ))
+    })??;
     Ok(())
 }
 
@@ -448,7 +496,9 @@ pub async fn write_sse_headers<W: AsyncWrite + Unpin>(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream; charset=utf-8\r\n\
          {PROTOCOL_HEADER}: {PROTOCOL_VERSION}\r\n\
-         Cache-Control: no-store, no-transform\r\n\
+         Cache-Control: private, no-store, no-transform\r\n\
+         X-Frame-Options: DENY\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
          X-Content-Type-Options: nosniff\r\n\
          Referrer-Policy: no-referrer\r\n\
          Vary: Origin\r\n\
@@ -461,8 +511,17 @@ pub async fn write_sse_headers<W: AsyncWrite + Unpin>(
         ));
     }
     head.push_str("\r\n");
-    writer.write_all(head.as_bytes()).await?;
-    writer.flush().await?;
+    tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, async {
+        writer.write_all(head.as_bytes()).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| {
+        BridgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "SSE header write timed out",
+        ))
+    })??;
     Ok(())
 }
 

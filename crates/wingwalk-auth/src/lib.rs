@@ -19,21 +19,25 @@ pub use attestation::{
     known_yubico_model, normalize_aaguid, verify_attestation,
 };
 pub use error::{AuthError, Result};
-pub use git_verify::{HARDENED_GIT_FLAGS, SignedHeadProof, verify_git_signed_head};
+pub use git_verify::{
+    GIT_VERIFY_TIMEOUT, HARDENED_GIT_FLAGS, SignedHeadProof, verify_git_signed_head,
+};
 pub use session::{
     CHALLENGE_TTL_MS, ChallengeIssueRequest, CompletedAuthResult, ENROLL_TTL_MS,
     GATE_APPROVAL_TTL_MS, GateApprovalReceipt, IssuedChallenge, IssuedEnrollChallenge,
-    MAX_ACTIVE_SESSIONS, MAX_PENDING_CHALLENGES, MAX_PENDING_PER_ORIGIN, RESULT_TTL_MS,
-    SLIDING_IDLE_SECS, SessionSnapshot, WORKDAY_SESSION_CAP_SECS, WebAuthnManager, WebAuthnPolicy,
+    MAX_ACTIVE_SESSIONS, MAX_GATE_APPROVALS, MAX_PENDING_CHALLENGES, MAX_PENDING_PER_ORIGIN,
+    MAX_PENDING_RESULTS, RESULT_TTL_MS, SLIDING_IDLE_SECS, SessionSnapshot,
+    WORKDAY_SESSION_CAP_SECS, WebAuthnManager, WebAuthnPolicy,
 };
 pub use webauthn::{
-    ActionIntent, AssertionVerifyInput, EnrolledKey, KEYS_SCHEMA_VERSION, RegistrationVerifyInput,
-    VerifiedAssertion, decode_b64_any, decode_hex, encode_b64url, load_keys,
-    parse_cose_es256_pubkey, save_keys, verify_assertion, verify_registration,
+    ActionIntent, AssertionVerifyInput, EnrolledKey, KEYS_SCHEMA_VERSION, MAX_WEBAUTHN_CBOR_BYTES,
+    RegistrationVerifyInput, VerifiedAssertion, decode_b64_any, decode_hex, encode_b64url,
+    load_keys, parse_cose_es256_pubkey, save_keys, verify_assertion, verify_registration,
 };
 pub use x509::{
-    MAX_CERT_CHAIN_LEN, MAX_CERT_DER_BYTES, OID_BASIC_CONSTRAINTS, OID_ECDSA_WITH_SHA256,
-    OID_FIDO_GEN_CE_AAGUID, OID_ID_EC_PUBLIC_KEY, OID_PRIME256V1, ParsedCert, parse_pem_certs,
+    KEY_USAGE_DIGITAL_SIGNATURE, KEY_USAGE_KEY_CERT_SIGN, MAX_CERT_CHAIN_LEN, MAX_CERT_DER_BYTES,
+    MAX_PEM_CERTS, OID_BASIC_CONSTRAINTS, OID_ECDSA_WITH_SHA256, OID_FIDO_GEN_CE_AAGUID,
+    OID_ID_EC_PUBLIC_KEY, OID_KEY_USAGE, OID_PRIME256V1, ParsedCert, parse_pem_certs,
     parse_x509_der, verify_cert_chain, verify_cert_signature,
 };
 
@@ -836,18 +840,21 @@ mod tests {
 
         // Single-use T3 GateApproval bound to exact (intent, site, canonical_id, artifact_digest).
         let ch_gate = mgr
-            .issue_challenge(ChallengeIssueRequest {
-                intent: ActionIntent::Gate2Deploy,
-                site: Some("prod".into()),
-                canonical_id: Some("prob-42".into()),
-                artifact_digest: Some("sha256:deadbeef".into()),
-                risk_tier: RiskTier::T3CriticalBlastRadius,
-                summary: "Deploy prod".into(),
-                rp_id: rp_id.into(),
-                ceremony_origin: ceremony_origin.into(),
-                caller_origin: caller_origin.into(),
-                result_challenge_sha256_hex: None,
-            })
+            .issue_bound_challenge(
+                ChallengeIssueRequest {
+                    intent: ActionIntent::Gate2Deploy,
+                    site: Some("prod".into()),
+                    canonical_id: Some("prob-42".into()),
+                    artifact_digest: Some("sha256:deadbeef".into()),
+                    risk_tier: RiskTier::T3CriticalBlastRadius,
+                    summary: "Deploy prod".into(),
+                    rp_id: rp_id.into(),
+                    ceremony_origin: ceremony_origin.into(),
+                    caller_origin: caller_origin.into(),
+                    result_challenge_sha256_hex: None,
+                },
+                Some("action-binding".into()),
+            )
             .unwrap();
         let (ad3, cd3, sig3) = sign_assertion_fixture(
             rp_id,
@@ -875,10 +882,23 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            mgr.consume_gate_approval_for_origin(
+                &gate_tok,
+                "http://localhost:4040",
+                ActionIntent::Gate2Deploy,
+                Some("prod"),
+                Some("prob-42"),
+                Some("sha256:deadbeef"),
+                RiskTier::T3CriticalBlastRadius,
+            )
+            .is_err()
+        );
         // Exact tuple succeeds once.
         let receipt = mgr
-            .consume_gate_approval(
+            .consume_gate_approval_for_origin(
                 &gate_tok,
+                caller_origin,
                 ActionIntent::Gate2Deploy,
                 Some("prod"),
                 Some("prob-42"),
@@ -887,6 +907,11 @@ mod tests {
             )
             .unwrap();
         assert!(receipt.uv_verified);
+        assert_eq!(receipt.action_binding.as_deref(), Some("action-binding"));
+        assert_eq!(receipt.caller_origin, caller_origin);
+        assert_eq!(receipt.site.as_deref(), Some("prod"));
+        assert_eq!(receipt.canonical_id.as_deref(), Some("prob-42"));
+        assert_eq!(receipt.artifact_digest.as_deref(), Some("sha256:deadbeef"));
         // Replay MUST fail.
         assert!(
             mgr.consume_gate_approval(
@@ -1225,5 +1250,339 @@ enrolledAtUtc = "2025-12-01T00:00:00Z"
             out.cert_fingerprint_sha256.as_deref(),
             Some(parsed_leaf.fingerprint_sha256_hex.as_str())
         );
+    }
+
+    #[test]
+    fn unattested_and_legacy_keys_rejected_in_hardware_key_strict() {
+        let dir = temp_dir("legacy-reject");
+        let keys_path = dir.join("keys.toml");
+        let cred_sk = SigningKey::random(&mut OsRng);
+        let cred_id_b64 = encode_b64url(b"cred-legacy-1");
+        let sec1_hex = wingwalk_core::crypto::to_hex(
+            cred_sk.verifying_key().to_encoded_point(false).as_bytes(),
+        );
+
+        let legacy_key = EnrolledKey {
+            id: "key-legacy".into(),
+            label: "Migrated v1".into(),
+            credential_id_b64url: cred_id_b64.clone(),
+            pubkey_sec1_hex: sec1_hex.clone(),
+            aaguid_hex: wingwalk_core::crypto::to_hex(&YUBIKEY_5_NFC_AAGUID),
+            sign_count: 1,
+            transports: vec!["usb".into()],
+            enrolled_at_utc: "2025-12-01T00:00:00Z".into(),
+            auth_tier: AuthTier::HardwareKeyStrict,
+            attestation_verified: false,
+            legacy_unattested: true,
+            attestation_cert_sha256: None,
+        };
+        let (ad, cd, sig) = sign_assertion_fixture(
+            "localhost",
+            "http://localhost:8080",
+            "ch",
+            0x05,
+            2,
+            &cred_sk,
+        );
+        assert!(matches!(
+            verify_assertion(
+                &legacy_key,
+                &AssertionVerifyInput {
+                    credential_id_b64url: &cred_id_b64,
+                    authenticator_data_b64url: &ad,
+                    client_data_json_b64url: &cd,
+                    signature_b64url: &sig,
+                    expected_challenge_b64url: "ch",
+                    expected_rp_id: "localhost",
+                    expected_origin: "http://localhost:8080",
+                    require_uv: true,
+                    policy_tier: AuthTier::HardwareKeyStrict,
+                }
+            ),
+            Err(AuthError::PolicyViolation(_))
+        ));
+
+        save_keys(&keys_path, &[legacy_key]).unwrap();
+        let mgr = WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Strict,
+                auth_tier: AuthTier::HardwareKeyStrict,
+                keys_path,
+                ..Default::default()
+            },
+            Arc::new(MockClock::new(TEST_NOW_MS)),
+        )
+        .unwrap();
+        assert!(matches!(
+            mgr.issue_challenge(ChallengeIssueRequest {
+                intent: ActionIntent::SessionUnlock,
+                site: None,
+                canonical_id: None,
+                artifact_digest: None,
+                risk_tier: RiskTier::T1LocalSource,
+                summary: "unlock".into(),
+                rp_id: "localhost".into(),
+                ceremony_origin: "http://localhost:8080".into(),
+                caller_origin: "http://localhost:3000".into(),
+                result_challenge_sha256_hex: None,
+            }),
+            Err(AuthError::PolicyViolation(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fido_u2f_rejects_nonzero_authdata_aaguid_and_unattested_aaguid_policy() {
+        let root_sk = SigningKey::random(&mut OsRng);
+        let root_der = build_p256_x509_cert(
+            "U2F Root",
+            "U2F Root",
+            root_sk.verifying_key().to_encoded_point(false).as_bytes(),
+            &root_sk,
+            "250101000000Z",
+            "300101000000Z",
+            true,
+            None,
+        );
+        let leaf_sk = SigningKey::random(&mut OsRng);
+        let leaf_no_oid = build_p256_x509_cert(
+            "U2F Leaf No OID",
+            "U2F Root",
+            leaf_sk.verifying_key().to_encoded_point(false).as_bytes(),
+            &root_sk,
+            "250101000000Z",
+            "300101000000Z",
+            false,
+            None,
+        );
+        let cred_sk = SigningKey::random(&mut OsRng);
+        let cred_pt = cred_sk.verifying_key().to_encoded_point(false);
+        let cred_id = b"cred-u2f-spoof";
+        let rp_hash = sha256(b"localhost");
+        let cd_hash = sha256(b"cd");
+        let mut msg = vec![0x00];
+        msg.extend_from_slice(&rp_hash);
+        msg.extend_from_slice(&cd_hash);
+        msg.extend_from_slice(cred_id);
+        msg.extend_from_slice(cred_pt.as_bytes());
+        let sig: DerSignature = leaf_sk.sign(&msg);
+        let att_stmt = vec![
+            (
+                CborValue::Text("sig".into()),
+                CborValue::Bytes(sig.as_bytes().to_vec()),
+            ),
+            (
+                CborValue::Text("x5c".into()),
+                CborValue::Array(vec![CborValue::Bytes(leaf_no_oid)]),
+            ),
+        ];
+        let policy = AttestationPolicy {
+            auth_tier: AuthTier::HardwareKeyStrict,
+            require_yubikey_aaguid: true,
+            trust_anchors: vec![parse_x509_der(&root_der).unwrap()],
+            ..Default::default()
+        };
+
+        // 1. Non-zero authData AAGUID claiming YubiKey MUST be rejected on fido-u2f.
+        let ad_nonzero = build_registration_auth_data(
+            "localhost",
+            0x45,
+            0,
+            YUBIKEY_5_NFC_AAGUID,
+            cred_id,
+            cred_sk.verifying_key(),
+        );
+        assert!(
+            verify_attestation(
+                &AttestationInput {
+                    fmt: "fido-u2f",
+                    att_stmt: &att_stmt,
+                    auth_data: &ad_nonzero,
+                    client_data_hash: &cd_hash,
+                    rp_id_hash: &rp_hash,
+                    credential_id: cred_id,
+                    pubkey_sec1: cred_pt.as_bytes(),
+                    aaguid_bytes: &YUBIKEY_5_NFC_AAGUID,
+                    now_unix_secs: 1_767_225_600,
+                },
+                &policy
+            )
+            .is_err()
+        );
+
+        // 2. All-zero authData AAGUID + cert lacking OID MUST fail when require_yubikey_aaguid=true.
+        let ad_zero = build_registration_auth_data(
+            "localhost",
+            0x45,
+            0,
+            [0_u8; 16],
+            cred_id,
+            cred_sk.verifying_key(),
+        );
+        assert!(
+            verify_attestation(
+                &AttestationInput {
+                    fmt: "fido-u2f",
+                    att_stmt: &att_stmt,
+                    auth_data: &ad_zero,
+                    client_data_hash: &cd_hash,
+                    rp_id_hash: &rp_hash,
+                    credential_id: cred_id,
+                    pubkey_sec1: cred_pt.as_bytes(),
+                    aaguid_bytes: &[0_u8; 16],
+                    now_unix_secs: 1_767_225_600,
+                },
+                &policy
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn x509_rejects_feb_31_and_dangling_symlink_keys_and_redacts_result_debug() {
+        let sk = SigningKey::random(&mut OsRng);
+        let bad_date_der = build_p256_x509_cert(
+            "Bad Date",
+            "Bad Date",
+            sk.verifying_key().to_encoded_point(false).as_bytes(),
+            &sk,
+            "260231000000Z",
+            "300101000000Z",
+            true,
+            None,
+        );
+        assert!(parse_x509_der(&bad_date_der).is_err());
+
+        #[cfg(unix)]
+        {
+            let dir = temp_dir("dangling-keys");
+            let link = dir.join("dangling.toml");
+            std::os::unix::fs::symlink(dir.join("does-not-exist.toml"), &link).unwrap();
+            assert!(
+                matches!(load_keys(&link), Err(AuthError::PolicyViolation(_))),
+                "dangling symlink keys.toml must fail closed"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        let res = CompletedAuthResult {
+            site: None,
+            intent: ActionIntent::SessionUnlock,
+            key_id: "key-1".into(),
+            auth_tier: AuthTier::HardwareKeyStrict,
+            risk_tier: RiskTier::T1LocalSource,
+            uv_verified: true,
+            session_token: Some("wws-super-secret-token".into()),
+            gate_approval_token: Some("wwg-super-secret-gate".into()),
+            expires_in_secs: 60,
+        };
+        let dbg = format!("{res:?}");
+        assert!(!dbg.contains("wws-super-secret-token"));
+        assert!(!dbg.contains("wwg-super-secret-gate"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn try_from_config_loads_pem_and_rejects_symlink_and_is_challenge_pending_gcs() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        let dir = temp_dir("try-cfg");
+        let root_sk = SigningKey::random(&mut OsRng);
+        let root_der = build_p256_x509_cert(
+            "Cfg Root",
+            "Cfg Root",
+            root_sk.verifying_key().to_encoded_point(false).as_bytes(),
+            &root_sk,
+            "250101000000Z",
+            "300101000000Z",
+            true,
+            None,
+        );
+        let pem_path = dir.join("roots.pem");
+        fs::write(
+            &pem_path,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                STANDARD.encode(&root_der)
+            ),
+        )
+        .unwrap();
+
+        let mut cfg = wingwalk_core::config::WebAuthnConfig {
+            trust_anchors_pem_path: Some(pem_path.to_string_lossy().into_owned()),
+            keys_path: Some(dir.join("keys.toml")),
+            ..Default::default()
+        };
+        let pol = WebAuthnPolicy::try_from_config(&cfg).unwrap();
+        assert_eq!(pol.trust_anchors.len(), 1);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("roots-link.pem");
+            std::os::unix::fs::symlink(&pem_path, &link).unwrap();
+            cfg.trust_anchors_pem_path = Some(link.to_string_lossy().into_owned());
+            assert!(WebAuthnPolicy::try_from_config(&cfg).is_err());
+        }
+
+        let clock = Arc::new(MockClock::new(TEST_NOW_MS));
+        let mgr = WebAuthnManager::with_clock(pol, clock.clone()).unwrap();
+        let enr = mgr
+            .issue_enroll_challenge(
+                "localhost",
+                "http://localhost:4000",
+                "http://localhost:4000",
+            )
+            .unwrap();
+        assert!(mgr.is_challenge_pending(&enr.request_id));
+        clock.advance_ms(ENROLL_TTL_MS + 1);
+        assert!(!mgr.is_challenge_pending(&enr.request_id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hardened_git_neutralizes_gpg_x509_program_when_allowed_signers_none() {
+        assert!(HARDENED_GIT_FLAGS.contains(&"gpg.x509.program=/usr/bin/false"));
+        assert!(HARDENED_GIT_FLAGS.contains(&"safe.bareRepository=explicit"));
+        let dir = temp_dir("git-x509");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("/usr/bin/git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "T"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "unsigned"]);
+
+        let marker = dir.join("x509-pwned");
+        let poison = dir.join("evil-x509.sh");
+        fs::write(
+            &poison,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&poison, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        run_git(&["config", "gpg.format", "x509"]);
+        run_git(&["config", "gpg.x509.program", &poison.to_string_lossy()]);
+
+        assert!(verify_git_signed_head(&repo, None, None).is_err());
+        assert!(
+            !marker.exists(),
+            "poisoned gpg.x509.program must never execute"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

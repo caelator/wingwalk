@@ -29,7 +29,7 @@ use wingwalk_protocol::PROTOCOL_VERSION;
 use wingwalk_repair::{
     DEFAULT_BACKUP_TTL_MS, GcReport, SystemProcessLiveness, gc_orphaned_worktrees_and_backups,
 };
-use wingwalk_sandbox::ensure_private_dir;
+use wingwalk_sandbox::{ensure_private_dir, write_private_file};
 use wingwalk_studio::{
     CouncilRunMode, ProjectProfile, StudioActor, StudioActorHandle, StudioRuntimeConfig,
     StudioShellConfig, StudioShellHost,
@@ -37,6 +37,9 @@ use wingwalk_studio::{
 
 #[derive(Debug, Error)]
 pub enum LauncherError {
+    #[error("{0}")]
+    Help(String),
+
     #[error("{0}")]
     Usage(String),
 
@@ -122,7 +125,19 @@ impl AppLaunchArgs {
         while i < items.len() {
             match items[i].as_str() {
                 "-h" | "--help" => {
-                    return Err(LauncherError::Usage(Self::usage_text()));
+                    return Err(LauncherError::Help(Self::usage_text()));
+                }
+                "--workspace" => {
+                    if positional_set {
+                        return Err(LauncherError::Usage(
+                            "only one workspace may be selected".into(),
+                        ));
+                    }
+                    i += 1;
+                    out.workspace = PathBuf::from(items.get(i).ok_or_else(|| {
+                        LauncherError::Usage("missing value for --workspace".into())
+                    })?);
+                    positional_set = true;
                 }
                 "--port" => {
                     i += 1;
@@ -212,15 +227,18 @@ impl AppLaunchArgs {
     pub fn usage_text() -> String {
         "Usage: wingwalk-app [workspace_path] [options]\n\
          Options:\n\
+           --workspace <path>            Select the active project directory\n\
            --port <u16>                  Bridge loopback port (default: 0 ephemeral)\n\
            --shell-port <u16>            Studio shell static host port (default: 0 ephemeral)\n\
            --studio-ui-dir <path>        Path to bundled web/dist/studio-ui assets\n\
            --auth-page-dir <path>        Path to bundled web/dist/auth-page assets\n\
+           --config-dir <path>           Override config/journal directory (alias: --config)\n\
            --sim | --live                Council mode (default: --sim)\n\
            --webauthn-mode <mode>        strict | gates-only | off (default: strict)\n\
            --dev-no-auth                 Alias for --webauthn-mode off (local dev/burn-in only)\n\
            --allow-mutations             Allow workspace patch/repair/revert mutations\n\
-           --headless                    Run Bridge + StudioShellHost without native macOS window"
+           --headless                    Run Bridge + StudioShellHost without native macOS window\n\
+           -h, --help                    Print this help text and exit 0"
             .to_owned()
     }
 }
@@ -236,12 +254,20 @@ pub struct StudioReadinessPayload {
     pub auth_url: String,
     pub mode: String,
     pub webauthn_mode: String,
+    pub bridge_id: String,
+    pub ceremony_origin: String,
+    pub enrollment_required: bool,
+    pub enrollment_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bridge_token: Option<String>,
+    pub enrollment_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub council_warning: Option<String>,
     pub workspace: String,
     pub allow_mutations: bool,
     pub gc_pruned_worktrees: usize,
     pub gc_pruned_backups: usize,
+    #[serde(default)]
+    pub gc_pruned_sandboxes: usize,
     pub protocol_version: u32,
 }
 
@@ -298,6 +324,19 @@ pub struct RunningStudioStack {
     pub bridge: BridgeServer,
     pub shell: StudioShellHost,
     pub readiness: StudioReadinessPayload,
+    _handoff: LaunchFiles,
+}
+
+/// Unique per-launch files can be removed without racing a second server.
+#[derive(Default)]
+struct LaunchFiles(Vec<PathBuf>);
+
+impl Drop for LaunchFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl RunningStudioStack {
@@ -314,13 +353,28 @@ impl RunningStudioStack {
 /// runtime **without** calling `rt.enter()` on the calling thread, and spawns [`StudioActor`]
 /// using `rt.handle().clone()`.
 pub fn bootstrap_app(cfg: &AppLauncherConfig, clock: Arc<dyn Clock>) -> Result<BootstrappedApp> {
+    let profile = ProjectProfile::try_local(
+        "default",
+        &cfg.profile_name,
+        &cfg.workspace_root,
+        &cfg.journal_dir,
+    )?;
+    bootstrap_profile(cfg, clock, profile)
+}
+
+fn bootstrap_profile(
+    cfg: &AppLauncherConfig,
+    clock: Arc<dyn Clock>,
+    profile: ProjectProfile,
+) -> Result<BootstrappedApp> {
     let migration = if cfg.config_dir.is_dir() {
         Some(migrate_v1_config_dir(&cfg.config_dir)?)
     } else {
         None
     };
 
-    let gc_report = gc_orphaned_worktrees_and_backups(
+    let _evidence = wingwalk_studio::preserve_job_backups(&cfg.journal_dir)?;
+    let mut gc_report = gc_orphaned_worktrees_and_backups(
         &cfg.workspace_root,
         &cfg.journal_dir,
         cfg.backup_ttl_ms,
@@ -328,18 +382,18 @@ pub fn bootstrap_app(cfg: &AppLauncherConfig, clock: Arc<dyn Clock>) -> Result<B
         &SystemProcessLiveness,
     )?;
 
+    gc_report.pruned_sandboxes = wingwalk_sandbox::EphemeralSandbox::prune_orphans(&[
+        &cfg.workspace_root,
+        &cfg.journal_dir,
+        &cfg.config_dir,
+    ])?;
+
     // Single multi-threaded Tokio runtime — NEVER call `rt.enter()` on the main thread!
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()?;
 
-    let profile = ProjectProfile::local(
-        "default",
-        &cfg.profile_name,
-        &cfg.workspace_root,
-        &cfg.journal_dir,
-    );
     let actor = StudioActor::with_council_mode(profile, clock, cfg.council_mode)?;
     let rt_handle = runtime.handle().clone();
     let studio = StudioActorHandle::spawn(actor, &rt_handle);
@@ -358,18 +412,44 @@ pub fn bootstrap_default(workspace_root: impl Into<PathBuf>) -> Result<Bootstrap
     bootstrap_app(&cfg, Arc::new(SystemClock))
 }
 
-/// Auto-discovers bundled `web/dist/<subdir>` or macOS `.app/Contents/Resources/<subdir>`.
+fn env_asset_dir_for_subdir(subdir: &str) -> Option<PathBuf> {
+    let key = match subdir {
+        "studio-ui" => "WINGWALK_STUDIO_UI_DIR",
+        "auth-page" => "WINGWALK_AUTH_PAGE_DIR",
+        "widget" => "WINGWALK_WIDGET_DIR",
+        _ => return None,
+    };
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn has_expected_asset_entry(dir: &Path, subdir: &str) -> bool {
+    dir.is_dir()
+        && (dir.join("index.html").is_file()
+            || (subdir == "widget" && dir.join("widget-frame.html").is_file()))
+}
+
+/// Auto-discovers bundled macOS `.app/Contents/Resources/<subdir>` or explicit env/CLI overrides.
+///
+/// Untrusted `cwd/web/dist/...` and `workspace/web/dist/...` paths are NEVER probed in release
+/// builds (preventing untrusted repository UI hijack).
 #[must_use]
 pub fn discover_web_asset_dir(
     explicit: Option<&Path>,
     workspace: &Path,
     subdir: &str,
 ) -> Option<PathBuf> {
+    let env_override = if explicit.is_none() {
+        env_asset_dir_for_subdir(subdir)
+    } else {
+        None
+    };
     let exe_path = std::env::current_exe().ok();
     let cwd = std::env::current_dir().ok();
     let home = wingwalk_sandbox::home_dir();
     discover_web_asset_dir_with_exe(
-        explicit,
+        explicit.or(env_override.as_deref()),
         exe_path.as_deref(),
         cwd.as_deref(),
         workspace,
@@ -382,13 +462,13 @@ pub fn discover_web_asset_dir(
 fn discover_web_asset_dir_with_exe(
     explicit: Option<&Path>,
     exe_path: Option<&Path>,
-    cwd: Option<&Path>,
-    workspace: &Path,
+    _cwd: Option<&Path>,
+    _workspace: &Path,
     home: Option<&Path>,
     subdir: &str,
 ) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return p.is_dir().then(|| p.to_path_buf());
+        return has_expected_asset_entry(p, subdir).then(|| p.to_path_buf());
     }
     let mut candidates = Vec::new();
     if let Some(exe) = exe_path
@@ -396,13 +476,14 @@ fn discover_web_asset_dir_with_exe(
     {
         // macOS .app/Contents/MacOS/Wingwalk -> ../Resources/<subdir>
         candidates.push(exe_dir.join("../Resources").join(subdir));
-        // Dev build target/debug|release -> ../../web/dist/<subdir>
-        candidates.push(exe_dir.join("../../web/dist").join(subdir));
+        // Dev cargo target/debug -> ../../web/dist/<subdir> (debug builds + explicit opt-in only)
+        #[cfg(debug_assertions)]
+        if std::env::var_os("WINGWALK_DEV_REPO_ASSETS").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            candidates.push(exe_dir.join("../../web/dist").join(subdir));
+        }
     }
-    if let Some(dir) = cwd {
-        candidates.push(dir.join("web/dist").join(subdir));
-    }
-    candidates.push(workspace.join("web/dist").join(subdir));
     if let Some(h) = home {
         candidates.push(
             h.join("Applications/Wingwalk.app/Contents/Resources")
@@ -413,33 +494,44 @@ fn discover_web_asset_dir_with_exe(
 
     candidates
         .into_iter()
-        .find(|p| p.is_dir() && p.join("index.html").is_file())
+        .find(|p| has_expected_asset_entry(p, subdir))
 }
 
-/// Resolves the effective workspace directory, gracefully falling back to `home_dir()` when
-/// launched without an explicit workspace argument from `/` or an unwritable working directory
-/// (such as macOS Finder / LaunchServices double-click launches).
+/// An implicit project root must be writable, narrower than HOME, and never /.
+/// LaunchServices has no project cwd, so leave that decision to the user.
 #[must_use]
 pub fn resolve_effective_workspace(
     requested: &Path,
     cwd: Option<&Path>,
     home: Option<&Path>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     if requested != Path::new(".") {
-        return requested.to_path_buf();
+        return Some(requested.to_path_buf());
     }
-    if let Some(dir) = cwd
-        && is_usable_default_workspace(dir)
-    {
-        return dir.to_path_buf();
+    cwd.filter(|dir| Some(*dir) != home && is_usable_default_workspace(dir))
+        .map(Path::to_path_buf)
+}
+
+fn select_project(headless: bool) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if !headless {
+        let selection=Command::new("/usr/bin/osascript")
+            .args(["-e", r#"POSIX path of (choose folder with prompt "Choose a project folder for Wingwalk Studio")"#])
+            .stdin(Stdio::null()).output()?;
+        if selection.status.success() {
+            let path = String::from_utf8(selection.stdout)
+                .map_err(|_| LauncherError::Usage("invalid project path".into()))?;
+            let selected = PathBuf::from(path.trim_end_matches('\n'));
+            if selected.is_absolute() && selected.is_dir() {
+                return Ok(selected);
+            }
+        }
     }
-    if let Some(h) = home
-        && h.is_dir()
-    {
-        return h.to_path_buf();
-    }
-    cwd.map(Path::to_path_buf)
-        .unwrap_or_else(|| requested.to_path_buf())
+    #[cfg(not(target_os = "macos"))]
+    let _ = headless;
+    Err(LauncherError::Usage(
+        "choose an explicit project folder with --workspace".into(),
+    ))
 }
 
 fn is_usable_default_workspace(dir: &Path) -> bool {
@@ -473,20 +565,13 @@ fn is_usable_default_workspace(dir: &Path) -> bool {
     }
 }
 
-/// Auto-discovers the compiled SwiftPM `wingwalk-helper` binary.
+/// Auto-discovers the trusted compiled SwiftPM `wingwalk-helper` binary strictly via
+/// `WINGWALK_HELPER_BIN`, executable-relative bundle paths, or installed `Wingwalk.app` bundles.
+///
+/// Untrusted `cwd` and `workspace` directories are NEVER probed in release builds.
 #[must_use]
-pub fn discover_helper_binary(workspace: &Path) -> Option<PathBuf> {
-    if let Some(found) = wingwalk_platform::locate_wingwalk_helper() {
-        return Some(found);
-    }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("swift/WingwalkHelper/.build/release/wingwalk-helper"));
-        candidates.push(cwd.join("swift/WingwalkHelper/.build/debug/wingwalk-helper"));
-    }
-    candidates.push(workspace.join("swift/WingwalkHelper/.build/release/wingwalk-helper"));
-    candidates.push(workspace.join("swift/WingwalkHelper/.build/debug/wingwalk-helper"));
-    candidates.into_iter().find(|p| p.is_file())
+pub fn discover_helper_binary(_workspace: &Path) -> Option<PathBuf> {
+    wingwalk_platform::locate_wingwalk_helper()
 }
 
 /// Starts the full live Studio stack (`BridgeServer` + `StudioShellHost` + `StudioActor`) on the
@@ -500,7 +585,22 @@ pub fn start_studio_stack(
         std::env::current_dir().ok().as_deref(),
         wingwalk_sandbox::home_dir().as_deref(),
     );
-    let canon_ws = std::fs::canonicalize(&effective_ws).unwrap_or(effective_ws);
+    let selected = match effective_ws {
+        Some(path) => path,
+        None => select_project(args.headless)?,
+    };
+    let canon_ws = std::fs::canonicalize(&selected)?;
+    if !canon_ws.is_dir()
+        || canon_ws.parent().is_none()
+        || wingwalk_sandbox::home_dir()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .as_ref()
+            == Some(&canon_ws)
+    {
+        return Err(LauncherError::Usage(
+            "select a project directory other than HOME or a filesystem root".into(),
+        ));
+    }
     let mut cfg = AppLauncherConfig::from_workspace(&canon_ws);
     if let Some(ref custom_cfg_dir) = args.config_dir {
         cfg.config_dir = custom_cfg_dir.clone();
@@ -514,8 +614,75 @@ pub fn start_studio_stack(
             .ok_or(LauncherError::MissingStudioAssets)?;
     let auth_page_root =
         discover_web_asset_dir(args.auth_page_dir.as_deref(), &canon_ws, "auth-page");
+    let widget_root = discover_web_asset_dir(None, &canon_ws, "widget");
+    for name in ["index.html", "studio-ui.css", "studio-ui.js", "tokens.css"] {
+        if !studio_ui_root.join(name).is_file() {
+            return Err(LauncherError::Usage(format!(
+                "missing Studio asset {name} in {}",
+                studio_ui_root.display()
+            )));
+        }
+    }
+    for name in ["index.html", "auth.css", "auth.js", "tokens.css"] {
+        if !auth_page_root
+            .as_ref()
+            .is_some_and(|p| p.join(name).is_file())
+        {
+            return Err(LauncherError::Usage(format!(
+                "missing WebAuthn asset {name}, configure --auth-page-dir or WINGWALK_AUTH_PAGE_DIR"
+            )));
+        }
+    }
 
-    let boot = bootstrap_app(&cfg, clock.clone())?;
+    // Load & strictly validate workspace `wingwalk.toml` so WebAuthn policy, extension_ids, and
+    // `[bridge].allow_origins` (NEVER `[[sites]].origins`!) are enforced identically on boot.
+    let loaded_profile = ProjectProfile::try_local(
+        "default",
+        &cfg.profile_name,
+        &cfg.workspace_root,
+        &cfg.journal_dir,
+    )?;
+    let cfg_allow_origins = loaded_profile.config.bridge.allow_origins.clone();
+    let mut cfg_extension_ids = loaded_profile.config.bridge.extension_ids.clone();
+    for origin in &cfg_allow_origins {
+        if let Some(id) = origin
+            .trim_end_matches('/')
+            .strip_prefix("chrome-extension://")
+            && !cfg_extension_ids.iter().any(|known| known == id)
+        {
+            cfg_extension_ids.push(id.to_owned());
+        }
+    }
+    let publish_native_descriptor = !cfg_extension_ids.is_empty();
+    let mut auth_cfg = loaded_profile.config.webauthn.clone();
+    // Resolve operator paths against the selected project, independently of
+    // Finder / terminal working directory. Never let a project lower strict mode.
+    if let Some(path) = auth_cfg.trust_anchors_pem_path.as_mut() {
+        *path = canon_ws.join(&*path).to_string_lossy().into_owned();
+    }
+    let mut wa_policy = WebAuthnPolicy::try_from_config(&auth_cfg)?;
+    wa_policy.mode = args.webauthn_mode;
+    wa_policy.keys_path = cfg.config_dir.join(
+        auth_cfg
+            .keys_path
+            .as_deref()
+            .unwrap_or_else(|| Path::new("keys.toml")),
+    );
+    if wa_policy.keys_path.parent() != Some(cfg.config_dir.as_path())
+        || !wa_policy
+            .keys_path
+            .file_name()
+            .is_some_and(|v| v.to_string_lossy().ends_with(".toml"))
+    {
+        return Err(LauncherError::Usage("webauthn.keys_path must name a TOML file directly in the private Wingwalk config directory".into()));
+    }
+
+    let boot = bootstrap_profile(&cfg, clock.clone(), loaded_profile)?;
+    if let Some(report) = &boot.migration {
+        for warning in &report.warnings {
+            eprintln!("wingwalk migration warning: {warning}");
+        }
+    }
     let gc_pruned_worktrees = boot.gc_report.pruned_worktrees.len();
     let gc_pruned_backups = boot.gc_report.pruned_backups.len();
 
@@ -527,23 +694,33 @@ pub fn start_studio_stack(
     let token_str = format!("wwb-{}", random_hex(24));
     let bridge_token = SecretBytes::new(token_str.as_bytes().to_vec());
 
-    let webauthn = Arc::new(WebAuthnManager::with_clock(
-        WebAuthnPolicy {
-            mode: args.webauthn_mode,
-            keys_path: cfg.config_dir.join("keys.toml"),
-            ..Default::default()
-        },
-        clock,
-    )?);
+    let webauthn = Arc::new(WebAuthnManager::with_clock(wa_policy, clock)?);
+    let bridge_id = format!("bridge-{}", random_hex(12));
+    let launch_id = bridge_id.clone();
+    let enrollment_required =
+        args.webauthn_mode != WebAuthnMode::Off && webauthn.needs_enrollment();
+    let enrollment_ready = webauthn.enrollment_ready();
+    let mut handoff = LaunchFiles::default();
+    let (bootstrap_token_opt, enrollment_file) = if enrollment_required && enrollment_ready {
+        let path = cfg.config_dir.join(format!("enroll-{bridge_id}.txt"));
+        let token = format!("wwenroll-{}", random_hex(24));
+        write_private_file(&path, token.as_bytes())?;
+        handoff.0.push(path.clone());
+        (Some(token), Some(path.display().to_string()))
+    } else {
+        (None, None)
+    };
+    let handoff_path = enrollment_file.clone();
 
     let effective_mode = boot.studio.council_mode().as_str().to_owned();
+    let council_warning = boot.studio.council_warning().map(str::to_owned);
     let bridge_bind = SocketAddr::from(([127, 0, 0, 1], args.bridge_port));
     let shell_bind = SocketAddr::from(([127, 0, 0, 1], args.shell_port));
     let service = boot.studio.bridge_service();
     let frame_slot = boot.studio.frame_slot();
+    let snapshots = boot.studio.subscribe_snapshots();
     let ws_display = canon_ws.display().to_string();
     let dev_token_opt = (args.webauthn_mode == WebAuthnMode::Off).then_some(token_str);
-    let readiness_token = dev_token_opt.clone();
 
     // Run async server startup on the background runtime via a dedicated scope so the main
     // thread NEVER calls `rt.enter()`.
@@ -552,30 +729,48 @@ pub fn start_studio_stack(
         let jh = scope.spawn(move || {
             rt_handle.block_on(async move {
                 // 1. Pre-bind shell listener to learn exact ephemeral shell port first so
-                //    BridgeServer can allowlist ONLY this exact Studio origin (zero wildcard CORS!).
+                //    BridgeServer can allowlist ONLY this exact Studio origin (plus validated
+                //    `[bridge].allow_origins` — NEVER remote `[[sites]].origins`!).
                 let shell_listener = tokio::net::TcpListener::bind(shell_bind).await?;
                 let shell_addr = shell_listener.local_addr()?;
                 let shell_origin_127 = format!("http://127.0.0.1:{}", shell_addr.port());
                 let shell_origin_localhost = format!("http://localhost:{}", shell_addr.port());
-                let auth_url = format!("{shell_origin_127}/auth");
+                // Canonical WebAuthn ceremony origin uses `http://localhost:<port>` to match `rp_id = "localhost"`.
+                let auth_url = format!("{shell_origin_localhost}/auth");
 
-                // 2. Start BridgeServer allowlisting the exact StudioShellHost origins.
+                let mut allow_origins =
+                    vec![shell_origin_localhost.clone(), shell_origin_127.clone()];
+                for origin in cfg_allow_origins {
+                    if !allow_origins.iter().any(|existing| existing == &origin) {
+                        allow_origins.push(origin);
+                    }
+                }
+
+                // 2. Start BridgeServer allowlisting exact StudioShellHost origins & `[bridge]` config.
                 let bridge = BridgeServer::start(
                     BridgeServerConfig {
                         bind_addr: bridge_bind,
+                        bridge_id: launch_id.clone(),
                         bridge_token,
-                        allow_origins: vec![shell_origin_127.clone(), shell_origin_localhost],
+                        allow_origins,
+                        extension_ids: cfg_extension_ids,
                         allow_mutations: args.allow_mutations,
+                        auth_origin: Some(shell_origin_localhost),
+                        enroll_bootstrap_token: bootstrap_token_opt,
                         ..Default::default()
                     },
                     service,
-                    webauthn,
+                    webauthn.clone(),
                 )
                 .await?;
                 let bridge_url = bridge.base_url().to_owned();
 
-                // 3. Start StudioShellHost serving bundled studio-ui, auth-page, and /studio-config.json!
+                // 3. Start StudioShellHost serving bundled studio-ui, auth-page, widget-frame, and /studio-config.json!
                 let runtime_config = StudioRuntimeConfig {
+                    bridge_id: launch_id,
+                    enrollment_required,
+                    enrollment_ready,
+                    enrollment_file: handoff_path,
                     bridge_url,
                     auth_url,
                     mode: effective_mode,
@@ -585,15 +780,29 @@ pub fn start_studio_stack(
                     allow_mutations: args.allow_mutations,
                     protocol_version: PROTOCOL_VERSION,
                 };
-                let shell = StudioShellHost::start_with_listener(
+                let shell = StudioShellHost::start_with_refresh(
                     shell_listener,
                     StudioShellConfig {
                         bind_addr: shell_addr,
                         studio_ui_root,
                         auth_page_root,
+                        widget_root,
                     },
                     Some(runtime_config),
                     frame_slot,
+                    Some(Box::new(move |cfg| {
+                        cfg.workspace = snapshots
+                            .borrow()
+                            .repo_identity
+                            .workspace_root
+                            .display()
+                            .to_string();
+                        cfg.enrollment_required =
+                            enrollment_required && webauthn.needs_enrollment();
+                        if !cfg.enrollment_required {
+                            cfg.enrollment_file = None;
+                        }
+                    })),
                 )
                 .await?;
 
@@ -604,6 +813,14 @@ pub fn start_studio_stack(
             .unwrap_or_else(|_| Err(LauncherError::Usage("startup thread panicked".into())))
     })?;
 
+    if publish_native_descriptor {
+        let tmp = cfg.config_dir.join(format!(".{bridge_id}.json.tmp"));
+        write_private_file(&tmp, bridge.native_descriptor().expose_secret())?;
+        if let Err(err) = std::fs::rename(&tmp, cfg.config_dir.join("native-bridge.json")) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err.into());
+        }
+    }
     let shell_url = shell.origin_url();
     let auth_url = format!("{shell_url}/auth");
     let bridge_url = bridge.base_url().to_owned();
@@ -615,15 +832,22 @@ pub fn start_studio_stack(
         auth_url,
         mode: boot.studio.council_mode().as_str().to_owned(),
         webauthn_mode: webauthn_mode_label.to_owned(),
-        bridge_token: readiness_token,
+        bridge_id,
+        ceremony_origin: bridge.ceremony_origin().to_owned(),
+        enrollment_required,
+        enrollment_ready,
+        enrollment_file,
+        council_warning,
         workspace: canon_ws.display().to_string(),
         allow_mutations: args.allow_mutations,
         gc_pruned_worktrees,
         gc_pruned_backups,
+        gc_pruned_sandboxes: boot.gc_report.pruned_sandboxes,
         protocol_version: PROTOCOL_VERSION,
     };
 
     Ok(RunningStudioStack {
+        _handoff: handoff,
         runtime: boot.runtime,
         studio: boot.studio,
         bridge,
@@ -634,6 +858,11 @@ pub fn start_studio_stack(
 
 /// Full production entry point shared by `wingwalk-app` and `wingwalk app`.
 pub fn run_app(args: AppLaunchArgs) -> Result<()> {
+    run_launcher(args, false)
+}
+
+/// Runs the same localhost shell and bridge for `app` and standalone `serve`.
+pub fn run_launcher(args: AppLaunchArgs, print_bootstrap_token: bool) -> Result<()> {
     if args.webauthn_mode == WebAuthnMode::Off {
         eprintln!(
             "WARNING: --webauthn-mode off / --dev-no-auth active (local development / burn-in only)"
@@ -646,6 +875,24 @@ pub fn run_app(args: AppLaunchArgs) -> Result<()> {
     println!("{ready_line}");
     let _ = std::io::stdout().flush();
 
+    if stack.readiness.enrollment_required && !stack.readiness.enrollment_ready {
+        eprintln!(
+            "Wingwalk requires attestation trust before registration. Configure [webauthn].trust_anchors_pem_path or pinned_leaf_fingerprints_sha256 and restart."
+        );
+    }
+    if let Some(path) = &stack.readiness.enrollment_file {
+        use std::io::IsTerminal;
+        eprintln!(
+            "Register a security key at {}?enroll=1 using the single-use code in {path}",
+            stack.readiness.auth_url
+        );
+        if print_bootstrap_token && std::io::stderr().is_terminal() {
+            eprintln!(
+                "Wingwalk single-use enrollment code: {}",
+                std::fs::read_to_string(path)?
+            );
+        }
+    }
     let shell_url = stack.readiness.shell_url.clone();
     let workspace_path = PathBuf::from(&stack.readiness.workspace);
 
@@ -811,6 +1058,12 @@ mod tests {
         )
         .unwrap();
 
+        for name in ["studio-ui.css", "studio-ui.js", "tokens.css"] {
+            fs::write(ui.join(name), "fixture").unwrap();
+        }
+        for name in ["auth.css", "auth.js", "tokens.css"] {
+            fs::write(auth.join(name), "fixture").unwrap();
+        }
         let args = AppLaunchArgs {
             workspace: ws,
             bridge_port: 0,
@@ -832,16 +1085,86 @@ mod tests {
         );
         assert!(stack.readiness.ready);
         assert!(stack.readiness.bridge_url.starts_with("http://127.0.0.1:"));
-        assert!(stack.readiness.shell_url.starts_with("http://127.0.0.1:"));
-        assert!(stack.readiness.auth_url.ends_with("/auth"));
+        assert!(stack.readiness.shell_url.starts_with("http://localhost:"));
+        assert_eq!(
+            stack.readiness.auth_url,
+            format!("{}/auth", stack.readiness.shell_url)
+        );
+        assert_eq!(stack.bridge.ceremony_origin(), stack.readiness.shell_url);
+        assert!(stack.readiness.enrollment_file.is_none());
+        let payload = serde_json::to_string(&stack.readiness).unwrap();
+        assert!(!payload.contains("wwenroll-") && !payload.contains("wwb-"));
         assert_eq!(stack.readiness.protocol_version, PROTOCOL_VERSION);
 
+        // A reload after switching must never advertise the previous project.
+        let next = root.join("second-project");
+        fs::create_dir(&next).unwrap();
+        let profile =
+            ProjectProfile::try_local("second", "Second", &next, root.join("journal2")).unwrap();
+        stack
+            .runtime
+            .block_on(stack.studio.switch_profile(profile))
+            .unwrap();
+        let mut socket = std::net::TcpStream::connect(stack.shell.addr()).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "GET /studio-config.json HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            stack.shell.addr().port()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut socket, &mut raw).unwrap();
+        let config: StudioRuntimeConfig =
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(config.workspace).unwrap(),
+            std::fs::canonicalize(next).unwrap()
+        );
+        assert_eq!(config.bridge_id, stack.readiness.bridge_id);
         stack.shutdown();
+        fs::write(
+            args.workspace.join("wingwalk.toml"),
+            format!(
+                "[webauthn]\npinned_leaf_fingerprints_sha256 = [\"{}\"]\n",
+                "a".repeat(64)
+            ),
+        )
+        .unwrap();
+        let strict = start_studio_stack(
+            &AppLaunchArgs {
+                webauthn_mode: WebAuthnMode::Strict,
+                ..args
+            },
+            Arc::new(MockClock::new(1_767_225_600_000)),
+        )
+        .unwrap();
+        assert!(strict.readiness.enrollment_required && strict.readiness.enrollment_ready);
+        let path = PathBuf::from(strict.readiness.enrollment_file.clone().unwrap());
+        let code = fs::read_to_string(&path).unwrap();
+        assert!(!code.is_empty());
+        assert!(
+            !serde_json::to_string(&strict.readiness)
+                .unwrap()
+                .contains(&code)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        strict.shutdown();
+        assert!(!path.exists());
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn ignores_macos_launchservices_psn_flags_and_handles_finder_cwd_fallback() {
+    fn finder_requires_project_selection_for_unsafe_or_missing_cwd() {
         let parsed = AppLaunchArgs::parse([
             "-psn_0_1234567",
             "--headless",
@@ -868,26 +1191,31 @@ mod tests {
             fs::set_permissions(&readonly_cwd, fs::Permissions::from_mode(0o555)).unwrap();
         }
 
-        // Finder launches with cwd = "/" -> MUST fall back to home_dir().
+        // Finder launches must never silently operate on the user's home.
+        assert_eq!(
+            resolve_effective_workspace(Path::new("."), Some(&fake_home), Some(&fake_home)),
+            None
+        );
+        assert!(select_project(true).is_err());
         assert_eq!(
             resolve_effective_workspace(Path::new("."), Some(Path::new("/")), Some(&fake_home)),
-            fake_home
+            None
         );
-        // Unwritable cwd -> MUST fall back to home_dir().
+        // An unwritable cwd needs explicit selection.
         #[cfg(unix)]
         assert_eq!(
             resolve_effective_workspace(Path::new("."), Some(&readonly_cwd), Some(&fake_home)),
-            fake_home
+            None
         );
         // Normal writable cwd -> preserved.
         assert_eq!(
             resolve_effective_workspace(Path::new("."), Some(&writable_cwd), Some(&fake_home)),
-            writable_cwd
+            Some(writable_cwd.clone())
         );
         // Explicit workspace arg -> always respected even when cwd = "/".
         assert_eq!(
             resolve_effective_workspace(&writable_cwd, Some(Path::new("/")), Some(&fake_home)),
-            writable_cwd
+            Some(writable_cwd.clone())
         );
 
         #[cfg(unix)]
@@ -940,6 +1268,36 @@ mod tests {
         assert_eq!(
             fs::canonicalize(&found_auth).unwrap(),
             fs::canonicalize(&res_auth).unwrap()
+        );
+
+        // Untrusted workspace/cwd `web/dist/studio-ui` MUST NOT be picked up!
+        let evil_ws = root.join("evil-repo");
+        let evil_ui = evil_ws.join("web/dist/studio-ui");
+        fs::create_dir_all(&evil_ui).unwrap();
+        fs::write(evil_ui.join("index.html"), "<!doctype html>evil").unwrap();
+        let no_res_exe = root.join("isolated/bin/wingwalk-app");
+        fs::create_dir_all(no_res_exe.parent().unwrap()).unwrap();
+        fs::write(&no_res_exe, b"").unwrap();
+        if let Some(found) = discover_web_asset_dir_with_exe(
+            None,
+            Some(&no_res_exe),
+            Some(&evil_ws),
+            &evil_ws,
+            Some(&fake_home),
+            "studio-ui",
+        ) {
+            assert_ne!(
+                fs::canonicalize(&found).unwrap(),
+                fs::canonicalize(&evil_ui).unwrap(),
+                "must never discover studio-ui from untrusted cwd/workspace"
+            );
+        }
+
+        // `--help` returns `LauncherError::Help` (stdout, exit 0) and documents `--config-dir`.
+        let help_err = AppLaunchArgs::parse(["--help"]).unwrap_err();
+        assert!(
+            matches!(help_err, LauncherError::Help(ref s) if s.contains("--config-dir")),
+            "expected Help with --config-dir, got {help_err:?}"
         );
 
         let _ = fs::remove_dir_all(&root);

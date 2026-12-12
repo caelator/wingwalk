@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-042"
+
+[[rules]]
+id = "WW-SEC-042"
+title = "Reject HTTP client errors during bridge discovery"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["ts", "tsx", "js", "mjs"]
+pattern = '\.status\s*>\s*0\s*&&\s*\w+\.status\s*<\s*500\b'
+skip_tests = true
+summary = "A 4xx response from another service cannot establish a usable Wingwalk connection."
+remediation = "Validate a successful handshake, protocol version and the expected bridge identity."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "web/apps/extension/src/background.ts"
+code = "return res.status > 0 && res.status < 500;"
+
+[[rules.tests.negative]]
+filename = "web/apps/extension/src/background.ts"
+code = "return res.ok && data.protocolVersion === PROTOCOL_VERSION && data.bridgeId === configuredId;"

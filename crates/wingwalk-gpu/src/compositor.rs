@@ -3,6 +3,9 @@
 use crate::error::{GpuError, Result};
 use wingwalk_media::AlphaMode;
 
+const MAX_CPU_COMPOSITOR_DIM: u32 = 16_384;
+const MAX_CPU_COMPOSITOR_BYTES: usize = 64 * 1024 * 1024;
+
 /// Pure safe Rust BT.709 video-range NV12 -> RGBA8 converter matching `NV12_COMPOSITOR_WGSL`.
 pub fn nv12_to_rgba_cpu(
     width: u32,
@@ -12,12 +15,32 @@ pub fn nv12_to_rgba_cpu(
     uv_plane: &[u8],
     uv_stride: u32,
 ) -> Result<Vec<u8>> {
-    if width == 0 || height == 0 || y_stride < width || uv_stride < width {
+    let min_uv_stride = width.div_ceil(2).saturating_mul(2);
+    if width == 0
+        || height == 0
+        || width > MAX_CPU_COMPOSITOR_DIM
+        || height > MAX_CPU_COMPOSITOR_DIM
+        || y_stride < width
+        || uv_stride < min_uv_stride
+    {
         return Err(GpuError::InvalidDimensions { width, height });
     }
-    let y_req = (y_stride as usize).saturating_mul(height as usize);
+    let Some(out_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Err(GpuError::InvalidDimensions { width, height });
+    };
+    if out_bytes > MAX_CPU_COMPOSITOR_BYTES {
+        return Err(GpuError::InvalidDimensions { width, height });
+    }
+    let Some(y_req) = (y_stride as usize).checked_mul(height as usize) else {
+        return Err(GpuError::InvalidDimensions { width, height });
+    };
     let uv_rows = (height as usize).div_ceil(2);
-    let uv_req = (uv_stride as usize).saturating_mul(uv_rows);
+    let Some(uv_req) = (uv_stride as usize).checked_mul(uv_rows) else {
+        return Err(GpuError::InvalidDimensions { width, height });
+    };
     if y_plane.len() < y_req || uv_plane.len() < uv_req {
         return Err(GpuError::InvalidNv12(format!(
             "planes too small for {width}x{height} (y={} < {y_req}, uv={} < {uv_req})",
@@ -26,13 +49,13 @@ pub fn nv12_to_rgba_cpu(
         )));
     }
 
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut out = vec![0u8; out_bytes];
     for row in 0..height as usize {
         let y_row_off = row * (y_stride as usize);
         let uv_row_off = (row / 2) * (uv_stride as usize);
         for col in 0..width as usize {
             let y_raw = f32::from(y_plane[y_row_off + col]) / 255.0;
-            let uv_col = (col & !1).min((uv_stride as usize).saturating_sub(2));
+            let uv_col = col & !1;
             let cb_raw = f32::from(uv_plane[uv_row_off + uv_col]) / 255.0;
             let cr_raw = f32::from(uv_plane[uv_row_off + uv_col + 1]) / 255.0;
 
@@ -126,21 +149,25 @@ pub fn composite_video_and_osd_cpu(
         }
         let a16 = u16::from(a);
         let inv = 255 - a16;
-        let (sr, sg, sb) = match osd_alpha_mode {
-            AlphaMode::Premultiplied => (
-                ((u16::from(src_px[0]) * 255 + a16 / 2) / a16).min(255),
-                ((u16::from(src_px[1]) * 255 + a16 / 2) / a16).min(255),
-                ((u16::from(src_px[2]) * 255 + a16 / 2) / a16).min(255),
-            ),
-            AlphaMode::Opaque | AlphaMode::Straight => (
-                u16::from(src_px[0]),
-                u16::from(src_px[1]),
-                u16::from(src_px[2]),
-            ),
-        };
-        dst_px[0] = ((sr * a16 + u16::from(dst_px[0]) * inv + 127) / 255) as u8;
-        dst_px[1] = ((sg * a16 + u16::from(dst_px[1]) * inv + 127) / 255) as u8;
-        dst_px[2] = ((sb * a16 + u16::from(dst_px[2]) * inv + 127) / 255) as u8;
+        match osd_alpha_mode {
+            AlphaMode::Premultiplied => {
+                // Direct Porter-Duff source-over: out = src_premul + dst * (1 - a)
+                dst_px[0] = ((u16::from(src_px[0]) * 255 + u16::from(dst_px[0]) * inv + 127) / 255)
+                    .min(255) as u8;
+                dst_px[1] = ((u16::from(src_px[1]) * 255 + u16::from(dst_px[1]) * inv + 127) / 255)
+                    .min(255) as u8;
+                dst_px[2] = ((u16::from(src_px[2]) * 255 + u16::from(dst_px[2]) * inv + 127) / 255)
+                    .min(255) as u8;
+            }
+            AlphaMode::Opaque | AlphaMode::Straight => {
+                dst_px[0] =
+                    ((u16::from(src_px[0]) * a16 + u16::from(dst_px[0]) * inv + 127) / 255) as u8;
+                dst_px[1] =
+                    ((u16::from(src_px[1]) * a16 + u16::from(dst_px[1]) * inv + 127) / 255) as u8;
+                dst_px[2] =
+                    ((u16::from(src_px[2]) * a16 + u16::from(dst_px[2]) * inv + 127) / 255) as u8;
+            }
+        }
         dst_px[3] = 255;
     }
 

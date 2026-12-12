@@ -104,8 +104,8 @@ assert_no_hosted_ci() {
 
 run_web_typecheck_and_test() {
     if [[ ! -f "${ROOT_DIR}/web/package.json" ]]; then
-        echo "skip: web/package.json not found"
-        return 0
+        echo "FAIL: web/package.json not found" >&2
+        return 1
     fi
     if [[ ! -d "${ROOT_DIR}/web/node_modules" ]]; then
         echo "error: web/node_modules missing; run 'npm --prefix web ci' first" >&2
@@ -116,9 +116,6 @@ run_web_typecheck_and_test() {
 }
 
 run_web_build() {
-    if [[ ! -f "${ROOT_DIR}/web/package.json" ]]; then
-        return 0
-    fi
     npm --prefix "${ROOT_DIR}/web" run build
 }
 
@@ -127,17 +124,22 @@ run_swift_tests() {
         echo "skip: Swift helper tests require macOS"
         return 0
     fi
-    if [[ -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] && command -v swift >/dev/null 2>&1; then
-        local clt_fw="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
-        if [[ -d "${clt_fw}" ]]; then
-            swift test --package-path "${ROOT_DIR}/swift/WingwalkHelper" \
-                --enable-swift-testing --disable-xctest \
-                -Xswiftc -F -Xswiftc "${clt_fw}"
-        else
-            swift test --package-path "${ROOT_DIR}/swift/WingwalkHelper"
+    if [[ ! -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] || ! command -v swift >/dev/null 2>&1; then
+        if [[ "${TIER}" == "a" ]]; then
+            echo "skip (Tier A only): swift/WingwalkHelper or swift toolchain unavailable" >&2
+            return 0
         fi
+        echo "FAIL: swift toolchain and swift/WingwalkHelper/Package.swift are required on macOS for Tier ${TIER_UPPER}" >&2
+        exit 1
+    fi
+    local clt_fw="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
+    if [[ -d "${clt_fw}" ]]; then
+        swift test --package-path "${ROOT_DIR}/swift/WingwalkHelper" \
+            --enable-swift-testing --disable-xctest \
+            -Xswiftc -F -Xswiftc "${clt_fw}"
     else
-        echo "skip: swift/WingwalkHelper/Package.swift or swift toolchain not found"
+        swift test --package-path "${ROOT_DIR}/swift/WingwalkHelper" \
+            --enable-swift-testing --disable-xctest
     fi
 }
 
@@ -145,23 +147,29 @@ run_swift_release_build() {
     if [[ "$(uname -s)" != "Darwin" ]]; then
         return 0
     fi
-    if [[ -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] && command -v swift >/dev/null 2>&1; then
-        swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper"
+    if [[ ! -f "${ROOT_DIR}/swift/WingwalkHelper/Package.swift" ]] || ! command -v swift >/dev/null 2>&1; then
+        echo "FAIL: swift toolchain is required on macOS for Tier ${TIER_UPPER} release build" >&2
+        exit 1
     fi
+    swift build -c release --package-path "${ROOT_DIR}/swift/WingwalkHelper"
 }
 
 run_chaosagent_ratchet() {
     if ! command -v chaosagent >/dev/null 2>&1; then
-        echo "warn: chaosagent CLI not installed; skipping ratchet verify" >&2
-        return 0
+        if [[ "${TIER}" == "a" ]]; then
+            echo "skip (Tier A only): chaosagent binary absent from PATH" >&2
+            return 0
+        fi
+        echo "FAIL: chaosagent CLI is required for Tier ${TIER_UPPER} ratchet verification (fail-closed)" >&2
+        exit 1
     fi
-    chaosagent ratchet verify
+    chaosagent ratchet verify --strict
 }
 
 run_chaosagent_custom_audit() {
     if ! command -v chaosagent >/dev/null 2>&1; then
-        echo "warn: chaosagent CLI not installed; skipping custom audit" >&2
-        return 0
+        echo "FAIL: chaosagent CLI is required for Tier ${TIER_UPPER} static security audit (fail-closed)" >&2
+        exit 1
     fi
     chaosagent audit --repo "${ROOT_DIR}" --packs custom --fail-on low
 }
@@ -186,7 +194,6 @@ run_clean_room_hygiene() {
         echo "FAIL: retired legacy swift/wingwalk-helper/ directory still exists" >&2
         exit 1
     fi
-    run_chaosagent_custom_audit
 }
 
 echo "Wingwalk v2 Local Verification — Tier ${TIER_UPPER} (CARGO_TARGET_DIR=${CARGO_TARGET_DIR})"
@@ -194,7 +201,8 @@ assert_no_hosted_ci
 
 # ---- Tier A (<10s fast inner-loop) ----
 run_step "Rust formatting (cargo fmt --all -- --check)" cargo fmt --all -- --check
-run_step "Rust workspace unit tests (--workspace --lib)" cargo test --workspace --lib
+run_step "Rust workspace unit tests (--workspace --lib)" cargo test --locked --workspace --lib
+run_step "Web production bundle build" run_web_build
 run_step "Web TypeScript typecheck & unit tests" run_web_typecheck_and_test
 run_step "Swift WingwalkHelper tests" run_swift_tests
 run_step "ChaosAgent custom ratchet fixtures" run_chaosagent_ratchet
@@ -206,14 +214,14 @@ if [[ "${TIER}" == "a" ]]; then
 fi
 
 # ---- Tier B (<45s pre-push gate) ----
-run_step "Rust workspace Clippy (-D warnings)" cargo clippy --workspace --all-targets --all-features -- -D warnings
-run_step "Facade feature matrix: -p wingwalk --no-default-features" cargo check -p wingwalk --all-targets --no-default-features
-run_step "Facade feature matrix: -p wingwalk --all-features" cargo check -p wingwalk --all-targets --all-features
-run_step "Canonical binaries check (wingwalk, wingwalk-app, wingwalk-nmh)" cargo check -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
-run_step "FlightDeck example check (--example flightdeck --all-features)" cargo check --example flightdeck --all-features
-run_step "Fuzz corpus & mutation suite (7 targets, offline)" cargo test --manifest-path fuzz/Cargo.toml --offline
-run_step "Web production bundle build" run_web_build
-run_step "ChaosAgent custom static audit (WW-SEC-001..014, 0 findings)" run_chaosagent_custom_audit
+run_step "Rust workspace Clippy (-D warnings)" cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+run_step "Facade feature matrix: -p wingwalk --no-default-features" cargo check --locked -p wingwalk --all-targets --no-default-features
+run_step "Facade feature matrix: -p wingwalk --all-features" cargo check --locked -p wingwalk --all-targets --all-features
+run_step "Canonical binaries check (wingwalk, wingwalk-app, wingwalk-nmh)" cargo check --locked -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
+run_step "FlightDeck example check (--example flightdeck --all-features)" cargo check --locked --example flightdeck --all-features
+run_step "Fuzz corpus & mutation suite (7 targets, offline)" cargo test --locked --manifest-path fuzz/Cargo.toml --offline
+run_step "Security invariant integration tests (v2_security_invariants)" cargo test --locked --test v2_security_invariants --all-features
+run_step "ChaosAgent custom static audit (WW-SEC-001..046, 0 findings)" run_chaosagent_custom_audit
 
 if [[ "${TIER}" == "b" ]]; then
     TOTAL_END="$(date +%s)"
@@ -222,9 +230,9 @@ if [[ "${TIER}" == "b" ]]; then
 fi
 
 # ---- Tier C (<3m full cross-stack suite) ----
-run_step "Full workspace tests (--workspace --all-features)" cargo test --workspace --all-features
-run_step "Facade tests (--no-default-features)" cargo test -p wingwalk --no-default-features
-run_step "Workspace rustdoc (cargo doc --no-deps)" cargo doc --workspace --no-deps
+run_step "Full workspace tests (--workspace --all-features)" cargo test --locked --workspace --all-features
+run_step "Facade tests (--no-default-features)" cargo test --locked -p wingwalk --no-default-features
+run_step "Workspace rustdoc (cargo doc --locked --no-deps)" cargo doc --locked --workspace --no-deps
 run_step "Shell script syntax checks" run_script_checks
 
 if [[ "${TIER}" == "c" ]]; then
@@ -234,10 +242,14 @@ if [[ "${TIER}" == "c" ]]; then
 fi
 
 # ---- Tier D (release, kill-switch & clean-room hygiene) ----
-run_step "Release fail-closed kill-switch tests (wingwalk-egui + wingwalk)" bash -c 'cargo test --release -p wingwalk-egui && cargo test --release -p wingwalk --lib'
-run_step "Release canonical binaries build" cargo build --release -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
+run_step "Release fail-closed kill-switch tests (wingwalk-egui + wingwalk)" bash -c 'cargo test --locked --release -p wingwalk-egui && cargo test --locked --release -p wingwalk --lib'
+run_step "Release canonical binaries build" cargo build --locked --release -p wingwalk-cli -p wingwalk-app -p wingwalk-nmh --bins
 run_step "Swift helper release build" run_swift_release_build
-run_step "Clean-room retirement & ChaosAgent audit" run_clean_room_hygiene
+run_step "Clean-room retirement checks" run_clean_room_hygiene
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    run_step "Reversible package replacement fixtures" bash scripts/test-macos-install.sh
+fi
+run_step "Git candidate and clean-room content audit" "$CARGO_TARGET_DIR/release/wingwalk" security audit --workspace "$ROOT_DIR"
 
 TOTAL_END="$(date +%s)"
 printf '\nALL TIER D CHECKS PASSED (%d steps in %ss)\n' "${STEPS_PASSED}" "$((TOTAL_END - TOTAL_START))"

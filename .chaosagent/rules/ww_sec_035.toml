@@ -1,0 +1,25 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-035"
+
+[[rules]]
+id = "WW-SEC-035"
+title = "Never forward client-directed forced undo from Studio"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.undo_repair\([^\n]*,\s*(?:force|true)\s*\)'
+require_file_matches = 'StudioActor'
+skip_tests = true
+summary = "Forced undo can overwrite live changes outside the approved restoration."
+remediation = "Reject force and backup substitutions and restore the selected manifest with conflict checks enabled."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "fn revert(actor: &mut StudioActor) { actor.workspace.undo_repair(&cid, explicit_backup, force)?; }"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "fn revert(actor: &mut StudioActor) { actor.workspace.undo_repair(&cid, Some(&approved_backup), false)?; }"

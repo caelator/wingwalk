@@ -116,26 +116,88 @@ export function scrubSensitiveUrl(rawUrl: string, baseHref = 'http://localhost')
   }
 }
 
+const INLINE_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+const BEARER_OR_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g;
+const KNOWN_SECRET_TOKEN_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+const KV_SECRET_RE =
+  /(\b(?:password|passwd|passcode|secret|token|api[-_]?key|access_token|refresh_token|id_token|client_secret|authorization)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;'"&]+)/gi;
+
+/**
+ * Scrubs inline URLs (userinfo, query/hash secrets), bearer/basic credentials, JWTs,
+ * common API keys, and secret `key=value` / `key: value` pairs from arbitrary telemetry text.
+ */
+export function scrubSensitiveText(raw: string, maxLen = 300): string {
+  const s = String(raw ?? '');
+  if (!s) return '';
+  return s
+    .replace(INLINE_URL_RE, (m) => scrubSensitiveUrl(m))
+    .replace(BEARER_OR_BASIC_RE, '$1 [REDACTED]')
+    .replace(JWT_RE, '[REDACTED_JWT]')
+    .replace(KNOWN_SECRET_TOKEN_RE, '[REDACTED_SECRET]')
+    .replace(KV_SECRET_RE, '$1[REDACTED]')
+    .slice(0, maxLen);
+}
+
+function scrubOptText(raw: string | null | undefined, maxLen: number): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = scrubSensitiveText(raw, maxLen);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
 export function redactTextForTarget(target: unknown, rawText: string | null | undefined): string | null {
   if (isSensitiveInputElement(target)) return '[REDACTED]';
   const trimmed = String(rawText ?? '').trim().replace(/\s+/g, ' ');
-  return trimmed ? trimmed.slice(0, 80) : null;
+  return trimmed ? scrubSensitiveText(trimmed, 80) : null;
 }
 
 export function sanitizeTelemetryEvent(ev: WatchEvent): WatchEvent {
-  if (ev.type === 'network_call') {
-    return {
-      ...ev,
-      url: scrubSensitiveUrl(ev.url),
-      ...(ev.errorSnippet ? { errorSnippet: ev.errorSnippet.slice(0, 160) } : {}),
-    };
+  switch (ev.type) {
+    case 'network_call':
+      return {
+        ...ev,
+        url: scrubSensitiveUrl(ev.url),
+        errorSnippet: ev.errorSnippet ? scrubSensitiveText(ev.errorSnippet, 160) : null,
+      };
+    case 'route_change':
+      return {
+        ...ev,
+        from: scrubSensitiveUrl(ev.from),
+        to: scrubSensitiveUrl(ev.to),
+      };
+    case 'app_log':
+      return {
+        ...ev,
+        message: scrubSensitiveText(ev.message, 300),
+      };
+    case 'text_input':
+      return {
+        ...ev,
+        text: ev.text === '[REDACTED]' ? '[REDACTED]' : scrubSensitiveText(ev.text, 160),
+      };
+    case 'pointer_click':
+      return {
+        ...ev,
+        targetText: ev.targetText === '[REDACTED]' ? '[REDACTED]' : scrubOptText(ev.targetText, 120),
+      };
+    case 'pointer_drag':
+      return {
+        ...ev,
+        targetText: ev.targetText === '[REDACTED]' ? '[REDACTED]' : scrubOptText(ev.targetText, 120),
+      };
+    case 'pointer_dwell':
+      return {
+        ...ev,
+        targetText: ev.targetText === '[REDACTED]' ? '[REDACTED]' : scrubOptText(ev.targetText, 120),
+      };
+    case 'region_highlight':
+      return {
+        ...ev,
+        targetText: ev.targetText === '[REDACTED]' ? '[REDACTED]' : scrubOptText(ev.targetText, 120),
+        regionSummary: scrubOptText(ev.regionSummary, 160),
+      };
+    default:
+      return ev;
   }
-  if (ev.type === 'route_change') {
-    return {
-      ...ev,
-      from: scrubSensitiveUrl(ev.from),
-      to: scrubSensitiveUrl(ev.to),
-    };
-  }
-  return ev;
 }

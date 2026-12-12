@@ -12,6 +12,7 @@ enum TrayTransport: @unchecked Sendable {
 @MainActor
 final class WingwalkTrayController: NSObject, NSApplicationDelegate {
     private let transport: TrayTransport
+    private let ipcQueue = DispatchQueue(label: "io.wingwalk.tray-ipc", qos: .userInitiated)
     private let seqLock = NSLock()
     private var nextSeq: UInt64 = 1
     var statusItem: NSStatusItem?
@@ -74,10 +75,17 @@ final class WingwalkTrayController: NSObject, NSApplicationDelegate {
             let endpoint = bridgeURL.appendingPathComponent("api/desktop/trigger")
             var req = URLRequest(url: endpoint)
             req.httpMethod = "POST"
+            req.timeoutInterval = 5.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["action": action])
-            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+            URLSession.shared.dataTask(with: req) { _, resp, err in
+                if let err {
+                    fputs("wingwalk-helper tray: HTTP trigger '\(action)' failed: \(err.localizedDescription)\n", stderr)
+                } else if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    fputs("wingwalk-helper tray: HTTP trigger '\(action)' returned status \(http.statusCode)\n", stderr)
+                }
+            }.resume()
         case .wwp2Uds(let fd):
             seqLock.lock()
             let seq = nextSeq
@@ -85,7 +93,14 @@ final class WingwalkTrayController: NSObject, NSApplicationDelegate {
             seqLock.unlock()
             guard let payload = try? JSONSerialization.data(withJSONObject: ["action": action]) else { return }
             let frame = Wwp2Frame(opcode: .trayTrigger, seq: seq, payload: payload)
-            try? Wwp2UnixSocket.writeFrame(fd: fd, frame: frame)
+            // Never block @MainActor on Darwin.write(); dispatch sequentially onto dedicated IPC queue.
+            ipcQueue.async {
+                do {
+                    try Wwp2UnixSocket.writeFrame(fd: fd, frame: frame)
+                } catch {
+                    fputs("wingwalk-helper tray: UDS trigger '\(action)' write failed: \(error)\n", stderr)
+                }
+            }
         }
     }
 
@@ -95,7 +110,7 @@ final class WingwalkTrayController: NSObject, NSApplicationDelegate {
             eventKind: UInt32(kEventHotKeyPressed)
         )
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
+        let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, eventRef, userData -> OSStatus in
                 guard let userData, let eventRef else { return noErr }
@@ -127,16 +142,25 @@ final class WingwalkTrayController: NSObject, NSApplicationDelegate {
             selfPtr,
             nil
         )
+        if installStatus != noErr {
+            fputs("wingwalk-helper tray: InstallEventHandler failed (OSStatus=\(installStatus))\n", stderr)
+        }
 
         let mods = UInt32(cmdKey | shiftKey | optionKey)
         var ref1: EventHotKeyRef?
         let id1 = EventHotKeyID(signature: 0x57574B31, id: 1)
-        RegisterEventHotKey(UInt32(kVK_ANSI_W), mods, id1, GetApplicationEventTarget(), 0, &ref1)
+        let rc1 = RegisterEventHotKey(UInt32(kVK_ANSI_W), mods, id1, GetApplicationEventTarget(), 0, &ref1)
+        if rc1 != noErr {
+            fputs("wingwalk-helper tray: RegisterEventHotKey(Cmd+Shift+Opt+W) failed (OSStatus=\(rc1))\n", stderr)
+        }
         hotKeyRefs.append(ref1)
 
         var ref2: EventHotKeyRef?
         let id2 = EventHotKeyID(signature: 0x57574B32, id: 2)
-        RegisterEventHotKey(UInt32(kVK_ANSI_R), mods, id2, GetApplicationEventTarget(), 0, &ref2)
+        let rc2 = RegisterEventHotKey(UInt32(kVK_ANSI_R), mods, id2, GetApplicationEventTarget(), 0, &ref2)
+        if rc2 != noErr {
+            fputs("wingwalk-helper tray: RegisterEventHotKey(Cmd+Shift+Opt+R) failed (OSStatus=\(rc2))\n", stderr)
+        }
         hotKeyRefs.append(ref2)
     }
 }
@@ -171,11 +195,20 @@ func runTray(args: [String], parentPid: pid_t) -> Int32 {
         }
     } else {
         guard let urlStr = argValue(args, "--bridge-url"),
-              let url = URL(string: urlStr),
-              args.contains("--token-stdin"),
-              let line = readLine(strippingNewline: true)
+              args.contains("--token-stdin")
         else {
             fputs("wingwalk-helper tray requires --ipc-socket <path> OR (--bridge-url <url> --token-stdin)\n", stderr)
+            return 1
+        }
+        let bridgePolicy = StudioWindowPolicy()
+        if case .block(let reason) = bridgePolicy.evaluate(urlString: urlStr, isMainFrame: true) {
+            fputs("wingwalk-helper tray rejected non-loopback --bridge-url: \(reason)\n", stderr)
+            return 2
+        }
+        guard let url = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let line = readLine(strippingNewline: true)
+        else {
+            fputs("wingwalk-helper tray: malformed --bridge-url or missing token on stdin\n", stderr)
             return 1
         }
         let token = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -189,6 +222,8 @@ func runTray(args: [String], parentPid: pid_t) -> Int32 {
     let app = NSApplication.shared
     let delegate = WingwalkTrayController(transport: transport)
     app.delegate = delegate
-    app.run()
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
     return 0
 }

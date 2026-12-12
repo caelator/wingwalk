@@ -15,9 +15,18 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Heap-allocated secret byte buffer that zeroizes its memory on drop and never leaks in `Debug`.
-#[derive(Clone, PartialEq, Eq)]
+/// Heap-allocated secret byte buffer that zeroizes its memory on drop, compares in constant time,
+/// and never leaks in `Debug`.
+#[derive(Clone)]
 pub struct SecretBytes(Vec<u8>);
+
+impl PartialEq for SecretBytes {
+    fn eq(&self, other: &Self) -> bool {
+        ct_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SecretBytes {}
 
 impl SecretBytes {
     /// Wraps raw secret bytes in a zeroize-on-drop container.
@@ -203,6 +212,10 @@ mod tests {
         assert!(!ct_eq(b"short", b"longer"));
 
         let s = SecretBytes::new(b"top-secret".to_vec());
+        let same = SecretBytes::new(b"top-secret".to_vec());
+        let diff = SecretBytes::new(b"top-secreT".to_vec());
+        assert_eq!(s, same);
+        assert_ne!(s, diff);
         let dbg = format!("{s:?}");
         assert!(!dbg.contains("top-secret"));
         assert!(dbg.contains("REDACTED"));

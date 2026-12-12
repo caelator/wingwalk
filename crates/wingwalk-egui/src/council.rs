@@ -82,7 +82,12 @@ pub(crate) fn render_council_drawer(
         .collapsible(false)
         .show(ctx, |ui| {
             ui.set_style(style.clone());
-            let body_h = (win_h - 130.0).max(24.0);
+            let reserved = if council.murderboard_blocked {
+                110.0
+            } else {
+                56.0
+            };
+            let body_h = (ui.available_height() - reserved).max(24.0);
             egui::ScrollArea::vertical().max_height(body_h).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     draw_badge(ui, council.deliberation.label(), badge(t.accent_soft, t.accent_soft_fg, t.accent));

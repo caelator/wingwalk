@@ -1,4 +1,5 @@
 import Foundation
+import Speech
 import Testing
 @testable import WingwalkHelperCore
 
@@ -98,5 +99,29 @@ struct SpeechTranscriberTests {
         #expect(payload.segments.isEmpty)
         #expect(payload.onDevice == true)
         #expect(payload.warning != nil)
+    }
+
+    @Test("Background recognition queue is serial, non-main, and never deadlocks synchronous wait")
+    func backgroundRecognitionQueueIsNonMainAndNonDeadlocking() {
+        let q = SpeechTranscriber.makeBackgroundRecognitionQueue()
+        #expect(q !== OperationQueue.main)
+        #expect(q.maxConcurrentOperationCount == 1)
+
+        if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) {
+            let assigned = SpeechTranscriber.configureBackgroundQueue(for: recognizer)
+            #expect(recognizer.queue === assigned)
+            #expect(recognizer.queue !== OperationQueue.main)
+            let group = DispatchGroup()
+            group.enter()
+            final class Flag: @unchecked Sendable { var ran = false }
+            let flag = Flag()
+            recognizer.queue.addOperation {
+                flag.ran = true
+                group.leave()
+            }
+            let waitRes = group.wait(timeout: .now() + 2.0)
+            #expect(waitRes == .success)
+            #expect(flag.ran == true)
+        }
     }
 }

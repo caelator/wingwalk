@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-034"
+
+[[rules]]
+id = "WW-SEC-034"
+title = "Require a digest supplied by the approving client"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.unwrap_or(?:_else)?\(\s*(?:\|\|\s*)?&?(?:staged_sha|staged\.patch_sha256|approval_vm\.patch_sha256)\b'
+skip_tests = true
+summary = "Substituting the current patch digest can promote another generation without explicit review."
+remediation = "Reject absent patchSha256 and compare the client digest and signed action with the pending generation."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "let approved_sha = body.get(\"patchSha256\").and_then(Value::as_str).unwrap_or(&staged_sha);"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "let approved_sha = body.get(\"patchSha256\").and_then(Value::as_str).ok_or_else(missing_digest)?;"

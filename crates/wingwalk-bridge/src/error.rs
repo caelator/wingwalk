@@ -23,6 +23,9 @@ pub enum BridgeError {
     #[error("method not allowed: {0}")]
     MethodNotAllowed(String),
 
+    #[error("request timeout: {0}")]
+    RequestTimeout(String),
+
     #[error("payload too large: {0}")]
     PayloadTooLarge(String),
 
@@ -31,6 +34,9 @@ pub enum BridgeError {
 
     #[error("too many requests: {0}")]
     TooManyRequests(String),
+
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
 
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
@@ -52,9 +58,11 @@ impl BridgeError {
             Self::Forbidden(_) => (403, "Forbidden"),
             Self::NotFound(_) => (404, "Not Found"),
             Self::MethodNotAllowed(_) => (405, "Method Not Allowed"),
+            Self::RequestTimeout(_) => (408, "Request Timeout"),
             Self::PayloadTooLarge(_) => (413, "Payload Too Large"),
             Self::TooManyRequests(_) => (429, "Too Many Requests"),
             Self::HeadersTooLarge(_) => (431, "Request Header Fields Too Large"),
+            Self::NotImplemented(_) => (501, "Not Implemented"),
             Self::ServiceUnavailable(_) => (503, "Service Unavailable"),
             Self::Auth(ae) => match ae {
                 wingwalk_auth::AuthError::InvalidInput(_) => (400, "Bad Request"),

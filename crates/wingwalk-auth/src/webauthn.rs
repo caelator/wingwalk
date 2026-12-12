@@ -14,13 +14,111 @@ use p256::ecdsa::{DerSignature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Cursor, Write};
-use std::path::Path;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
 use wingwalk_core::crypto::{ct_eq, random_hex, sha256, to_hex};
 use wingwalk_protocol::AuthTier;
 
 /// Current `keys.toml` schema version.
 pub const KEYS_SCHEMA_VERSION: u32 = 2;
+
+/// Maximum untrusted WebAuthn CBOR payload size accepted (`64 KiB`).
+pub const MAX_WEBAUTHN_CBOR_BYTES: usize = 64 * 1024;
+
+/// Maximum `keys.toml` file size loaded from disk (`1 MiB`).
+const MAX_KEYS_FILE_BYTES: u64 = 1024 * 1024;
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn read_regular_file_nofollow(
+    path: &Path,
+    max_bytes: u64,
+    require_mode_0600: bool,
+    label: &str,
+) -> Result<String> {
+    let lmeta = fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return Err(AuthError::PolicyViolation(format!(
+            "refusing non-regular or symlinked {label}: {}",
+            path.display()
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return AuthError::PolicyViolation(format!(
+                    "refusing symlinked {label}: {}",
+                    path.display()
+                ));
+            }
+        }
+        AuthError::Io(e)
+    })?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(AuthError::PolicyViolation(format!(
+            "refusing non-regular {label}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if require_mode_0600 && (fmeta.permissions().mode() & 0o077) != 0 {
+            return Err(AuthError::PolicyViolation(format!(
+                "refusing overly permissive {label} (expected 0600): {}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = require_mode_0600;
+    if fmeta.len() > max_bytes {
+        return Err(AuthError::PolicyViolation(format!(
+            "{label} `{}` exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(AuthError::PolicyViolation(format!(
+            "{label} `{}` exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(buf).map_err(|e| AuthError::Config(format!("invalid UTF-8 in {label}: {e}")))
+}
 
 /// Cryptographic action bound into every WebAuthn assertion challenge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +128,7 @@ pub enum ActionIntent {
     Gate1Approve,
     Gate2Deploy,
     Gate1Revert,
+    EnrollKey,
 }
 
 impl ActionIntent {
@@ -40,6 +139,7 @@ impl ActionIntent {
             Self::Gate1Approve => "gate1:approve",
             Self::Gate2Deploy => "gate2:deploy",
             Self::Gate1Revert => "gate1:revert",
+            Self::EnrollKey => "enroll:key",
         }
     }
 
@@ -50,6 +150,7 @@ impl ActionIntent {
             "gate1:approve" | "gate1_approve" | "approve_diff" => Ok(Self::Gate1Approve),
             "gate2:deploy" | "gate2_deploy" | "deploy" => Ok(Self::Gate2Deploy),
             "gate1:revert" | "gate1_revert" | "revert" => Ok(Self::Gate1Revert),
+            "enroll:key" => Ok(Self::EnrollKey),
             other => Err(AuthError::InvalidInput(format!(
                 "unknown webauthn intent: {other}"
             ))),
@@ -144,38 +245,32 @@ fn hex_nibble(b: u8) -> Result<u8> {
     }
 }
 
-/// Loads enrolled keys from `path` (returns empty vector if the file does not exist).
+/// Loads enrolled keys from `path` (returns empty vector ONLY when the path truly does not exist).
 ///
-/// Refuses symlinks, non-regular files, and Unix files with group/other permission bits (`& 0o077`).
+/// Inspects `symlink_metadata` first (rejecting dangling symlinks), then opens with `O_NOFOLLOW`
+/// and verifies via `fstat` that the descriptor is a regular file with mode `& 0o077 == 0`.
 pub fn load_keys(path: &Path) -> Result<Vec<EnrolledKey>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(AuthError::PolicyViolation(format!(
-            "refusing non-regular or symlinked keys file: {}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if (meta.permissions().mode() & 0o077) != 0 {
-            return Err(AuthError::PolicyViolation(format!(
-                "refusing overly permissive keys file (expected 0600): {}",
-                path.display()
-            )));
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AuthError::PolicyViolation(format!(
+                    "refusing non-regular or symlinked keys file: {}",
+                    path.display()
+                )));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(AuthError::Io(e)),
     }
-    let body = fs::read_to_string(path)?;
+    let body = read_regular_file_nofollow(path, MAX_KEYS_FILE_BYTES, true, "keys file")?;
     let parsed: KeyStoreFile =
         toml::from_str(&body).map_err(|e| AuthError::Config(e.to_string()))?;
     Ok(parsed.keys)
 }
 
 /// Atomically persists enrolled keys to `path` with `0o700` parent dir and `0o600` file permissions
-/// (`create_new` temp file + `write_all` + `sync_all` + `rename`).
+/// (`create_new` temp file + `write_all` + `sync_all` + `rename` + parent dir `sync_all`, with
+/// RAII temp-file cleanup on any failure).
 pub fn save_keys(path: &Path, keys: &[EnrolledKey]) -> Result<()> {
     let parent = path
         .parent()
@@ -217,16 +312,25 @@ pub fn save_keys(path: &Path, keys: &[EnrolledKey]) -> Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
     f.write_all(rendered.as_bytes())?;
     f.sync_all()?;
-    drop(f);
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
+    drop(f);
+
     fs::rename(&tmp, path)?;
+    tmp_guard.disarm();
+
+    #[cfg(unix)]
+    {
+        if let Ok(dir_f) = fs::File::open(parent) {
+            let _ = dir_f.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -275,8 +379,14 @@ fn verify_client_data(
     Ok(sha256(client_data_json))
 }
 
-/// Strictly decodes a single CBOR value, rejecting any trailing bytes.
+/// Strictly decodes a single bounded CBOR value, rejecting oversized payloads and trailing bytes.
 fn decode_cbor_exact(bytes: &[u8]) -> Result<CborValue> {
+    if bytes.is_empty() || bytes.len() > MAX_WEBAUTHN_CBOR_BYTES {
+        return Err(AuthError::Auth(format!(
+            "CBOR payload size out of bounds ({} bytes; max {MAX_WEBAUTHN_CBOR_BYTES})",
+            bytes.len()
+        )));
+    }
     let mut cursor = Cursor::new(bytes);
     let val: CborValue = ciborium::de::from_reader(&mut cursor)
         .map_err(|e| AuthError::Auth(format!("malformed CBOR payload: {e}")))?;
@@ -288,10 +398,39 @@ fn decode_cbor_exact(bytes: &[u8]) -> Result<CborValue> {
     Ok(val)
 }
 
+fn validate_extension_cbor_map(bytes: &[u8]) -> Result<()> {
+    let val = decode_cbor_exact(bytes)?;
+    let CborValue::Map(entries) = val else {
+        return Err(AuthError::Auth(
+            "authData extension data (ED=1) must be a CBOR map".into(),
+        ));
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (k, _) in entries {
+        let CborValue::Text(ks) = k else {
+            return Err(AuthError::Auth(
+                "authData extension map contains non-text key".into(),
+            ));
+        };
+        if !seen.insert(ks) {
+            return Err(AuthError::Auth(
+                "duplicate key in authData extension CBOR map".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Strictly parses a COSE EC2 P-256 (`kty=2, alg=-7, crv=1`) public key from `cose_bytes`.
 ///
-/// Rejects trailing bytes, duplicate integer keys, non-P-256 parameters, and off-curve points.
+/// Rejects oversized payloads, duplicate integer keys, non-P-256 parameters, and off-curve points.
 pub fn parse_cose_es256_pubkey(cose_bytes: &[u8]) -> Result<(Vec<u8>, usize)> {
+    if cose_bytes.is_empty() || cose_bytes.len() > MAX_WEBAUTHN_CBOR_BYTES {
+        return Err(AuthError::Auth(format!(
+            "COSE public key CBOR size out of bounds ({} bytes)",
+            cose_bytes.len()
+        )));
+    }
     let mut cursor = Cursor::new(cose_bytes);
     let val: CborValue = ciborium::de::from_reader(&mut cursor)
         .map_err(|e| AuthError::Auth(format!("malformed COSE public key CBOR: {e}")))?;
@@ -411,12 +550,22 @@ pub fn verify_registration(input: &RegistrationVerifyInput<'_>) -> Result<Enroll
         ));
     };
 
+    let mut seen_att_keys: BTreeSet<String> = BTreeSet::new();
     let mut fmt: Option<String> = None;
     let mut auth_data: Option<Vec<u8>> = None;
     let mut att_stmt: Option<Vec<(CborValue, CborValue)>> = None;
 
     for (k, v) in att_map {
-        let CborValue::Text(ks) = k else { continue };
+        let CborValue::Text(ks) = k else {
+            return Err(AuthError::Auth(
+                "attestationObject contains non-text CBOR map key".into(),
+            ));
+        };
+        if !seen_att_keys.insert(ks.clone()) {
+            return Err(AuthError::Auth(format!(
+                "duplicate key `{ks}` in attestationObject CBOR map"
+            )));
+        }
         match ks.as_str() {
             "fmt" => {
                 if let CborValue::Text(s) = v {
@@ -495,7 +644,9 @@ pub fn verify_registration(input: &RegistrationVerifyInput<'_>) -> Result<Enroll
     let credential_id = &auth_data[55..cred_end];
     let (pubkey_sec1, cose_consumed) = parse_cose_es256_pubkey(&auth_data[cred_end..])?;
     let remainder = &auth_data[cred_end + cose_consumed..];
-    if !ed && !remainder.is_empty() {
+    if ed {
+        validate_extension_cbor_map(remainder)?;
+    } else if !remainder.is_empty() {
         return Err(AuthError::Auth(
             "unexpected trailing bytes in authData when ED flag is unset".into(),
         ));
@@ -583,10 +734,13 @@ pub fn verify_assertion(
     }
 
     if input.policy_tier == AuthTier::HardwareKeyStrict
-        && key.auth_tier != AuthTier::HardwareKeyStrict
+        && (key.auth_tier != AuthTier::HardwareKeyStrict
+            || !key.attestation_verified
+            || key.legacy_unattested)
     {
         return Err(AuthError::PolicyViolation(
-            "enrolled platform passkey cannot satisfy HardwareKeyStrict policy".into(),
+            "unattested, legacy, or platform-passkey credential cannot satisfy HardwareKeyStrict policy"
+                .into(),
         ));
     }
 
@@ -613,14 +767,29 @@ pub fn verify_assertion(
     let flags = auth_data[32];
     let up = (flags & 0x01) != 0;
     let uv = (flags & 0x04) != 0;
+    let at = (flags & 0x40) != 0;
+    let ed = (flags & 0x80) != 0;
     if !up {
         return Err(AuthError::Auth(
             "assertion missing User Present (UP) flag".into(),
         ));
     }
+    if at {
+        return Err(AuthError::Auth(
+            "assertion authenticatorData must not set Attested Credential Data (AT) flag".into(),
+        ));
+    }
     if input.require_uv && !uv {
         return Err(AuthError::Auth(
             "assertion missing required User Verified (UV) flag".into(),
+        ));
+    }
+    let remainder = &auth_data[37..];
+    if ed {
+        validate_extension_cbor_map(remainder)?;
+    } else if !remainder.is_empty() {
+        return Err(AuthError::Auth(
+            "unexpected trailing bytes in assertion authenticatorData when ED flag is unset".into(),
         ));
     }
 

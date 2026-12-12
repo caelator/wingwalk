@@ -106,13 +106,25 @@ impl RepairPolicy {
 }
 
 /// Hardened `git` command builder disabling repository-controlled hooks, fsmonitor, external
-/// diffs, ext protocol, and SSH overrides via [`HARDENED_GIT_FLAGS`].
+/// diffs, ext protocol, SSH overrides, LFS smudge/clean filters, global gitconfig, and ambient
+/// `GIT_*` directory redirection env vars.
 #[must_use]
 pub fn safe_git_command(workspace_root: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.args(HARDENED_GIT_FLAGS)
+        .args(["-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean="])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_EXEC_PATH")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .current_dir(workspace_root)
         .stdin(Stdio::null());
     cmd
@@ -144,12 +156,17 @@ pub fn normalize_rel_path(rel: &Path) -> String {
     rel.to_string_lossy().replace('\\', "/")
 }
 
-/// Validates that `rel` is a safe relative repository path without traversal, NUL, or root prefix.
+/// Validates that `rel` is a safe relative repository path without traversal, NUL/CRLF/control
+/// characters, or root prefix.
 pub fn validate_rel_path(rel: &Path) -> Result<()> {
     let raw = rel.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty()
+        || raw
+            .bytes()
+            .any(|b| b == 0 || b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
         return Err(RepairError::PolicyViolation(
-            "empty or NUL-containing relative path".into(),
+            "empty or control-char-containing relative path".into(),
         ));
     }
     if rel.is_absolute()
@@ -184,15 +201,24 @@ pub fn path_has_symlink_component(root: &Path, rel: &Path) -> bool {
     false
 }
 
-/// Verifies `candidate` (or its nearest existing ancestor) canonicalizes strictly within `canonical_root`.
+/// Verifies `candidate` (or its nearest existing ancestor) canonicalizes strictly within `canonical_root`,
+/// rejecting dangling symlinks even when called standalone.
 #[must_use]
 pub fn canonical_path_within_root(canonical_root: &Path, candidate: &Path) -> bool {
-    if let Ok(canon) = fs::canonicalize(candidate) {
-        return canon.starts_with(canonical_root);
+    if let Ok(meta) = fs::symlink_metadata(candidate) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        return fs::canonicalize(candidate)
+            .map(|c| c.starts_with(canonical_root))
+            .unwrap_or(false);
     }
     let mut ancestor = candidate.parent();
     while let Some(a) = ancestor {
-        if a.exists() {
+        if let Ok(meta) = fs::symlink_metadata(a) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
             return fs::canonicalize(a)
                 .map(|c| c.starts_with(canonical_root))
                 .unwrap_or(false);
@@ -223,12 +249,23 @@ pub fn is_blocked_sensitive_path(rel: &Path) -> bool {
     }
 
     let file = segments.last().copied().unwrap_or("");
+    if segments
+        .iter()
+        .take(segments.len().saturating_sub(1))
+        .any(|s| *s == "scripts")
+        && file.ends_with(".sh")
+    {
+        return true;
+    }
     if matches!(
         file,
         "wingwalk.toml"
             | "build.rs"
             | "cargo.toml"
             | "cargo.lock"
+            | "package.swift"
+            | ".gitmodules"
+            | ".gitattributes"
             | "package.json"
             | "package-lock.json"
             | "pnpm-lock.yaml"

@@ -136,11 +136,14 @@ export class TopLayerShadowHost {
   readonly container: HTMLDivElement;
   private readonly onKeyCapture: (e: KeyboardEvent) => void;
   private previouslyFocused: Element | null = null;
+  private isOpen = false;
+  private readonly usesPopover: boolean;
 
   constructor(doc: Document, opts: OverlayHostOptions = {}) {
     const host = doc.createElement('div');
     host.setAttribute('data-wingwalk-overlay', '2');
-    if ('popover' in (host as HTMLElement)) {
+    this.usesPopover = 'popover' in (host as HTMLElement);
+    if (this.usesPopover) {
       host.setAttribute('popover', 'manual');
     } else {
       const elStyle = (host as HTMLElement).style;
@@ -148,6 +151,7 @@ export class TopLayerShadowHost {
       elStyle.inset = '0';
       elStyle.zIndex = '2147483647';
       elStyle.pointerEvents = 'none';
+      host.hidden = true;
     }
 
     const shadow = host.attachShadow({ mode: 'closed' });
@@ -172,7 +176,7 @@ export class TopLayerShadowHost {
     doc.documentElement.appendChild(host);
 
     this.onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && this.isOpen) {
         e.stopPropagation();
         opts.onEscape?.();
       }
@@ -184,28 +188,42 @@ export class TopLayerShadowHost {
     this.container = container;
   }
 
+  get open(): boolean {
+    return this.isOpen;
+  }
+
   show(): void {
     this.previouslyFocused = this.element.ownerDocument.activeElement;
+    this.isOpen = true;
     const popEl = this.element as HTMLDivElement & { showPopover?: () => void };
-    if (typeof popEl.showPopover === 'function') {
+    if (this.usesPopover && typeof popEl.showPopover === 'function') {
       try {
         popEl.showPopover();
       } catch {
         // Already open in top layer
       }
+    } else {
+      this.element.hidden = false;
     }
   }
 
   hide(): void {
+    this.isOpen = false;
     const popEl = this.element as HTMLDivElement & { hidePopover?: () => void };
-    if (typeof popEl.hidePopover === 'function') {
+    if (this.usesPopover && typeof popEl.hidePopover === 'function') {
       try {
         popEl.hidePopover();
       } catch {
         // Already closed
       }
+    } else {
+      this.element.hidden = true;
     }
-    if (this.previouslyFocused instanceof HTMLElement && this.previouslyFocused.isConnected) {
+    if (
+      typeof HTMLElement !== 'undefined' &&
+      this.previouslyFocused instanceof HTMLElement &&
+      this.previouslyFocused.isConnected
+    ) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;

@@ -1,3 +1,4 @@
+import type { StudioJob } from '@wingwalk/bridge-client';
 import type {
   ApprovalViewModel,
   DeliberationMode,
@@ -54,6 +55,65 @@ export interface StudioSurfaceStateView {
   readonly seq: number;
   readonly fps: number;
   readonly dropped: number;
+  readonly pausedReason?: string;
+}
+
+export interface RectLike {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Maps a drag marquee measured relative to `stageRect` into source frame pixels,
+ * accounting for `object-fit: contain` letterboxing inside `imgRect`.
+ */
+export function mapViewportRectToFrame(
+  drag: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
+  stageRect: RectLike,
+  imgRect: RectLike | null,
+  naturalW: number,
+  naturalH: number
+): { readonly x: number; readonly y: number; readonly w: number; readonly h: number } {
+  if (!imgRect || imgRect.width <= 0 || imgRect.height <= 0 || naturalW <= 0 || naturalH <= 0) {
+    return {
+      x: Math.max(0, Math.round(drag.x)),
+      y: Math.max(0, Math.round(drag.y)),
+      w: Math.max(24, Math.round(drag.w)),
+      h: Math.max(24, Math.round(drag.h)),
+    };
+  }
+  const boxAspect = imgRect.width / imgRect.height;
+  const imgAspect = naturalW / naturalH;
+  let contentW = imgRect.width;
+  let contentH = imgRect.height;
+  let padX = 0;
+  let padY = 0;
+  if (imgAspect > boxAspect) {
+    contentH = imgRect.width / imgAspect;
+    padY = (imgRect.height - contentH) / 2;
+  } else if (imgAspect < boxAspect) {
+    contentW = imgRect.height * imgAspect;
+    padX = (imgRect.width - contentW) / 2;
+  }
+  const contentLeft = imgRect.left - stageRect.left + padX;
+  const contentTop = imgRect.top - stageRect.top + padY;
+  const scaleX = naturalW / contentW;
+  const scaleY = naturalH / contentH;
+
+  const relX0 = Math.max(0, Math.min(contentW, drag.x - contentLeft));
+  const relY0 = Math.max(0, Math.min(contentH, drag.y - contentTop));
+  const relX1 = Math.max(relX0, Math.min(contentW, drag.x + drag.w - contentLeft));
+  const relY1 = Math.max(relY0, Math.min(contentH, drag.y + drag.h - contentTop));
+
+  const minW = Math.min(24, naturalW);
+  const minH = Math.min(24, naturalH);
+  const rw = Math.max(minW, Math.round((relX1 - relX0) * scaleX));
+  const rh = Math.max(minH, Math.round((relY1 - relY0) * scaleY));
+  const rx = Math.max(0, Math.min(naturalW - rw, Math.round(relX0 * scaleX)));
+  const ry = Math.max(0, Math.min(naturalH - rh, Math.round(relY0 * scaleY)));
+  return { x: rx, y: ry, w: rw, h: rh };
 }
 
 export interface CapturedRegionAttachment {
@@ -65,12 +125,14 @@ export interface CapturedRegionAttachment {
 }
 
 export interface ExplainFormInput {
+  readonly canonicalId?: string;
   readonly title: string;
   readonly description: string;
   readonly targetUrl?: string;
   readonly selector?: string;
   readonly deliberation: DeliberationMode;
   readonly attachment?: CapturedRegionAttachment;
+  readonly includeWatch?: boolean;
 }
 
 export interface StageRepairFormInput {
@@ -78,7 +140,6 @@ export interface StageRepairFormInput {
   readonly filePath?: string;
   readonly fileContent?: string;
   readonly headline?: string;
-  readonly overrideMurderboard: boolean;
 }
 
 export interface StudioSessionListItem {
@@ -165,21 +226,25 @@ export interface StudioMetricsView {
 export interface StudioShellCallbacks {
   readonly onWorkspaceChange?: (tab: StudioWorkspaceTab) => void;
   readonly onThemeChange?: (theme: StudioThemeKind) => void;
-  readonly onStartWatch?: () => void;
-  readonly onRecordWatchEvent?: (kind: string, note: string) => void;
+  readonly onRetryConnection?: () => void;
+  readonly onStartWatch?: (opts?: { readonly enableMic?: boolean }) => void;
+  readonly onRecordWatchEvent?: (eventType: string, note: string) => void;
   readonly onStopAndReview: () => void;
   readonly onPanicDiscard: () => void;
   readonly onToggleMuteMic?: () => void;
   readonly onScrubTimeMs?: (tMs: number) => void;
   readonly onSubmitExplain?: (input: ExplainFormInput) => void;
+  readonly onTranscribeVoiceFile?: (file: File) => void;
   readonly onSubmitQuestionAnswer?: (answer: string) => void;
   readonly onSelectSession?: (canonicalId: string) => void;
   readonly onDeleteSession?: (canonicalId: string) => void;
   readonly onRefreshSessions?: () => void;
-  readonly onStageRepair?: (overrideMurderboard: boolean) => void;
+  readonly onRefreshJobs?: () => void;
+  readonly onCancelJob?: (operationId: string) => void;
+  readonly onStageRepair?: () => void;
   readonly onStageRepairForm?: (input: StageRepairFormInput) => void;
   readonly onCheckin?: (action: 'extend' | 'proceed' | 'cancel', extraSecs?: number) => void;
-  readonly onApproveDiff: (patchSha256: string) => void;
+  readonly onApproveDiff: (patchSha256: string, warningAck: boolean, typedPhrase: string, generation?: number) => void;
   readonly onRejectDiff: () => void;
   readonly onRevertDiff?: () => void;
   readonly onDeploy?: () => void;
@@ -191,6 +256,8 @@ export interface StudioShellCallbacks {
   readonly onClearAttachment?: () => void;
   readonly onSubmitAuthToken?: (token: string) => void;
   readonly onOpenAuthCeremony?: () => void;
+  readonly onEnrollKey?: () => void;
+  readonly onLock?: () => void;
 }
 
 function addKvItem(
@@ -243,10 +310,13 @@ export class WingwalkStudioShell {
 
   // Top chrome controls
   private readonly connectionPill: HTMLSpanElement;
+  private readonly freshnessEl: HTMLSpanElement;
+  private readonly retryConnBtn: HTMLButtonElement;
   private readonly quickWatchBtn: HTMLButtonElement;
   private readonly themeSelect: HTMLSelectElement;
   private readonly bannerEl: HTMLDivElement;
   private readonly bannerTextEl: HTMLSpanElement;
+  readonly renderJobs: (jobs: readonly StudioJob[] | null, unavailable?: boolean) => void;
   private readonly authBannerEl: HTMLDivElement;
   private readonly authTokenInput: HTMLInputElement;
 
@@ -258,9 +328,13 @@ export class WingwalkStudioShell {
   private readonly explainSelectorInput: HTMLInputElement;
   private readonly explainModeSelect: HTMLSelectElement;
   private readonly explainSubmitBtn: HTMLButtonElement;
+  private readonly voiceFileInput: HTMLInputElement;
+  private readonly voiceTranscribeBtn: HTMLButtonElement;
   private readonly cropBadgeEl: HTMLDivElement;
   private readonly cropBadgeText: HTMLSpanElement;
   private attachedCrop: CapturedRegionAttachment | null = null;
+  private readonly lockButton: HTMLButtonElement;
+  private readonly watchAttachment: HTMLInputElement;
   private readonly surfaceKindSelect: HTMLSelectElement;
   private readonly surfaceTargetInput: HTMLInputElement;
   private readonly surfaceConnectBtn: HTMLButtonElement;
@@ -269,13 +343,22 @@ export class WingwalkStudioShell {
   private readonly viewportImgEl: HTMLImageElement;
   private readonly marqueeBoxEl: HTMLDivElement;
   private activeFrameBlobUrl: string | null = null;
+  private frameNaturalW = 0;
+  private frameNaturalH = 0;
   private dragStart: { x: number; y: number } | null = null;
+  private activePointerId: number | null = null;
   private readonly watchStatusText: HTMLSpanElement;
+  private readonly watchMicCheckbox: HTMLInputElement;
   private readonly watchStartBtn: HTMLButtonElement;
+  private readonly watchEventTypeSelect: HTMLSelectElement;
+  private readonly watchEventNoteInput: HTMLInputElement;
   private readonly watchEventBtn: HTMLButtonElement;
   private readonly watchStopBtn: HTMLButtonElement;
   private readonly watchDiscardBtn: HTMLButtonElement;
+  private readonly scrubberReadoutEl: HTMLSpanElement;
   private readonly watchListEl: HTMLUListElement;
+  private watchItemsCache: readonly StudioWatchItem[] = [];
+  private activeScrubIndex = -1;
   private readonly selectAreaBtn: HTMLButtonElement;
   private readonly selectAreaReadout: HTMLDivElement;
 
@@ -298,41 +381,48 @@ export class WingwalkStudioShell {
 
   constructor(doc: Document, callbacks: StudioShellCallbacks) {
     this.doc = doc;
-    const shell = doc.createElement('div');
-    shell.className = 'ww-studio-shell';
+    function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string) {
+      const node = doc.createElement(tag);
+      node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    const shell = element('div', 'ww-studio-shell');
     shell.dataset['wingwalkStudio'] = '2';
 
     // --- Header + Global 4-Slot Safety Chrome ---
-    const header = doc.createElement('header');
-    header.className = 'ww-studio-header';
+    const header = element('header', 'ww-studio-header');
 
-    const topbar = doc.createElement('div');
-    topbar.className = 'ww-studio-topbar';
+    const topbar = element('div', 'ww-studio-topbar');
 
-    const brand = doc.createElement('div');
-    brand.className = 'ww-studio-brand';
-    const title = doc.createElement('h1');
-    title.className = 'ww-studio-title';
-    title.textContent = 'Wingwalk Studio';
-    this.connectionPill = doc.createElement('span');
-    this.connectionPill.className = 'ww-slot';
+    const brand = element('div', 'ww-studio-brand');
+    const title = element('h1', 'ww-studio-title', 'Wingwalk Studio');
+    this.connectionPill = element('span', 'ww-slot');
     this.connectionPill.dataset['testid'] = 'connection-status';
     this.connectionPill.textContent = 'Connecting…';
-    brand.append(title, this.connectionPill);
+    this.freshnessEl = element('span', 'ww-freshness');
+    this.freshnessEl.dataset['testid'] = 'freshness-status';
+    this.freshnessEl.textContent = 'Not synced yet';
+    this.retryConnBtn = element('button', 'ww-btn ghost');
+    this.retryConnBtn.type = 'button';
+    this.retryConnBtn.dataset['testid'] = 'retry-connection-btn';
+    this.retryConnBtn.textContent = 'Retry';
+    this.retryConnBtn.hidden = true;
+    this.retryConnBtn.addEventListener('click', () => callbacks.onRetryConnection?.());
+    brand.append(title, this.connectionPill, this.freshnessEl, this.retryConnBtn);
 
-    const controls = doc.createElement('div');
-    controls.className = 'ww-studio-controls';
+    const controls = element('div', 'ww-studio-controls');
 
-    this.quickWatchBtn = doc.createElement('button');
+    this.quickWatchBtn = element('button', 'ww-btn primary');
     this.quickWatchBtn.type = 'button';
-    this.quickWatchBtn.className = 'ww-btn primary';
     this.quickWatchBtn.dataset['testid'] = 'chrome-watch-btn';
     this.quickWatchBtn.textContent = 'Watch Me';
-    this.quickWatchBtn.addEventListener('click', () => callbacks.onStartWatch?.());
+    this.quickWatchBtn.addEventListener('click', () =>
+      callbacks.onStartWatch?.({ enableMic: Boolean(this.watchMicCheckbox?.checked) })
+    );
 
-    const themeLabel = doc.createElement('label');
-    themeLabel.className = 'ww-muted';
-    themeLabel.textContent = 'Theme';
+    const themeLabel = element('label', 'ww-muted', 'Theme');
     themeLabel.htmlFor = 'ww-theme-select';
 
     this.themeSelect = doc.createElement('select');
@@ -355,7 +445,10 @@ export class WingwalkStudioShell {
       callbacks.onThemeChange?.(next);
     });
 
-    controls.append(this.quickWatchBtn, themeLabel, this.themeSelect);
+    this.lockButton = element('button', 'ww-btn', 'Lock');
+    this.lockButton.hidden = true;
+    this.lockButton.addEventListener('click', () => callbacks.onLock?.());
+    controls.append(this.quickWatchBtn, themeLabel, this.themeSelect, this.lockButton);
     topbar.append(brand, controls);
 
     this.safetyChrome = new SafetyChromeBar(doc, {
@@ -365,8 +458,7 @@ export class WingwalkStudioShell {
     });
 
     // Live feedback banner
-    this.bannerEl = doc.createElement('div');
-    this.bannerEl.className = 'ww-banner';
+    this.bannerEl = element('div', 'ww-banner');
     this.bannerEl.setAttribute('role', 'status');
     this.bannerEl.setAttribute('aria-live', 'polite');
     this.bannerEl.hidden = true;
@@ -374,26 +466,19 @@ export class WingwalkStudioShell {
     this.bannerEl.appendChild(this.bannerTextEl);
 
     // Optional Auth Unlock bar (shown cleanly on HTTP 401)
-    this.authBannerEl = doc.createElement('div');
-    this.authBannerEl.className = 'ww-banner warn';
+    this.authBannerEl = element('div', 'ww-banner warn');
     this.authBannerEl.hidden = true;
-    const authRow = doc.createElement('form');
-    authRow.className = 'ww-auth-row';
+    const authRow = element('form', 'ww-auth-row');
     const authMsg = doc.createElement('span');
     authMsg.textContent = 'Bridge authentication required:';
-    this.authTokenInput = doc.createElement('input');
+    this.authTokenInput = element('input', 'ww-input');
     this.authTokenInput.type = 'password';
-    this.authTokenInput.className = 'ww-input';
     this.authTokenInput.placeholder = 'Paste session/bridge bearer token…';
     this.authTokenInput.setAttribute('aria-label', 'Bridge bearer token');
-    const authSubmit = doc.createElement('button');
+    const authSubmit = element('button', 'ww-btn primary', 'Connect Token');
     authSubmit.type = 'submit';
-    authSubmit.className = 'ww-btn primary';
-    authSubmit.textContent = 'Connect Token';
-    const authCeremonyBtn = doc.createElement('button');
+    const authCeremonyBtn = element('button', 'ww-btn', 'WebAuthn Unlock');
     authCeremonyBtn.type = 'button';
-    authCeremonyBtn.className = 'ww-btn';
-    authCeremonyBtn.textContent = 'WebAuthn Unlock';
     authCeremonyBtn.addEventListener('click', () => callbacks.onOpenAuthCeremony?.());
     authRow.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -402,14 +487,72 @@ export class WingwalkStudioShell {
       this.authTokenInput.value = '';
       callbacks.onSubmitAuthToken?.(val);
     });
-    authRow.append(authMsg, this.authTokenInput, authSubmit, authCeremonyBtn);
+    const enroll = element('button', 'ww-btn', 'Enroll security key');
+    enroll.type = 'button';
+    enroll.addEventListener('click', () => callbacks.onEnrollKey?.());
+    authRow.append(authMsg, this.authTokenInput, authSubmit, authCeremonyBtn, enroll);
     this.authBannerEl.appendChild(authRow);
 
-    header.append(topbar, this.safetyChrome.root, this.authBannerEl, this.bannerEl);
+    const activity = element('details', 'ww-jobs');
+    const summary = element('summary', 'ww-jobs-heading');
+    summary.setAttribute('aria-live', 'polite');
+    const refresh = element('button', 'ww-btn ghost', 'Refresh jobs');
+    refresh.addEventListener('click', () => callbacks.onRefreshJobs?.());
+    const list = element('ul', 'ww-job-list');
+    activity.append(summary, list, refresh);
+    activity.hidden = true;
+    header.append(topbar, this.safetyChrome.root, this.authBannerEl, this.bannerEl, activity);
+
+    let needsAttention = false;
+    this.renderJobs = (jobs, unavailable = false) => {
+      activity.hidden = !jobs;
+      list.replaceChildren();
+      if (!jobs) {
+        summary.textContent = '';
+        needsAttention = activity.open = false;
+        return;
+      }
+      const priority = (job: StudioJob) => {
+        if (job.state === 'running' || job.state === 'cancelling') return 0;
+        if (job.state === 'uncertain' || job.state === 'interrupted') return 1;
+        return 2;
+      };
+      const active = jobs.filter(job => priority(job) === 0).length;
+      const review = jobs.filter(job => priority(job) === 1).length;
+      const attention = active + review > 0 || unavailable;
+      if (attention && !needsAttention) activity.open = true;
+      needsAttention = attention;
+      summary.textContent = unavailable
+        ? 'Job status unavailable. Refresh before retrying.'
+        : `Jobs · ${active} active · ${review} to review · ${jobs.length} recent`;
+      for (const job of [...jobs].sort((a, b) => priority(a) - priority(b) || b.updatedAtMs - a.updatedAtMs)) {
+        const row = element('li', 'ww-job');
+        const info = element('div', 'ww-job-info');
+        info.append(element('strong', 'ww-job-title',
+          [job.kind, job.state, ...(priority(job) === 0 ? [job.phase] : [])].join(' · ')));
+        if (job.state === 'uncertain') {
+          info.append(element('span', 'ww-job-warning', 'Check the target and history before trying again.'));
+        } else if (job.state === 'interrupted') {
+          info.append(element('span', 'ww-job-warning', 'Review the session before starting a new job.'));
+        }
+        info.append(element('small', 'ww-muted',
+          [new Date(job.updatedAtMs).toLocaleString(), job.canonicalId, job.operationId].filter(Boolean).join(' · ')));
+        row.appendChild(info);
+        if (job.state === 'running' && job.cancellable && !unavailable) {
+          const cancel = element('button', 'ww-btn', 'Cancel');
+          cancel.setAttribute('aria-label', `Cancel ${job.kind} ${job.operationId}`);
+          cancel.addEventListener('click', () => {
+            cancel.disabled = true;
+            callbacks.onCancelJob?.(job.operationId);
+          });
+          row.appendChild(cancel);
+        }
+        list.appendChild(row);
+      }
+    };
 
     // --- 3-Workspace WAI-ARIA Tablist ---
-    const nav = doc.createElement('nav');
-    nav.className = 'ww-tablist';
+    const nav = element('nav', 'ww-tablist');
     nav.setAttribute('role', 'tablist');
     nav.setAttribute('aria-label', 'Wingwalk Studio Workspaces');
     for (const ws of STUDIO_WORKSPACES) {
@@ -443,82 +586,56 @@ export class WingwalkStudioShell {
     cockpitPanel.setAttribute('role', 'tabpanel');
     cockpitPanel.setAttribute('aria-labelledby', 'ww-tab-cockpit');
 
-    const targetCard = doc.createElement('div');
-    targetCard.className = 'ww-card';
-    const targetHead = doc.createElement('div');
-    targetHead.className = 'ww-card-head';
-    const targetTitle = doc.createElement('h2');
-    targetTitle.className = 'ww-card-title';
-    targetTitle.textContent = 'Live Target Status';
+    const targetCard = element('div', 'ww-card');
+    const targetHead = element('div', 'ww-card-head');
+    const targetTitle = element('h2', 'ww-card-title', 'Live Target Status');
     targetHead.appendChild(targetTitle);
-    this.targetKvGrid = doc.createElement('div');
-    this.targetKvGrid.className = 'ww-kv-grid';
+    this.targetKvGrid = element('div', 'ww-kv-grid');
     targetCard.append(targetHead, this.targetKvGrid);
 
-    const cockpitGrid = doc.createElement('div');
-    cockpitGrid.className = 'ww-grid-2';
+    const cockpitGrid = element('div', 'ww-grid-2');
 
-    const cockpitLeft = doc.createElement('div');
-    cockpitLeft.className = 'ww-col';
+    const cockpitLeft = element('div', 'ww-col');
 
     // Quick Explain / Diagnose Form
-    const explainCard = doc.createElement('div');
-    explainCard.className = 'ww-card';
-    const explainTitle = doc.createElement('h2');
-    explainTitle.className = 'ww-card-title';
-    explainTitle.textContent = 'Explain / Diagnose with Council';
+    const explainCard = element('div', 'ww-card');
+    const explainTitle = element('h2', 'ww-card-title', 'Explain / Diagnose with Council');
 
-    const explainForm = doc.createElement('form');
-    explainForm.className = 'ww-form';
+    const explainForm = element('form', 'ww-form');
     explainForm.dataset['testid'] = 'explain-form';
 
-    const titleLbl = doc.createElement('label');
-    titleLbl.className = 'ww-label';
-    titleLbl.textContent = 'Problem headline';
-    this.explainTitleInput = doc.createElement('input');
+    const titleLbl = element('label', 'ww-label', 'Problem headline');
+    this.explainTitleInput = element('input', 'ww-input');
     this.explainTitleInput.type = 'text';
-    this.explainTitleInput.className = 'ww-input';
     this.explainTitleInput.placeholder = 'e.g. Barometric altitude mismatch on dashboard';
     this.explainTitleInput.required = true;
     titleLbl.appendChild(this.explainTitleInput);
 
-    const descLbl = doc.createElement('label');
-    descLbl.className = 'ww-label';
-    descLbl.textContent = 'What happened? (symptoms, expected behavior)';
-    this.explainDescInput = doc.createElement('textarea');
-    this.explainDescInput.className = 'ww-textarea';
+    const descLbl = element('label', 'ww-label', 'What happened? (symptoms, expected behavior)');
+    this.explainDescInput = element('textarea', 'ww-textarea');
     this.explainDescInput.placeholder = 'Describe the bug, slow interaction, or layout anomaly…';
     this.explainDescInput.required = true;
     descLbl.appendChild(this.explainDescInput);
 
-    const metaRow = doc.createElement('div');
-    metaRow.className = 'ww-form-row';
+    const metaRow = element('div', 'ww-form-row');
 
-    const urlLbl = doc.createElement('label');
-    urlLbl.className = 'ww-label';
-    urlLbl.textContent = 'Target URL / Route (optional)';
-    this.explainUrlInput = doc.createElement('input');
+    const urlLbl = element('label', 'ww-label', 'Target URL / Route (optional)');
+    this.explainUrlInput = element('input', 'ww-input');
     this.explainUrlInput.type = 'text';
-    this.explainUrlInput.className = 'ww-input';
     this.explainUrlInput.placeholder = '/dashboard';
     urlLbl.appendChild(this.explainUrlInput);
 
-    const selLbl = doc.createElement('label');
-    selLbl.className = 'ww-label';
-    selLbl.textContent = 'CSS Selector / Element (optional)';
-    this.explainSelectorInput = doc.createElement('input');
+    const selLbl = element('label', 'ww-label', 'CSS Selector / Element (optional)');
+    this.explainSelectorInput = element('input', 'ww-input');
     this.explainSelectorInput.type = 'text';
-    this.explainSelectorInput.className = 'ww-input';
     this.explainSelectorInput.placeholder = '#altitude-readout';
     selLbl.appendChild(this.explainSelectorInput);
 
     metaRow.append(urlLbl, selLbl);
 
-    const submitRow = doc.createElement('div');
-    submitRow.className = 'ww-actions-row';
+    const submitRow = element('div', 'ww-actions-row');
 
-    const modeLbl = doc.createElement('label');
-    modeLbl.className = 'ww-muted';
+    const modeLbl = element('label', 'ww-muted');
     modeLbl.htmlFor = 'ww-deliberation-mode';
     modeLbl.textContent = 'Deliberation';
 
@@ -536,30 +653,53 @@ export class WingwalkStudioShell {
       this.explainModeSelect.appendChild(opt);
     }
 
-    this.explainSubmitBtn = doc.createElement('button');
+    this.explainSubmitBtn = element('button', 'ww-btn primary');
     this.explainSubmitBtn.type = 'submit';
-    this.explainSubmitBtn.className = 'ww-btn primary';
     this.explainSubmitBtn.dataset['testid'] = 'explain-submit-btn';
     this.explainSubmitBtn.textContent = 'Explain / Diagnose';
 
-    this.cropBadgeEl = doc.createElement('div');
-    this.cropBadgeEl.className = 'ww-crop-badge';
+    this.cropBadgeEl = element('div', 'ww-crop-badge');
     this.cropBadgeEl.dataset['testid'] = 'explain-crop-badge';
     this.cropBadgeEl.hidden = true;
-    this.cropBadgeText = doc.createElement('span');
-    this.cropBadgeText.className = 'ww-mono';
-    const clearCropBtn = doc.createElement('button');
+    this.cropBadgeText = element('span', 'ww-mono');
+    const clearCropBtn = element('button', 'ww-btn ghost', 'Clear');
     clearCropBtn.type = 'button';
-    clearCropBtn.className = 'ww-btn ghost';
-    clearCropBtn.textContent = 'Clear';
     clearCropBtn.addEventListener('click', () => {
       this.setCapturedRegionAttachment(null);
       callbacks.onClearAttachment?.();
     });
     this.cropBadgeEl.append(this.cropBadgeText, clearCropBtn);
 
+    // On-device Voice STT upload row (POST /api/media/upload -> POST /api/voice/transcribe)
+    const voiceRow = element('div', 'ww-voice-row');
+    this.voiceFileInput = doc.createElement('input');
+    this.voiceFileInput.type = 'file';
+    this.voiceFileInput.accept = 'audio/wav,.wav';
+    this.voiceFileInput.className = 'ww-file-input';
+    this.voiceFileInput.dataset['testid'] = 'voice-file-input';
+    this.voiceFileInput.setAttribute('aria-label', 'Upload WAV narration for on-device speech recognition');
+    this.voiceTranscribeBtn = element('button', 'ww-btn ghost');
+    this.voiceTranscribeBtn.type = 'button';
+    this.voiceTranscribeBtn.dataset['testid'] = 'voice-transcribe-btn';
+    this.voiceTranscribeBtn.textContent = 'Transcribe WAV (On-Device)';
+    this.voiceTranscribeBtn.disabled = true;
+    this.voiceFileInput.addEventListener('change', () => {
+      const hasFile = Boolean(this.voiceFileInput.files && this.voiceFileInput.files.length > 0);
+      this.voiceTranscribeBtn.disabled = !hasFile;
+    });
+    this.voiceTranscribeBtn.addEventListener('click', () => {
+      const file = this.voiceFileInput.files?.[0];
+      if (file) callbacks.onTranscribeVoiceFile?.(file);
+    });
+    voiceRow.append(this.voiceFileInput, this.voiceTranscribeBtn);
+
     submitRow.append(modeLbl, this.explainModeSelect, this.explainSubmitBtn);
-    explainForm.append(titleLbl, descLbl, metaRow, this.cropBadgeEl, submitRow);
+    const watchLabel = element('label', 'ww-checkbox-row');
+    this.watchAttachment = doc.createElement('input');
+    this.watchAttachment.type = 'checkbox';
+    this.watchAttachment.disabled = true;
+    watchLabel.append(this.watchAttachment, ' Attach last reviewed Watch session');
+    explainForm.append(titleLbl, descLbl, voiceRow, metaRow, this.cropBadgeEl, watchLabel, submitRow);
     explainForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const t = this.explainTitleInput.value.trim();
@@ -569,18 +709,21 @@ export class WingwalkStudioShell {
       const selector = this.explainSelectorInput.value.trim();
       callbacks.onSubmitExplain?.({
         title: t || d.slice(0, 64),
+        includeWatch: this.watchAttachment.checked,
         description: d || t,
         ...(targetUrl ? { targetUrl } : {}),
         ...(selector ? { selector } : {}),
         deliberation: this.explainModeSelect.value as DeliberationMode,
         ...(this.attachedCrop ? { attachment: this.attachedCrop } : {}),
       });
+      this.watchAttachment.checked = false;
     });
 
     explainCard.append(explainTitle, explainForm);
 
-    // Dissent-First Council Drawer (lives right below Explain form in Cockpit!)
+    // Dissent-First Council Drawer (inline region right below Explain form in Cockpit)
     this.councilDrawer = new DissentFirstCouncilDrawer(doc, {
+      role: 'region',
       ...(callbacks.onSubmitQuestionAnswer
         ? { onSubmitQuestionAnswer: callbacks.onSubmitQuestionAnswer }
         : {}),
@@ -590,38 +733,30 @@ export class WingwalkStudioShell {
 
     cockpitLeft.append(explainCard, this.councilDrawer.root);
 
-    const cockpitRight = doc.createElement('div');
-    cockpitRight.className = 'ww-col';
+    const cockpitRight = element('div', 'ww-col');
 
     // Live Surface Bar + Native GPU Viewport Slot & Select Area Marquee
-    const selectCard = doc.createElement('div');
-    selectCard.className = 'ww-card';
-    const selectHead = doc.createElement('div');
-    selectHead.className = 'ww-card-head';
-    const selectTitle = doc.createElement('h2');
-    selectTitle.className = 'ww-card-title';
-    selectTitle.textContent = 'Live Surface Viewport & Select Area';
-    this.selectAreaBtn = doc.createElement('button');
+    const selectCard = element('div', 'ww-card');
+    const selectHead = element('div', 'ww-card-head');
+    const selectTitle = element('h2', 'ww-card-title', 'Live Surface Viewport & Select Area');
+    this.selectAreaBtn = element('button', 'ww-btn');
     this.selectAreaBtn.type = 'button';
-    this.selectAreaBtn.className = 'ww-btn';
     this.selectAreaBtn.dataset['testid'] = 'select-area-btn';
     this.selectAreaBtn.textContent = 'Select Area';
     this.selectAreaBtn.addEventListener('click', () => this.toggleSelectArea());
     selectHead.append(selectTitle, this.selectAreaBtn);
 
-    const surfaceBar = doc.createElement('form');
-    surfaceBar.className = 'ww-surface-bar';
+    const surfaceBar = element('form', 'ww-surface-bar');
     surfaceBar.dataset['testid'] = 'surface-bar';
 
-    this.surfaceKindSelect = doc.createElement('select');
-    this.surfaceKindSelect.className = 'ww-select ww-select-inline';
+    this.surfaceKindSelect = element('select', 'ww-select ww-select-inline');
     this.surfaceKindSelect.dataset['testid'] = 'surface-kind-select';
     this.surfaceKindSelect.setAttribute('aria-label', 'Target surface type');
     for (const [val, lbl] of [
       ['screen', 'Local Screen'],
       ['browser', 'Browser'],
-      ['ssh_pty', 'SSH Remote'],
-      ['device', 'Device'],
+      ['ssh_pty', 'SSH screen'],
+      ['device', 'Device video'],
     ] as const) {
       const opt = doc.createElement('option');
       opt.value = val;
@@ -629,29 +764,33 @@ export class WingwalkStudioShell {
       this.surfaceKindSelect.appendChild(opt);
     }
 
-    this.surfaceTargetInput = doc.createElement('input');
+    this.surfaceTargetInput = element('input', 'ww-input ww-surface-target');
     this.surfaceTargetInput.type = 'text';
-    this.surfaceTargetInput.className = 'ww-input ww-surface-target';
     this.surfaceTargetInput.dataset['testid'] = 'surface-target-input';
-    this.surfaceTargetInput.placeholder = 'Optional URL, user@host:port, or label';
+    this.surfaceTargetInput.placeholder = 'Optional screen label';
+    this.surfaceKindSelect.addEventListener('change', () => {
+      this.surfaceTargetInput.value = '';
+      const kind = this.surfaceKindSelect.value;
+      this.surfaceTargetInput.required = kind === 'ssh_pty' || kind === 'device';
+      this.surfaceTargetInput.placeholder = kind === 'ssh_pty' ? 'Configured user@host:port'
+        : kind === 'device' ? 'Configured fragmented MP4 URL'
+        : kind === 'browser' ? 'Browser URL' : 'Optional screen label';
+    });
     this.surfaceTargetInput.setAttribute('aria-label', 'Target surface address or label');
 
-    this.surfaceConnectBtn = doc.createElement('button');
+    this.surfaceConnectBtn = element('button', 'ww-btn primary');
     this.surfaceConnectBtn.type = 'submit';
-    this.surfaceConnectBtn.className = 'ww-btn primary';
     this.surfaceConnectBtn.dataset['testid'] = 'surface-connect-btn';
     this.surfaceConnectBtn.textContent = 'Connect';
 
-    this.surfaceDisconnectBtn = doc.createElement('button');
+    this.surfaceDisconnectBtn = element('button', 'ww-btn ghost');
     this.surfaceDisconnectBtn.type = 'button';
-    this.surfaceDisconnectBtn.className = 'ww-btn ghost';
     this.surfaceDisconnectBtn.dataset['testid'] = 'surface-disconnect-btn';
     this.surfaceDisconnectBtn.textContent = 'Disconnect';
     this.surfaceDisconnectBtn.disabled = true;
     this.surfaceDisconnectBtn.addEventListener('click', () => callbacks.onDisconnectSurface?.());
 
-    this.surfaceTelemetryEl = doc.createElement('span');
-    this.surfaceTelemetryEl.className = 'ww-slot ww-mono';
+    this.surfaceTelemetryEl = element('span', 'ww-slot ww-mono');
     this.surfaceTelemetryEl.dataset['testid'] = 'surface-telemetry';
     this.surfaceTelemetryEl.textContent = 'Disconnected';
 
@@ -670,29 +809,23 @@ export class WingwalkStudioShell {
       this.surfaceTelemetryEl
     );
 
-    this.gpuViewportSlot = doc.createElement('div');
-    this.gpuViewportSlot.className = 'ww-viewport-stage';
+    this.gpuViewportSlot = element('div', 'ww-viewport-stage');
     this.gpuViewportSlot.dataset['wwNativeViewport'] = 'wingwalk-gpu';
     this.gpuViewportSlot.setAttribute('aria-label', 'Native hardware-accelerated viewport');
     this.gpuViewportSlot.tabIndex = 0;
 
-    this.viewportImgEl = doc.createElement('img');
-    this.viewportImgEl.className = 'ww-viewport-img';
+    this.viewportImgEl = element('img', 'ww-viewport-img');
     this.viewportImgEl.alt = 'Live target surface frame';
     this.viewportImgEl.hidden = true;
 
-    this.marqueeBoxEl = doc.createElement('div');
-    this.marqueeBoxEl.className = 'ww-marquee-box';
+    this.marqueeBoxEl = element('div', 'ww-marquee-box');
     this.marqueeBoxEl.hidden = true;
 
-    const stageHint = doc.createElement('div');
-    stageHint.className = 'ww-muted';
+    const stageHint = element('div', 'ww-muted');
     stageHint.textContent =
       'Connect a surface to stream frames, or click "Select Area" and drag inside the viewport to capture a region into Explain.';
 
-    this.selectAreaReadout = doc.createElement('div');
-    this.selectAreaReadout.className = 'ww-mono';
-    this.selectAreaReadout.textContent = 'No region selected yet (Cmd/Ctrl+Shift+S)';
+    this.selectAreaReadout = element('div', 'ww-mono', 'No region selected yet (Cmd/Ctrl+Shift+S)');
 
     this.gpuViewportSlot.append(
       surfaceBar,
@@ -702,18 +835,57 @@ export class WingwalkStudioShell {
       this.selectAreaReadout
     );
 
+    const releaseDragPointer = () => {
+      if (
+        this.activePointerId !== null &&
+        typeof this.gpuViewportSlot.releasePointerCapture === 'function'
+      ) {
+        try {
+          this.gpuViewportSlot.releasePointerCapture(this.activePointerId);
+        } catch {
+          // Pointer already released
+        }
+      }
+      this.activePointerId = null;
+    };
+
     const finalizeCaptureRegion = (x: number, y: number, w: number, h: number) => {
       if (!this.selectAreaActive) return;
       this.selectAreaActive = false;
       this.dragStart = null;
+      releaseDragPointer();
       this.marqueeBoxEl.hidden = true;
       this.gpuViewportSlot.classList.remove('selecting');
       this.selectAreaBtn.textContent = 'Select Area';
-      const rx = Math.max(0, Math.round(x));
-      const ry = Math.max(0, Math.round(y));
-      const rw = Math.max(24, Math.round(w));
-      const rh = Math.max(24, Math.round(h));
-      const rectSummary = `region(${rx}, ${ry}, ${rw}x${rh})`;
+
+      const stageRect = this.gpuViewportSlot.getBoundingClientRect();
+      const hasLiveImg =
+        !this.viewportImgEl.hidden &&
+        typeof this.viewportImgEl.getBoundingClientRect === 'function';
+      const imgRect = hasLiveImg ? this.viewportImgEl.getBoundingClientRect() : null;
+      const natW = this.viewportImgEl.naturalWidth || this.frameNaturalW;
+      const natH = this.viewportImgEl.naturalHeight || this.frameNaturalH;
+      const mapped = mapViewportRectToFrame(
+        { x, y, w, h },
+        {
+          left: stageRect.left ?? 0,
+          top: stageRect.top ?? 0,
+          width: stageRect.width ?? 0,
+          height: stageRect.height ?? 0,
+        },
+        imgRect
+          ? {
+              left: imgRect.left ?? 0,
+              top: imgRect.top ?? 0,
+              width: imgRect.width ?? 0,
+              height: imgRect.height ?? 0,
+            }
+          : null,
+        natW,
+        natH
+      );
+
+      const rectSummary = `region(${mapped.x}, ${mapped.y}, ${mapped.w}x${mapped.h})`;
       this.selectAreaReadout.textContent = `Captured ${rectSummary}`;
       if (!this.explainSelectorInput.value.trim()) {
         this.explainSelectorInput.value = `[data-ww-capture="${rectSummary}"]`;
@@ -721,13 +893,21 @@ export class WingwalkStudioShell {
       if (!this.explainTitleInput.value.trim()) {
         this.explainTitleInput.value = `Inspect captured area ${rectSummary}`;
       }
-      callbacks.onCaptureRegion?.({ x: rx, y: ry, w: rw, h: rh });
+      callbacks.onCaptureRegion?.(mapped);
     };
 
     this.gpuViewportSlot.addEventListener('pointerdown', (e) => {
       if (!this.selectAreaActive) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl && typeof targetEl.closest === 'function' && targetEl.closest('form')) return;
+      if (typeof this.gpuViewportSlot.setPointerCapture === 'function') {
+        try {
+          this.gpuViewportSlot.setPointerCapture(e.pointerId);
+          this.activePointerId = e.pointerId;
+        } catch {
+          // Synthetic pointer events may not be capturable
+        }
+      }
       const rect = this.gpuViewportSlot.getBoundingClientRect();
       const sx = Math.max(0, e.clientX - rect.left);
       const sy = Math.max(0, e.clientY - rect.top);
@@ -763,6 +943,11 @@ export class WingwalkStudioShell {
       const lh = Math.abs(cy - this.dragStart.y);
       finalizeCaptureRegion(lx, ly, lw >= 8 ? lw : 320, lh >= 8 ? lh : 180);
     });
+    this.gpuViewportSlot.addEventListener('pointercancel', () => {
+      this.dragStart = null;
+      this.marqueeBoxEl.hidden = true;
+      releaseDragPointer();
+    });
     this.gpuViewportSlot.addEventListener('click', (e) => {
       if (!this.selectAreaActive || this.dragStart) return;
       const targetEl = e.target as HTMLElement | null;
@@ -787,49 +972,40 @@ export class WingwalkStudioShell {
     selectCard.append(selectHead, this.gpuViewportSlot);
 
     // Live Watch Me Timeline & Causal Anomalies
-    const watchCard = doc.createElement('div');
-    watchCard.className = 'ww-card';
-    const watchHead = doc.createElement('div');
-    watchHead.className = 'ww-card-head';
-    const watchTitle = doc.createElement('h2');
-    watchTitle.className = 'ww-card-title';
-    watchTitle.textContent = 'Watch Me Timeline & Causal Anomalies';
-    this.watchStatusText = doc.createElement('span');
-    this.watchStatusText.className = 'ww-slot';
-    this.watchStatusText.textContent = 'Idle';
+    const watchCard = element('div', 'ww-card');
+    const watchHead = element('div', 'ww-card-head');
+    const watchTitle = element('h2', 'ww-card-title', 'Watch Me Timeline & Causal Anomalies');
+    this.watchStatusText = element('span', 'ww-slot', 'Idle');
     watchHead.append(watchTitle, this.watchStatusText);
 
-    const watchActions = doc.createElement('div');
-    watchActions.className = 'ww-actions-row';
+    const watchActions = element('div', 'ww-actions-row');
 
-    this.watchStartBtn = doc.createElement('button');
+    const watchMicLabel = element('label', 'ww-checkbox-row');
+    this.watchMicCheckbox = doc.createElement('input');
+    this.watchMicCheckbox.type = 'checkbox';
+    this.watchMicCheckbox.checked = false; // Fail-closed default: mic off unless explicitly opted in
+    this.watchMicCheckbox.dataset['testid'] = 'watch-mic-checkbox';
+    const watchMicTxt = doc.createElement('span');
+    watchMicTxt.textContent = 'Include Mic';
+    watchMicLabel.append(this.watchMicCheckbox, watchMicTxt);
+
+    this.watchStartBtn = element('button', 'ww-btn primary');
     this.watchStartBtn.type = 'button';
-    this.watchStartBtn.className = 'ww-btn primary';
     this.watchStartBtn.dataset['testid'] = 'watch-start-btn';
     this.watchStartBtn.textContent = 'Start Watch Me';
-    this.watchStartBtn.addEventListener('click', () => callbacks.onStartWatch?.());
-
-    this.watchEventBtn = doc.createElement('button');
-    this.watchEventBtn.type = 'button';
-    this.watchEventBtn.className = 'ww-btn';
-    this.watchEventBtn.dataset['testid'] = 'watch-event-btn';
-    this.watchEventBtn.textContent = 'Record Anomaly Event';
-    this.watchEventBtn.disabled = true;
-    this.watchEventBtn.addEventListener('click', () =>
-      callbacks.onRecordWatchEvent?.('click', 'User interaction followed by slow response')
+    this.watchStartBtn.addEventListener('click', () =>
+      callbacks.onStartWatch?.({ enableMic: this.watchMicCheckbox.checked })
     );
 
-    this.watchStopBtn = doc.createElement('button');
+    this.watchStopBtn = element('button', 'ww-btn warn');
     this.watchStopBtn.type = 'button';
-    this.watchStopBtn.className = 'ww-btn warn';
     this.watchStopBtn.dataset['testid'] = 'watch-stop-btn';
     this.watchStopBtn.textContent = 'Stop & Review';
     this.watchStopBtn.disabled = true;
     this.watchStopBtn.addEventListener('click', () => callbacks.onStopAndReview());
 
-    this.watchDiscardBtn = doc.createElement('button');
+    this.watchDiscardBtn = element('button', 'ww-btn danger');
     this.watchDiscardBtn.type = 'button';
-    this.watchDiscardBtn.className = 'ww-btn danger';
     this.watchDiscardBtn.dataset['testid'] = 'watch-discard-btn';
     this.watchDiscardBtn.textContent = 'Panic Discard';
     this.watchDiscardBtn.disabled = true;
@@ -837,27 +1013,70 @@ export class WingwalkStudioShell {
 
     watchActions.append(
       this.watchStartBtn,
-      this.watchEventBtn,
+      watchMicLabel,
       this.watchStopBtn,
       this.watchDiscardBtn
     );
 
-    this.scrubberInput = doc.createElement('input');
-    this.scrubberInput.type = 'range';
-    this.scrubberInput.className = 'ww-scrubber';
-    this.scrubberInput.min = '0';
-    this.scrubberInput.max = '1000';
-    this.scrubberInput.value = '0';
-    this.scrubberInput.setAttribute('aria-label', 'Watch Me timeline scrubber');
-    this.scrubberInput.addEventListener('input', () => {
-      callbacks.onScrubTimeMs?.(Number(this.scrubberInput.value));
-    });
+    const watchEventForm = element('form', 'ww-surface-bar');
+    this.watchEventTypeSelect = element('select', 'ww-select ww-select-inline');
+    this.watchEventTypeSelect.setAttribute('aria-label', 'Watch event type');
+    for (const [val, lbl] of [
+      ['pointer_click', 'Click'],
+      ['app_log', 'App Log'],
+      ['frame_spike', 'Frame Spike'],
+      ['scroll', 'Scroll'],
+      ['route_change', 'Route Change'],
+    ] as const) {
+      const opt = doc.createElement('option');
+      opt.value = val;
+      opt.textContent = lbl;
+      this.watchEventTypeSelect.appendChild(opt);
+    }
+    this.watchEventNoteInput = element('input', 'ww-input ww-surface-target');
+    this.watchEventNoteInput.type = 'text';
+    this.watchEventNoteInput.dataset['testid'] = 'watch-event-note';
+    this.watchEventNoteInput.placeholder = 'Optional event note (e.g. Save button stalled)…';
+    this.watchEventNoteInput.setAttribute('aria-label', 'Watch event note');
 
-    this.watchListEl = doc.createElement('ul');
-    this.watchListEl.className = 'ww-list';
+    this.watchEventBtn = element('button', 'ww-btn');
+    this.watchEventBtn.type = 'submit';
+    this.watchEventBtn.dataset['testid'] = 'watch-event-btn';
+    this.watchEventBtn.textContent = 'Record Event';
+    this.watchEventBtn.disabled = true;
+    watchEventForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (this.watchEventBtn.disabled) return;
+      const note =
+        this.watchEventNoteInput.value.trim() ||
+        `Manual ${this.watchEventTypeSelect.value} marker`;
+      this.watchEventNoteInput.value = '';
+      callbacks.onRecordWatchEvent?.(this.watchEventTypeSelect.value, note);
+    });
+    watchEventForm.append(this.watchEventTypeSelect, this.watchEventNoteInput, this.watchEventBtn);
+
+    const scrubberRow = element('div', 'ww-scrubber-row');
+    this.scrubberInput = element('input', 'ww-scrubber');
+    this.scrubberInput.type = 'range';
+    this.scrubberInput.min = '0';
+    this.scrubberInput.max = '0';
+    this.scrubberInput.value = '0';
+    this.scrubberInput.disabled = true;
+    this.scrubberInput.setAttribute('aria-label', 'Watch Me timeline scrubber');
+    this.scrubberReadoutEl = element('span', 'ww-mono ww-muted');
+    this.scrubberReadoutEl.dataset['testid'] = 'scrubber-readout';
+    this.scrubberReadoutEl.textContent = '0/0';
+    this.scrubberInput.addEventListener('input', () => {
+      const val = Number(this.scrubberInput.value);
+      this.setScrubTimeMs(val);
+      callbacks.onScrubTimeMs?.(val);
+    });
+    scrubberRow.append(this.scrubberInput, this.scrubberReadoutEl);
+
+    this.watchListEl = element('ul', 'ww-list');
     this.watchListEl.setAttribute('aria-label', 'Watch Me causal timeline events');
 
-    watchCard.append(watchHead, watchActions, this.scrubberInput, this.watchListEl);
+    watchCard.append(watchHead, watchActions, watchEventForm, scrubberRow, this.watchListEl);
     cockpitRight.append(selectCard, watchCard);
 
     cockpitGrid.append(cockpitLeft, cockpitRight);
@@ -870,74 +1089,50 @@ export class WingwalkStudioShell {
     threadsPanel.setAttribute('role', 'tabpanel');
     threadsPanel.setAttribute('aria-labelledby', 'ww-tab-threads_diff');
 
-    const threadsGrid = doc.createElement('div');
-    threadsGrid.className = 'ww-grid-2';
+    const threadsGrid = element('div', 'ww-grid-2');
 
-    const threadsLeft = doc.createElement('div');
-    threadsLeft.className = 'ww-col';
+    const threadsLeft = element('div', 'ww-col');
 
     // Active Sessions Card
-    const sessionsCard = doc.createElement('div');
-    sessionsCard.className = 'ww-card';
-    const sessionsHead = doc.createElement('div');
-    sessionsHead.className = 'ww-card-head';
-    const sessionsTitle = doc.createElement('h2');
-    sessionsTitle.className = 'ww-card-title';
-    sessionsTitle.textContent = 'Active Sessions';
-    const refreshSessionsBtn = doc.createElement('button');
+    const sessionsCard = element('div', 'ww-card');
+    const sessionsHead = element('div', 'ww-card-head');
+    const sessionsTitle = element('h2', 'ww-card-title', 'Active Sessions');
+    const refreshSessionsBtn = element('button', 'ww-btn', 'Refresh');
     refreshSessionsBtn.type = 'button';
-    refreshSessionsBtn.className = 'ww-btn';
-    refreshSessionsBtn.textContent = 'Refresh';
     refreshSessionsBtn.addEventListener('click', () => callbacks.onRefreshSessions?.());
     sessionsHead.append(sessionsTitle, refreshSessionsBtn);
 
-    this.sessionsListEl = doc.createElement('ul');
-    this.sessionsListEl.className = 'ww-list';
+    this.sessionsListEl = element('ul', 'ww-list');
     this.sessionsListEl.setAttribute('aria-label', 'Active diagnostic sessions');
     sessionsCard.append(sessionsHead, this.sessionsListEl);
 
     // Stage Repair Card
-    const stageCard = doc.createElement('div');
-    stageCard.className = 'ww-card';
-    const stageHead = doc.createElement('div');
-    stageHead.className = 'ww-card-head';
-    const stageTitle = doc.createElement('h2');
-    stageTitle.className = 'ww-card-title';
-    stageTitle.textContent = 'Stage Worktree Repair';
-    this.stageSessionLabel = doc.createElement('span');
-    this.stageSessionLabel.className = 'ww-slot ww-mono';
-    this.stageSessionLabel.textContent = 'No session selected';
+    const stageCard = element('div', 'ww-card');
+    const stageHead = element('div', 'ww-card-head');
+    const stageTitle = element('h2', 'ww-card-title', 'Stage Worktree Repair');
+    this.stageSessionLabel = element('span', 'ww-slot ww-mono', 'No session selected');
     stageHead.append(stageTitle, this.stageSessionLabel);
 
-    const stageForm = doc.createElement('form');
-    stageForm.className = 'ww-form';
-    const fpLbl = doc.createElement('label');
-    fpLbl.className = 'ww-label';
-    fpLbl.textContent = 'Optional relative file edit path (leave blank for Council plan)';
-    this.stageFilePathInput = doc.createElement('input');
+    const stageForm = element('form', 'ww-form');
+    const fpLbl = element('label', 'ww-label', 'Relative file path (required in simulation, leave blank for a live Council plan)');
+    this.stageFilePathInput = element('input', 'ww-input');
     this.stageFilePathInput.type = 'text';
-    this.stageFilePathInput.className = 'ww-input';
     this.stageFilePathInput.placeholder = 'e.g. src/example.rs';
     fpLbl.appendChild(this.stageFilePathInput);
 
-    const fcLbl = doc.createElement('label');
-    fcLbl.className = 'ww-label';
-    fcLbl.textContent = 'Optional replacement content';
-    this.stageFileContentInput = doc.createElement('textarea');
-    this.stageFileContentInput.className = 'ww-textarea ww-mono';
+    const fcLbl = element('label', 'ww-label', 'Full replacement contents for a manual edit');
+    this.stageFileContentInput = element('textarea', 'ww-textarea ww-mono');
     this.stageFileContentInput.placeholder = 'Optional content staged inside isolated worktree…';
     fcLbl.appendChild(this.stageFileContentInput);
 
-    this.stageSubmitBtn = doc.createElement('button');
+    this.stageSubmitBtn = element('button', 'ww-btn warn');
     this.stageSubmitBtn.type = 'submit';
-    this.stageSubmitBtn.className = 'ww-btn warn';
     this.stageSubmitBtn.dataset['testid'] = 'stage-repair-btn';
     this.stageSubmitBtn.textContent = 'Stage Repair';
     this.stageSubmitBtn.disabled = true;
     this.stageSubmitBtn.setAttribute('aria-disabled', 'true');
 
-    this.stageHelperEl = doc.createElement('p');
-    this.stageHelperEl.className = 'ww-muted ww-stage-helper';
+    this.stageHelperEl = element('p', 'ww-muted ww-stage-helper');
     this.stageHelperEl.dataset['testid'] = 'stage-repair-helper';
     this.stageHelperEl.textContent = 'Select or run an Explain session first';
 
@@ -950,10 +1145,9 @@ export class WingwalkStudioShell {
         callbacks.onStageRepairForm({
           canonicalId: this.selectedSessionId,
           ...(filePath ? { filePath, fileContent } : {}),
-          overrideMurderboard: this.councilDrawer.isMurderboardAcknowledged,
         });
       } else {
-        callbacks.onStageRepair?.(this.councilDrawer.isMurderboardAcknowledged);
+        callbacks.onStageRepair?.();
       }
     });
     stageForm.append(fpLbl, fcLbl, this.stageSubmitBtn, this.stageHelperEl);
@@ -961,24 +1155,22 @@ export class WingwalkStudioShell {
     threadsLeft.append(sessionsCard, stageCard);
 
     // Risk-Tiered T0–T3 Approval Cockpit
-    const threadsRight = doc.createElement('div');
-    threadsRight.className = 'ww-col';
+    const threadsRight = element('div', 'ww-col');
 
     this.approvalCockpit = new RiskTieredApprovalCockpit(doc, {
       onApprove: callbacks.onApproveDiff,
       onReject: callbacks.onRejectDiff,
+      onMurderboardAckChange: (ack) => {
+        this.councilDrawer.setMurderboardAcknowledged(ack);
+      },
       ...(callbacks.onRevertDiff ? { onRevert: callbacks.onRevertDiff } : {}),
       ...(callbacks.onDeploy ? { onDeploy: callbacks.onDeploy } : {}),
     });
     this.approvalCockpit.root.hidden = true;
 
-    this.approvalEmptyEl = doc.createElement('div');
-    this.approvalEmptyEl.className = 'ww-card';
-    const emptyTitle = doc.createElement('h2');
-    emptyTitle.className = 'ww-card-title';
-    emptyTitle.textContent = 'Risk-Tiered T0–T3 Approval Cockpit';
-    const emptyHint = doc.createElement('p');
-    emptyHint.className = 'ww-muted';
+    this.approvalEmptyEl = element('div', 'ww-card');
+    const emptyTitle = element('h2', 'ww-card-title', 'Risk-Tiered T0–T3 Approval Cockpit');
+    const emptyHint = element('p', 'ww-muted');
     emptyHint.textContent =
       'Select a session and click "Stage Repair" to inspect the exact Myers unified diff, risk flags, and T0–T3 approval gates.';
     this.approvalEmptyEl.append(emptyTitle, emptyHint);
@@ -994,45 +1186,32 @@ export class WingwalkStudioShell {
     guardrailsPanel.setAttribute('role', 'tabpanel');
     guardrailsPanel.setAttribute('aria-labelledby', 'ww-tab-project_guardrails');
 
-    const guardrailsGrid = doc.createElement('div');
-    guardrailsGrid.className = 'ww-grid-2';
+    const guardrailsGrid = element('div', 'ww-grid-2');
 
-    const profileCard = doc.createElement('div');
-    profileCard.className = 'ww-card';
-    const profileTitle = doc.createElement('h2');
-    profileTitle.className = 'ww-card-title';
-    profileTitle.textContent = 'Workspace Profile Switcher';
-    const profileNote = doc.createElement('p');
-    profileNote.className = 'ww-muted';
+    const profileCard = element('div', 'ww-card');
+    const profileTitle = element('h2', 'ww-card-title', 'Workspace Profile Switcher');
+    const profileNote = element('p', 'ww-muted');
     profileNote.textContent =
       'Switching workspaces automatically stops all live Watch Me and microphone sensors before rebinding.';
 
-    const profileForm = doc.createElement('form');
-    profileForm.className = 'ww-form';
+    const profileForm = element('form', 'ww-form');
     profileForm.dataset['testid'] = 'profile-switch-form';
 
-    const wsPathLbl = doc.createElement('label');
-    wsPathLbl.className = 'ww-label';
-    wsPathLbl.textContent = 'Workspace directory path';
-    this.profilePathInput = doc.createElement('input');
+    const wsPathLbl = element('label', 'ww-label', 'Workspace directory path');
+    this.profilePathInput = element('input', 'ww-input ww-mono');
     this.profilePathInput.type = 'text';
-    this.profilePathInput.className = 'ww-input ww-mono';
     this.profilePathInput.placeholder = '/path/to/workspace';
     this.profilePathInput.required = true;
     wsPathLbl.appendChild(this.profilePathInput);
 
-    const wsNameLbl = doc.createElement('label');
-    wsNameLbl.className = 'ww-label';
-    wsNameLbl.textContent = 'Profile label (optional)';
-    this.profileNameInput = doc.createElement('input');
+    const wsNameLbl = element('label', 'ww-label', 'Profile label (optional)');
+    this.profileNameInput = element('input', 'ww-input');
     this.profileNameInput.type = 'text';
-    this.profileNameInput.className = 'ww-input';
     this.profileNameInput.placeholder = 'e.g. target-app';
     wsNameLbl.appendChild(this.profileNameInput);
 
-    const switchBtn = doc.createElement('button');
+    const switchBtn = element('button', 'ww-btn primary');
     switchBtn.type = 'submit';
-    switchBtn.className = 'ww-btn primary';
     switchBtn.dataset['testid'] = 'profile-switch-btn';
     switchBtn.textContent = 'Switch Workspace';
 
@@ -1047,48 +1226,31 @@ export class WingwalkStudioShell {
     profileForm.append(wsPathLbl, wsNameLbl, switchBtn);
     profileCard.append(profileTitle, profileNote, profileForm);
 
-    const policyCard = doc.createElement('div');
-    policyCard.className = 'ww-card';
-    const policyTitle = doc.createElement('h2');
-    policyTitle.className = 'ww-card-title';
-    policyTitle.textContent = 'Security Guardrails & Policy';
-    this.guardrailsKvGrid = doc.createElement('div');
-    this.guardrailsKvGrid.className = 'ww-kv-grid';
+    const policyCard = element('div', 'ww-card');
+    const policyTitle = element('h2', 'ww-card-title', 'Security Guardrails & Policy');
+    this.guardrailsKvGrid = element('div', 'ww-kv-grid');
     policyCard.append(policyTitle, this.guardrailsKvGrid);
 
-    const metricsCard = doc.createElement('div');
-    metricsCard.className = 'ww-card';
-    const metricsHead = doc.createElement('div');
-    metricsHead.className = 'ww-card-head';
-    const metricsTitle = doc.createElement('h2');
-    metricsTitle.className = 'ww-card-title';
-    metricsTitle.textContent = 'Live Bridge Telemetry (/api/metrics)';
-    const refreshMetricsBtn = doc.createElement('button');
+    const metricsCard = element('div', 'ww-card');
+    const metricsHead = element('div', 'ww-card-head');
+    const metricsTitle = element('h2', 'ww-card-title', 'Live Bridge Telemetry (/api/metrics)');
+    const refreshMetricsBtn = element('button', 'ww-btn', 'Refresh Metrics');
     refreshMetricsBtn.type = 'button';
-    refreshMetricsBtn.className = 'ww-btn';
-    refreshMetricsBtn.textContent = 'Refresh Metrics';
     refreshMetricsBtn.addEventListener('click', () => callbacks.onRefreshMetrics?.());
     metricsHead.append(metricsTitle, refreshMetricsBtn);
-    this.metricsKvGrid = doc.createElement('div');
-    this.metricsKvGrid.className = 'ww-kv-grid';
+    this.metricsKvGrid = element('div', 'ww-kv-grid');
     metricsCard.append(metricsHead, this.metricsKvGrid);
 
-    const cliCard = doc.createElement('div');
-    cliCard.className = 'ww-card';
-    const cliTitle = doc.createElement('h2');
-    cliTitle.className = 'ww-card-title';
-    cliTitle.textContent = 'Detected AI CLIs';
-    this.detectedClisEl = doc.createElement('div');
-    this.detectedClisEl.className = 'ww-cli-pills';
+    const cliCard = element('div', 'ww-card');
+    const cliTitle = element('h2', 'ww-card-title', 'Detected AI CLIs');
+    this.detectedClisEl = element('div', 'ww-cli-pills');
     this.detectedClisEl.dataset['testid'] = 'detected-clis';
     cliCard.append(cliTitle, this.detectedClisEl);
 
-    const guardrailsLeft = doc.createElement('div');
-    guardrailsLeft.className = 'ww-col';
+    const guardrailsLeft = element('div', 'ww-col');
     guardrailsLeft.append(profileCard, policyCard);
 
-    const guardrailsRight = doc.createElement('div');
-    guardrailsRight.className = 'ww-col';
+    const guardrailsRight = element('div', 'ww-col');
     guardrailsRight.append(cliCard, metricsCard);
 
     guardrailsGrid.append(guardrailsLeft, guardrailsRight);
@@ -1098,8 +1260,7 @@ export class WingwalkStudioShell {
     this.panels.set('threads_diff', threadsPanel);
     this.panels.set('project_guardrails', guardrailsPanel);
 
-    const main = doc.createElement('main');
-    main.className = 'ww-col';
+    const main = element('main', 'ww-col');
     main.append(cockpitPanel, threadsPanel, guardrailsPanel);
 
     shell.append(header, nav, main);
@@ -1155,13 +1316,73 @@ export class WingwalkStudioShell {
     this.bannerEl.hidden = !message;
   }
 
+  prefillWidgetRequest(origin: string, description: string): void {
+    this.explainUrlInput.value = origin;
+    this.explainTitleInput.value = `Review ${origin}`;
+    this.explainDescInput.value = description;
+    this.showStatus('Check the page and description before submitting this widget request.', 'info');
+  }
+
+  setWatchAvailable(available: boolean): void {
+    this.watchAttachment.disabled = !available;
+    if (available) this.watchDiscardBtn.disabled = false;
+    this.watchAttachment.checked = false;
+  }
+
+  clearPrivateInputs(): void {
+    for (const input of this.root.querySelectorAll('input, textarea')) {
+      if (input instanceof HTMLInputElement && input.type === 'checkbox') input.checked = false;
+      else if (input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement) input.value = '';
+    }
+    this.setCapturedRegionAttachment(null);
+    this.setSurfaceFrameUrl(null);
+    this.clearApproval();
+  }
+
   setAuthRequired(required: boolean): void {
     this.authBannerEl.hidden = !required;
+    this.lockButton.hidden = required;
   }
 
   setExplainBusy(busy: boolean): void {
     this.explainSubmitBtn.disabled = busy;
     this.explainSubmitBtn.textContent = busy ? 'Deliberating…' : 'Explain / Diagnose';
+  }
+
+  setVoiceBusy(busy: boolean): void {
+    this.voiceTranscribeBtn.disabled =
+      busy || !(this.voiceFileInput.files && this.voiceFileInput.files.length > 0);
+    this.voiceTranscribeBtn.textContent = busy ? 'Transcribing…' : 'Transcribe WAV (On-Device)';
+  }
+
+  appendTranscriptToExplain(transcript: string): void {
+    const clean = transcript.trim();
+    if (!clean) return;
+    const prev = this.explainDescInput.value.trim();
+    this.explainDescInput.value = prev ? `${prev}\n\n[Voice transcript] ${clean}` : clean;
+    if (!this.explainTitleInput.value.trim()) {
+      this.explainTitleInput.value = clean.slice(0, 64);
+    }
+  }
+
+  updateFreshness(label: string, stale: boolean, showRetry: boolean): void {
+    this.freshnessEl.textContent = label;
+    this.freshnessEl.className = stale ? 'ww-freshness stale' : 'ww-freshness';
+    this.retryConnBtn.hidden = !showRetry;
+  }
+
+  setScrubTimeMs(tMs: number): void {
+    const count = this.watchItemsCache.length;
+    if (count === 0) {
+      this.activeScrubIndex = -1;
+      this.scrubberReadoutEl.textContent = '0/0';
+      return;
+    }
+    const idx = Math.max(0, Math.min(count - 1, Math.floor(tMs / 1000)));
+    this.activeScrubIndex = idx;
+    const item = this.watchItemsCache[idx]!;
+    this.scrubberReadoutEl.textContent = `#${item.seq} (${idx + 1}/${count})`;
+    this.renderWatchEventsList();
   }
 
   updateChrome(state: SafetyChromeState): void {
@@ -1170,7 +1391,7 @@ export class WingwalkStudioShell {
     this.watchStartBtn.disabled = state.watchLive;
     this.watchEventBtn.disabled = !state.watchLive;
     this.watchStopBtn.disabled = !state.watchLive;
-    this.watchDiscardBtn.disabled = !state.watchLive;
+    this.watchDiscardBtn.disabled = !state.watchLive && this.watchAttachment.disabled;
     this.watchStatusText.textContent = state.watchLive ? 'RECORDING LIVE' : 'Idle';
     this.watchStatusText.className = state.watchLive
       ? 'ww-slot ww-sensor-watch-live'
@@ -1206,8 +1427,29 @@ export class WingwalkStudioShell {
   }
 
   renderWatchEvents(items: readonly StudioWatchItem[]): void {
+    this.watchItemsCache = items;
+    if (items.length === 0) {
+      this.activeScrubIndex = -1;
+      this.scrubberInput.max = '0';
+      this.scrubberInput.value = '0';
+      this.scrubberInput.disabled = true;
+      this.scrubberReadoutEl.textContent = '0/0';
+    } else {
+      this.scrubberInput.disabled = false;
+      this.scrubberInput.max = String((items.length - 1) * 1000);
+      if (this.activeScrubIndex < 0 || this.activeScrubIndex >= items.length) {
+        this.activeScrubIndex = items.length - 1;
+        this.scrubberInput.value = String(this.activeScrubIndex * 1000);
+      }
+      const cur = items[this.activeScrubIndex]!;
+      this.scrubberReadoutEl.textContent = `#${cur.seq} (${this.activeScrubIndex + 1}/${items.length})`;
+    }
+    this.renderWatchEventsList();
+  }
+
+  private renderWatchEventsList(): void {
+    const items = this.watchItemsCache;
     this.watchListEl.replaceChildren();
-    this.scrubberInput.max = String(Math.max(1000, items.length * 1000));
     if (items.length === 0) {
       const li = this.doc.createElement('li');
       li.className = 'ww-list-item';
@@ -1218,16 +1460,17 @@ export class WingwalkStudioShell {
       this.watchListEl.appendChild(li);
       return;
     }
-    for (const item of items) {
+    items.forEach((item, idx) => {
       const li = this.doc.createElement('li');
-      li.className = 'ww-list-item';
+      li.className =
+        idx === this.activeScrubIndex ? 'ww-list-item scrub-active' : 'ww-list-item';
       const left = docTextSpan(this.doc, `#${item.seq} [${item.kind}] ${item.summary}`);
       const badge = this.doc.createElement('span');
       badge.className = item.anomaly ? 'ww-slot ww-sensor-caution' : 'ww-slot';
       badge.textContent = item.anomaly ? 'ANOMALY' : 'EVENT';
       li.append(left, badge);
       this.watchListEl.appendChild(li);
-    }
+    });
   }
 
   get isStageRepairDisabled(): boolean {
@@ -1271,10 +1514,19 @@ export class WingwalkStudioShell {
   updateSurfaceState(state: StudioSurfaceStateView): void {
     this.surfaceDisconnectBtn.disabled = !state.connected;
     this.surfaceConnectBtn.textContent = state.connected ? 'Reconnect' : 'Connect';
+    this.frameNaturalW = state.width;
+    this.frameNaturalH = state.height;
     if (!state.connected) {
-      this.surfaceTelemetryEl.textContent = 'Disconnected';
-      this.surfaceTelemetryEl.className = 'ww-slot ww-mono';
+      this.surfaceTelemetryEl.textContent = state.pausedReason || 'Disconnected';
+      this.surfaceTelemetryEl.className = state.pausedReason
+        ? 'ww-slot ww-mono ww-sensor-caution'
+        : 'ww-slot ww-mono';
       this.setSurfaceFrameUrl(null);
+      return;
+    }
+    if (state.pausedReason) {
+      this.surfaceTelemetryEl.textContent = `Stale (${state.pausedReason}) · seq #${state.seq}`;
+      this.surfaceTelemetryEl.className = 'ww-slot ww-mono ww-sensor-caution';
       return;
     }
     const dims = state.width > 0 && state.height > 0 ? `${state.width}x${state.height}` : state.label || state.kind;
@@ -1321,7 +1573,9 @@ export class WingwalkStudioShell {
     callbacks: Pick<StudioShellCallbacks, 'onSelectSession' | 'onDeleteSession'>
   ): void {
     this.selectedSessionId = selectedId;
-    const hasSession = Boolean(selectedId);
+    const blocked = items.some(i => i.canonicalId === selectedId && i.murderboardBlocked);
+    const hasSession = Boolean(selectedId) && !blocked;
+    this.stageHelperEl.textContent = blocked ? 'Resolve blocking objections before staging' : 'Select or run an Explain session first';
     this.stageSessionLabel.textContent = selectedId ?? 'No session selected';
     this.stageSubmitBtn.disabled = !hasSession;
     this.stageSubmitBtn.setAttribute('aria-disabled', hasSession ? 'false' : 'true');
@@ -1387,6 +1641,7 @@ export class WingwalkStudioShell {
   }
 
   clearApproval(): void {
+    this.approvalCockpit.root.replaceChildren();
     this.approvalCockpit.root.hidden = true;
     this.approvalEmptyEl.hidden = false;
   }

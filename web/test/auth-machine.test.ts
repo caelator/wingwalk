@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AuthGateMachine,
+  JobsUnauthorized,
   LoopbackHttpTransport,
   NativeMessagingTransport,
+  WingwalkBridgeClient,
   type BridgeTransport,
   type NativePortLike,
   type TransportResult,
@@ -25,6 +27,98 @@ function makeMockTransport(
     },
   };
 }
+
+test('long requests use distinct job IDs and retain their identity across approval', async () => {
+  const ids: string[] = [];
+  const client = new WingwalkBridgeClient(makeMockTransport((path, body) => {
+    const id = String(body?.['operationId']);
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    ids.push(id);
+    if (path === '/api/repair/approve' && !body?.['approvalCode']) {
+      return {
+        status: 202, ok: true,
+        data: { approvalRequired: true, challengeId: 'oob', action: 'approve', message: 'Confirm' },
+      };
+    }
+    return { status: 200, ok: true, data: { canonicalId: 'sample' } };
+  }), {
+    getSessionToken: async () => 'tok',
+    setSessionToken: async () => {},
+    openWebAuthnWindow: async () => ({}),
+    requestOobApprovalCode: async () => 'confirm',
+  });
+  await client.explain({ title: 'sample', userPrompt: 'test', deliberation: 'parallel' });
+  await client.stageRepair({ canonicalId: 'sample' });
+  await client.approveDiff({ canonicalId: 'sample', patchSha256: 'a'.repeat(64) });
+  assert.equal(new Set(ids).size, 3);
+  assert.equal(ids[2], ids[3]);
+});
+
+test('job lookup and cancellation require authenticated, matching results and never start a ceremony', async () => {
+  const job = {
+    operationId: crypto.randomUUID(), kind: 'approve', state: 'running', phase: 'verifying',
+    cancellable: true, updatedAtMs: Date.now(),
+  };
+  const seen: string[] = [];
+  let token = 'tok';
+  const client = new WingwalkBridgeClient(makeMockTransport((path, body, auth) => {
+    assert.equal(auth, token);
+    seen.push(path);
+    if (token === 'expired') return { status: 401, ok: false, data: { webauthnRequired: true } };
+    if (path === '/api/jobs/cancel') {
+      assert.deepEqual(body, { operationId: job.operationId });
+      return { status: 200, ok: true, data: { ...job, state: 'cancelling', cancellable: false } };
+    }
+    return { status: 200, ok: true, data: body?.['operationId'] ? job : { jobs: [job] } };
+  }), {
+    getSessionToken: async () => token,
+    setSessionToken: async () => assert.fail(),
+    openWebAuthnWindow: async () => assert.fail(),
+    requestOobApprovalCode: async () => assert.fail(),
+  });
+  assert.deepEqual(await client.listJobs(), [job]);
+  assert.deepEqual(await client.getJob(job.operationId), job);
+  await assert.rejects(client.getJob(crypto.randomUUID()), /Mismatched/);
+  assert.equal((await client.cancelJob(job.operationId)).state, 'cancelling');
+  token = 'expired';
+  await assert.rejects(client.listJobs(), JobsUnauthorized);
+  token = '';
+  await assert.rejects(client.cancelJob(job.operationId), JobsUnauthorized);
+  assert.deepEqual(seen, ['/api/jobs', '/api/jobs', '/api/jobs', '/api/jobs/cancel', '/api/jobs']);
+});
+
+test('a tab refresh reuses an uncertain deploy ID until a matching receipt arrives', async () => {
+  const ids: string[] = [];
+  const saved = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => saved.get(k) ?? null,
+    setItem: (k: string, v: string) => { saved.set(k, v); },
+    removeItem: (k: string) => { saved.delete(k); },
+  };
+  const transport = makeMockTransport((_path, body) => {
+    const operationId = String(body?.['operationId']);
+    ids.push(operationId);
+    if (ids.length === 1) throw new Error('connection lost');
+    const receipt = ids.length === 2 ? 'different' : operationId;
+    return { status: 200, ok: true, data: { deployed: true, operationId: receipt } };
+  });
+  const deploy = (workspace: string) => new WingwalkBridgeClient(transport, {
+    getSessionToken: async () => 'tok',
+    setSessionToken: async () => {},
+    openWebAuthnWindow: async () => ({}),
+    requestOobApprovalCode: async () => null,
+  }).deploy({ canonicalId: 'sample' }, { workspace, storage });
+  await assert.rejects(deploy('/project'), /connection lost/);
+  await assert.rejects(deploy('/project'), /outcome is unknown/);
+  await deploy('/other');
+  await deploy('/project');
+  assert.equal(saved.size, 0);
+  await deploy('/project');
+  assert.equal(ids[0], ids[1]);
+  assert.notEqual(ids[0], ids[2]);
+  assert.equal(ids[0], ids[3]);
+  assert.notEqual(ids[0], ids[4]);
+});
 
 test('AuthGateMachine handles WebAuthnMode::Off (202 OOB terminal approvalRequired)', async () => {
   const calls: { path: string; body?: Record<string, unknown> }[] = [];
@@ -140,6 +234,7 @@ test('AuthGateMachine handles WebAuthnMode::Strict (401 unlock -> 202 gate -> 20
         data: {
           status: 'completed',
           intent: cid === 'ch_unlock' ? 'session:unlock' : 'gate2:deploy',
+          site: 'workspace', bridgeId: 'bridge-42',
           token: cid === 'ch_unlock' ? 'session_tok_fresh' : 'gate_deploy_tok',
           canonicalId: 'c1',
           artifactDigest: 'sha_deploy',
@@ -155,10 +250,13 @@ test('AuthGateMachine handles WebAuthnMode::Strict (401 unlock -> 202 gate -> 20
         status: 202,
         ok: true,
         data: {
-          gateRequired: 'webauthn',
-          challengeId: 'ch_deploy',
-          authUrl: 'http://localhost:50000/auth?cid=ch_deploy',
-          intent: 'gate2:deploy',
+          protocolVersion: 2, webauthnRequired: true,
+          gateRequired: {
+            kind: 'webauthn',
+            challengeId: 'ch_deploy',
+            authUrl: 'http://localhost:50000/auth?cid=ch_deploy',
+            intent: 'gate2:deploy',
+          },
         },
       };
     }
@@ -211,7 +309,9 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
   const msgListeners: ((m: unknown) => void)[] = [];
   const fakePort: NativePortLike = {
     postMessage(raw) {
-      const req = raw as { id: string; method: string };
+      const req = raw as { id: string; method: string; params: Record<string, unknown> };
+      assert.equal(req.params['authSite'], 'scope');
+      assert.equal(req.params['authBridgeId'], 'bridge-42');
       for (const cb of msgListeners) {
         cb({ id: req.id, ok: true, status: 200, result: { echoedMethod: req.method } });
       }
@@ -227,7 +327,8 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
   };
 
   const nm = new NativeMessagingTransport(() => fakePort);
-  const nmRes = await nm.requestJson('/api/health', { pageOrigin: 'https://app.example.com' });
+  nm.setSessionScope('tok', 'scope', 'bridge-42');
+  const nmRes = await nm.requestJson('/api/health', { pageOrigin: 'https://app.example.com' }, { token: 'tok' });
   assert.equal(nmRes.ok, true);
   assert.deepEqual(nmRes.data, { echoedMethod: '/api/health' });
 
@@ -237,6 +338,7 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
   const http = new LoopbackHttpTransport('http://localhost:55555', async (url, init) => {
     const hdrs = (init?.headers ?? {}) as Record<string, string>;
     seenProtoHeader = hdrs['X-Wingwalk-Protocol'] ?? '';
+    assert.equal(hdrs['X-Wingwalk-Site'], hdrs['Authorization'] === 'Bearer tok' ? 'scope' : undefined);
     seenContentType = hdrs['Content-Type'] ?? '';
     if (String(url).endsWith('/api/media/upload')) {
       return new Response(
@@ -247,6 +349,9 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
     return new Response(JSON.stringify({ error: 'expired' }), { status: 401 });
   });
 
+  http.setSessionScope('tok', 'scope');
+  await http.requestJson('/api/health', {}, { token: 'tok' });
+  await http.requestBinary('/api/surface/frame', { token: 'tok' });
   const uploaded = await http.uploadBinary(new Uint8Array([1, 2, 3, 4]), 'image/png', {
     token: 'tok',
     filename: 'crop.png',
@@ -255,10 +360,11 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
   assert.equal(seenContentType, 'image/png');
   assert.equal(uploaded.mediaRefId, 'med_bin_1');
 
+  await http.requestJson('/api/health', {}, { token: 'stale' });
   let unauthorizedCalled = false;
   await new Promise<void>((resolve) => {
     http.subscribeEvents('c1', {
-      token: 'stale',
+      token: 'tok',
       onUpdate() {},
       onUnauthorized() {
         unauthorizedCalled = true;
@@ -270,4 +376,27 @@ test('NativeMessagingTransport framed RPC and LoopbackHttpTransport binary uploa
     });
   });
   assert.equal(unauthorizedCalled, true);
+});
+
+test('a second pending gate is never treated as a successful mutation or retried again', async () => {
+  let calls = 0;
+  const transport = makeMockTransport(() => {
+    calls++;
+    return {
+      status: 202,
+      ok: true,
+      data: {
+        protocolVersion: 2,
+        gateRequired: { kind: 'oob_terminal', challengeId: 'oob-1', action: 'deploy' },
+      },
+    };
+  });
+  const machine = new AuthGateMachine(transport, {
+    getSessionToken: async () => 'static',
+    setSessionToken: async () => {},
+    openWebAuthnWindow: async () => ({}),
+    requestOobApprovalCode: async () => '1234',
+  });
+  await assert.rejects(machine.callWithGateRetry('/api/deploy', { canonicalId: 'c1' }), /HTTP 202/);
+  assert.equal(calls, 2);
 });

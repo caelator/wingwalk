@@ -1,5 +1,23 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let cltFrameworksPath = "/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
+let cltUsrLibPath = "/Library/Developer/CommandLineTools/Library/Developer/usr/lib"
+let hasCltFrameworks = FileManager.default.fileExists(atPath: cltFrameworksPath)
+
+let testSwiftSettings: [SwiftSetting] = hasCltFrameworks
+    ? [.unsafeFlags(["-F", cltFrameworksPath])]
+    : []
+let testLinkerSettings: [LinkerSetting] = hasCltFrameworks
+    ? [
+        .unsafeFlags([
+            "-F", cltFrameworksPath,
+            "-Xlinker", "-rpath", "-Xlinker", cltFrameworksPath,
+            "-Xlinker", "-rpath", "-Xlinker", cltUsrLibPath,
+        ]),
+    ]
+    : []
 
 let package = Package(
     name: "WingwalkHelper",
@@ -50,20 +68,8 @@ let package = Package(
             name: "WingwalkHelperCoreTests",
             dependencies: ["WingwalkHelperCore"],
             path: "Tests/WingwalkHelperCoreTests",
-            swiftSettings: [
-                .unsafeFlags([
-                    "-F", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
-                ]),
-            ],
-            linkerSettings: [
-                .unsafeFlags([
-                    "-F", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", "/Library/Developer/CommandLineTools/Library/Developer/Frameworks",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", "/Library/Developer/CommandLineTools/Library/Developer/usr/lib",
-                ]),
-            ]
+            swiftSettings: testSwiftSettings,
+            linkerSettings: testLinkerSettings
         ),
     ]
 )

@@ -125,7 +125,11 @@ private func startVideoMirrorStdinLoop(
 }
 
 private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let baseSuspendBytes = 8 * 1024 * 1024
+    private static let baseResumeBytes = 4 * 1024 * 1024
+
     private let url: URL
+    private let policy: BrowserNavigationPolicy
     private let maxWidth: Int
     private let targetFps: Int
     private let control: VideoMirrorControl
@@ -154,12 +158,42 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
     private var lastEmitMonoTime: Double = 0
     private var emitCount: UInt64 = 0
 
-    init(url: URL, maxWidth: Int, fps: Int, control: VideoMirrorControl) {
+    init(url: URL, policy: BrowserNavigationPolicy, maxWidth: Int, fps: Int, control: VideoMirrorControl) {
         self.url = url
+        self.policy = policy
         self.maxWidth = max(160, min(maxWidth, 1920))
         self.targetFps = max(1, min(fps, 30))
         self.control = control
         super.init()
+    }
+
+    /// Computes dynamic flow-control thresholds from the next pending top-level box size so valid
+    /// boxes between 8 MiB and `Fmp4Limits.maxTopLevelBoxBytes` (64 MiB) never deadlock suspended.
+    private func flowControlHighWaterLocked() -> (suspendAt: Int, resumeBelow: Int, sizeZeroExceeded: Bool) {
+        let avail = rxBuffer.count - rxOffset
+        guard avail >= 8 else {
+            return (Self.baseSuspendBytes, Self.baseResumeBytes, false)
+        }
+        let size32 = Fmp4Parser.readU32BE(rxBuffer, rxOffset)
+        if size32 == 0 {
+            let cap = Fmp4Limits.maxTopLevelBoxBytes
+            return (cap + 1024 * 1024, cap, avail > cap)
+        }
+        let declared: UInt64
+        if size32 == 1 {
+            guard avail >= 16 else {
+                return (Self.baseSuspendBytes, Self.baseResumeBytes, false)
+            }
+            declared = Fmp4Parser.readU64BE(rxBuffer, rxOffset + 8)
+        } else {
+            declared = UInt64(size32)
+        }
+        let clampedNeeded = Int(min(declared, UInt64(Fmp4Limits.maxTopLevelBoxBytes)))
+        if clampedNeeded > Self.baseSuspendBytes {
+            let suspendAt = clampedNeeded + 1024 * 1024
+            return (suspendAt, clampedNeeded, false)
+        }
+        return (Self.baseSuspendBytes, Self.baseResumeBytes, false)
     }
 
     func run() -> Int32 {
@@ -179,17 +213,22 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
 
         while !control.snapshot().stopped {
             bufLock.lock()
-            let done = streamFinished && (rxBuffer.count - rxOffset) == 0
+            let done = streamFinished && !decodeScheduled
             bufLock.unlock()
             if done { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
 
+        control.markStopped()
         dataTask?.cancel()
         session.invalidateAndCancel()
-        if let vt = vtSession {
-            VTDecompressionSessionInvalidate(vt)
-            vtSession = nil
+        // Synchronize VideoToolbox teardown with decodeQueue to prevent concurrent use-after-invalidate.
+        decodeQueue.sync {
+            if let vt = vtSession {
+                VTDecompressionSessionInvalidate(vt)
+                vtSession = nil
+            }
+            formatDesc = nil
         }
         return 0
     }
@@ -197,12 +236,34 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
     func wakeFlowControl() {
         bufLock.lock()
         let buffered = rxBuffer.count - rxOffset
-        let shouldResume = rxSuspended && buffered < 4 * 1024 * 1024 && !control.snapshot().paused
+        let water = flowControlHighWaterLocked()
+        let shouldResume = rxSuspended && buffered < water.resumeBelow && !control.snapshot().paused
         if shouldResume {
             rxSuspended = false
             dataTask?.resume()
         }
         bufLock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let targetUrl = request.url else {
+            completionHandler(nil)
+            return
+        }
+        switch policy.evaluate(targetUrl, isMainFrame: true) {
+        case .allow:
+            completionHandler(request)
+        case .block(let reason):
+            fputs("wingwalk-helper video-mirror blocked HTTP redirect (\(targetUrl.absoluteString)): \(reason)\n", stderr)
+            control.markStopped()
+            completionHandler(nil)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -213,7 +274,15 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
         }
         rxBuffer.append(data)
         let buffered = rxBuffer.count - rxOffset
-        if !rxSuspended && buffered > 8 * 1024 * 1024 {
+        let water = flowControlHighWaterLocked()
+        if water.sizeZeroExceeded {
+            bufLock.unlock()
+            fputs("wingwalk-helper video-mirror: open-ended fMP4 box exceeded \(Fmp4Limits.maxTopLevelBoxBytes) bytes\n", stderr)
+            control.markStopped()
+            dataTask.cancel()
+            return
+        }
+        if !rxSuspended && buffered > water.suspendAt {
             rxSuspended = true
             dataTask.suspend()
         }
@@ -286,7 +355,8 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
                 decodeScheduled = false
             }
             let buffered = rxBuffer.count - rxOffset
-            let shouldResume = rxSuspended && buffered < 4 * 1024 * 1024 && !control.snapshot().paused
+            let water = flowControlHighWaterLocked()
+            let shouldResume = rxSuspended && buffered < water.resumeBelow && !control.snapshot().paused
             if shouldResume {
                 rxSuspended = false
                 dataTask?.resume()
@@ -410,10 +480,18 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
         }
 
         var dtsTicks = moof.baseDecodeTime
-        let ts = Double(max(1, track.timescale))
+        let clampedTimescaleU32 = min(max(1, track.timescale), UInt32(Int32.max))
+        let cmTimescale = CMTimeScale(clampedTimescaleU32)
+        let ts = Double(clampedTimescaleU32)
 
         for sample in moof.samples {
             if control.snapshot().stopped { break }
+            if let overrideOff = sample.dataOffsetOverride {
+                let rel = overrideOff - moof.bytesSinceMoofStart - headerSize
+                if rel >= 0 && rel < payloadLen {
+                    cursor = rel
+                }
+            }
             let sz = Int(sample.size)
             if sz <= 0 || cursor + sz > payloadLen {
                 break
@@ -421,9 +499,11 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
             let sampleStart = headerSize + cursor
             cursor += sz
 
-            let ptsTicks = Int64(dtsTicks) + sample.ctsOffset
+            let dtsSigned = dtsTicks > UInt64(Int64.max) ? Int64.max : Int64(dtsTicks)
+            let (ptsSum, ptsOverflow) = dtsSigned.addingReportingOverflow(sample.ctsOffset)
+            let ptsTicks = ptsOverflow ? (sample.ctsOffset >= 0 ? Int64.max : Int64.min) : ptsSum
             let ptsSec = Double(ptsTicks) / ts
-            let dtsSec = Double(dtsTicks) / ts
+            let dtsSec = Double(dtsSigned) / ts
             let durSec = Double(max(1, sample.duration)) / ts
             dtsTicks &+= UInt64(sample.duration)
 
@@ -452,9 +532,9 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
             guard copyOk == kCMBlockBufferNoErr else { continue }
 
             var timing = CMSampleTimingInfo(
-                duration: CMTime(seconds: durSec, preferredTimescale: CMTimeScale(track.timescale)),
-                presentationTimeStamp: CMTime(seconds: ptsSec, preferredTimescale: CMTimeScale(track.timescale)),
-                decodeTimeStamp: CMTime(seconds: dtsSec, preferredTimescale: CMTimeScale(track.timescale))
+                duration: CMTime(seconds: durSec, preferredTimescale: cmTimescale),
+                presentationTimeStamp: CMTime(seconds: ptsSec, preferredTimescale: cmTimescale),
+                decodeTimeStamp: CMTime(seconds: dtsSec, preferredTimescale: cmTimescale)
             )
             var sampleSizeArr = [sz]
             var sampleBuf: CMSampleBuffer?
@@ -637,16 +717,112 @@ private func runSeekableVideoMirror(
     return 0
 }
 
+/// Pre-flights HTTP redirects with `BrowserNavigationPolicy` so `AVURLAsset` cannot be bounced to
+/// metadata/RFC1918/loopback hosts via HTTP 30x redirects.
+private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    let policy: BrowserNavigationPolicy
+    private let lock = NSLock()
+    private(set) var blockedReason: String?
+    private(set) var finalURL: URL
+
+    init(initialURL: URL, policy: BrowserNavigationPolicy) {
+        self.finalURL = initialURL
+        self.policy = policy
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let nextUrl = request.url else {
+            completionHandler(nil)
+            return
+        }
+        switch policy.evaluate(nextUrl, isMainFrame: true) {
+        case .allow:
+            lock.lock()
+            finalURL = nextUrl
+            lock.unlock()
+            completionHandler(request)
+        case .block(let reason):
+            lock.lock()
+            blockedReason = "blocked redirect to \(nextUrl.absoluteString): \(reason)"
+            lock.unlock()
+            completionHandler(nil)
+        }
+    }
+
+    func snapshot() -> (url: URL, blocked: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (finalURL, blockedReason)
+    }
+}
+
+private func preflightSeekableRedirects(url: URL, policy: BrowserNavigationPolicy) -> Result<URL, Error> {
+    let delegate = RedirectGuardDelegate(initialURL: url, policy: policy)
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 8.0
+    cfg.urlCache = nil
+    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+    defer { session.invalidateAndCancel() }
+
+    var req = URLRequest(url: url)
+    req.httpMethod = "HEAD"
+    req.cachePolicy = .reloadIgnoringLocalCacheData
+    let sem = DispatchSemaphore(value: 0)
+    let task = session.dataTask(with: req) { _, _, _ in
+        sem.signal()
+    }
+    task.resume()
+    _ = sem.wait(timeout: .now() + 8.0)
+    task.cancel()
+
+    let snap = delegate.snapshot()
+    if let blocked = snap.blocked {
+        return .failure(NSError(domain: "WingwalkVideoMirror", code: 403, userInfo: [NSLocalizedDescriptionKey: blocked]))
+    }
+    if case .block(let reason) = policy.evaluate(snap.url, isMainFrame: true) {
+        return .failure(NSError(domain: "WingwalkVideoMirror", code: 403, userInfo: [NSLocalizedDescriptionKey: reason]))
+    }
+    return .success(snap.url)
+}
+
 func runVideoMirror(args: [String]) -> Int32 {
     signal(SIGPIPE, SIG_IGN)
     guard let rawUrl = argValue(args, "--url"),
-          let url = URL(string: rawUrl),
-          let scheme = url.scheme?.lowercased(),
-          scheme == "http" || scheme == "https"
+          let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines))
     else {
         fputs("wingwalk-helper video-mirror requires a valid http:// or https:// --url\n", stderr)
         return 1
     }
+
+    let allowPrivate = args.contains("--allow-private-net")
+    let denyLoopback = args.contains("--deny-loopback")
+    let probe = BrowserNavigationPolicy(allowLoopback: true, allowPrivateNetwork: allowPrivate)
+    let initialIsLoopback = probe.isLoopbackURL(url)
+    let policy: BrowserNavigationPolicy
+    if denyLoopback {
+        policy = BrowserNavigationPolicy(allowLoopback: false, allowPrivateNetwork: allowPrivate)
+    } else if initialIsLoopback {
+        let initialPort = url.port ?? ((url.scheme?.lowercased() == "https") ? 443 : 80)
+        policy = BrowserNavigationPolicy(
+            allowLoopback: true,
+            allowedLoopbackPorts: [initialPort],
+            allowPrivateNetwork: allowPrivate
+        )
+    } else {
+        policy = BrowserNavigationPolicy(allowLoopback: false, allowPrivateNetwork: allowPrivate)
+    }
+
+    if case .block(let reason) = policy.evaluate(urlString: rawUrl, isMainFrame: true) {
+        fputs("wingwalk-helper video-mirror blocked --url: \(reason)\n", stderr)
+        return 1
+    }
+
     let maxWidth = Int(argValue(args, "--max-width") ?? "960") ?? 960
     let fps = Int(argValue(args, "--fps") ?? "15") ?? 15
     let startMs = Int64(argValue(args, "--start-ms") ?? "0") ?? 0
@@ -657,9 +833,17 @@ func runVideoMirror(args: [String]) -> Int32 {
     let control = VideoMirrorControl(paused: paused, rate: rate)
 
     if seekable {
+        let resolvedUrl: URL
+        switch preflightSeekableRedirects(url: url, policy: policy) {
+        case .success(let u):
+            resolvedUrl = u
+        case .failure(let err):
+            fputs("wingwalk-helper video-mirror seekable SSRF check failed: \(err.localizedDescription)\n", stderr)
+            return 1
+        }
         startVideoMirrorStdinLoop(control: control)
         return runSeekableVideoMirror(
-            url: url,
+            url: resolvedUrl,
             maxWidth: maxWidth,
             fps: fps,
             startMs: startMs,
@@ -668,6 +852,7 @@ func runVideoMirror(args: [String]) -> Int32 {
     } else {
         let session = FragmentedMp4MirrorSession(
             url: url,
+            policy: policy,
             maxWidth: maxWidth,
             fps: fps,
             control: control

@@ -1,6 +1,6 @@
 [package]
 name = "wingwalk-studio"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -11,22 +11,26 @@ repository = "https://github.com/caelator/wingwalk"
 workspace = true
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 wgpu = "24"
-wingwalk-auth = { path = "../wingwalk-auth" }
-wingwalk-bridge = { path = "../wingwalk-bridge" }
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-council = { path = "../wingwalk-council" }
-wingwalk-egui = { path = "../wingwalk-egui" }
-wingwalk-gpu = { path = "../wingwalk-gpu" }
-wingwalk-media = { path = "../wingwalk-media" }
-wingwalk-platform = { path = "../wingwalk-platform" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
-wingwalk-repair = { path = "../wingwalk-repair" }
-wingwalk-sandbox = { path = "../wingwalk-sandbox" }
-wingwalk-tokens = { path = "../wingwalk-tokens" }
-wingwalk-transports = { path = "../wingwalk-transports" }
-wingwalk-watch = { path = "../wingwalk-watch" }
+wingwalk-auth = { version = "0.2.1", path = "../wingwalk-auth" }
+wingwalk-bridge = { version = "0.2.1", path = "../wingwalk-bridge" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-council = { version = "0.2.1", path = "../wingwalk-council" }
+wingwalk-egui = { version = "0.2.1", path = "../wingwalk-egui" }
+wingwalk-gpu = { version = "0.2.1", path = "../wingwalk-gpu" }
+wingwalk-media = { version = "0.2.1", path = "../wingwalk-media" }
+wingwalk-platform = { version = "0.2.1", path = "../wingwalk-platform" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }
+wingwalk-repair = { version = "0.2.1", path = "../wingwalk-repair" }
+wingwalk-sandbox = { version = "0.2.1", path = "../wingwalk-sandbox" }
+wingwalk-tokens = { version = "0.2.1", path = "../wingwalk-tokens" }
+wingwalk-transports = { version = "0.2.1", path = "../wingwalk-transports" }
+wingwalk-watch = { version = "0.2.1", path = "../wingwalk-watch" }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }

@@ -7,6 +7,8 @@ export interface SafetyChromeState {
   readonly targetLabel: string;
   readonly workspaceLabel?: string;
   readonly micLive: boolean;
+  readonly micAvailable?: boolean;
+  readonly watchLabel?: string;
   readonly watchLive: boolean;
   readonly remoteInputActive?: boolean;
   readonly simulated: boolean;
@@ -138,7 +140,7 @@ export class SafetyChromeBar {
         : 'ww-slot';
 
     const sensors: string[] = [];
-    if (state.watchLive) sensors.push('SCREEN LIVE');
+    if (state.watchLive) sensors.push(state.watchLabel ?? 'WATCH LIVE');
     if (state.micLive) sensors.push('MIC LIVE');
     if (state.remoteInputActive) sensors.push('REMOTE INPUT ARMED');
     this.sensorSlot.textContent =
@@ -154,7 +156,7 @@ export class SafetyChromeBar {
     this.timerEl.textContent = formatClock(state.elapsedMs);
 
     const active = state.watchLive || state.micLive;
-    this.muteMicBtn.hidden = !active;
+    this.muteMicBtn.hidden = !active || state.micAvailable === false;
     this.muteMicBtn.textContent = state.micLive ? 'Mute Mic' : 'Unmute Mic';
     this.muteMicBtn.setAttribute('aria-pressed', state.micLive ? 'false' : 'true');
     this.stopBtn.hidden = !active;

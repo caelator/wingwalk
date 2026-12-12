@@ -21,6 +21,38 @@ export interface DomCollectorOptions {
   readonly mainTapNonce?: string;
 }
 
+/**
+ * Resolves the deepest un-retargeted event target across open Shadow DOM boundaries.
+ */
+export function resolveDeepEventTarget(e: {
+  readonly target: EventTarget | null;
+  composedPath?: () => EventTarget[];
+}): EventTarget | null {
+  if (typeof e.composedPath === 'function') {
+    const path = e.composedPath();
+    if (path.length > 0) return path[0] ?? e.target;
+  }
+  return e.target;
+}
+
+/**
+ * Checks whether an event originated inside a sensitive input or `[data-wingwalk-redact]` subtree,
+ * traversing `composedPath()` so open Shadow DOM password/OTP/CC inputs cannot bypass redaction.
+ */
+export function isSensitiveEventPath(
+  e: { readonly target: EventTarget | null; composedPath?: () => EventTarget[] },
+  activeElement?: unknown
+): boolean {
+  if (typeof e.composedPath === 'function') {
+    for (const node of e.composedPath()) {
+      if (isSensitiveInputElement(node)) return true;
+    }
+  }
+  if (isSensitiveInputElement(e.target)) return true;
+  if (activeElement && isSensitiveInputElement(activeElement)) return true;
+  return false;
+}
+
 export function selectorForElement(target: Element | null): string | null {
   if (!target || target.nodeType !== 1) return null;
   if (target.id) return `#${target.id}`;
@@ -113,11 +145,12 @@ export class IsolatedDomCollector {
     addL(document, 'mousedown', (ev) => {
       const e = ev as MouseEvent;
       if (this.isOwnEvent(e)) return;
+      const deepTarget = resolveDeepEventTarget(e);
       dragStart = {
         t: this.tNow(),
         x: e.clientX,
         y: e.clientY,
-        target: e.target instanceof Element ? e.target : null,
+        target: deepTarget instanceof Element ? deepTarget : null,
       };
     });
 
@@ -145,7 +178,8 @@ export class IsolatedDomCollector {
     addL(document, 'click', (ev) => {
       const e = ev as MouseEvent;
       if (this.isOwnEvent(e)) return;
-      const el = e.target instanceof Element ? e.target : null;
+      const deepTarget = resolveDeepEventTarget(e);
+      const el = deepTarget instanceof Element ? deepTarget : null;
       this.emit({
         tMs: this.tNow(),
         type: 'pointer_click',
@@ -153,7 +187,9 @@ export class IsolatedDomCollector {
         y: e.clientY,
         button: e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left',
         modifiers: modifierList(e),
-        targetText: redactTextForTarget(el, el?.getAttribute('aria-label') ?? el?.textContent),
+        targetText: isSensitiveEventPath(e)
+          ? '[REDACTED]'
+          : redactTextForTarget(el, el?.getAttribute('aria-label') ?? el?.textContent),
         targetSelector: selectorForElement(el),
         doubleClick: e.detail >= 2,
       });
@@ -162,8 +198,8 @@ export class IsolatedDomCollector {
     addL(document, 'keydown', (ev) => {
       const e = ev as KeyboardEvent;
       if (this.isOwnEvent(e)) return;
-      // Never capture keystrokes in password, OTP, credit-card, or redacted fields.
-      if (isSensitiveInputElement(e.target) || isSensitiveInputElement(document.activeElement)) {
+      // Never capture keystrokes in password, OTP, credit-card, or redacted fields (incl. open Shadow DOM).
+      if (isSensitiveEventPath(e, document.activeElement)) {
         return;
       }
       this.emit({
@@ -177,12 +213,15 @@ export class IsolatedDomCollector {
 
     addL(document, 'input', (ev) => {
       if (this.isOwnEvent(ev)) return;
-      const el = ev.target instanceof Element ? ev.target : null;
+      const deepTarget = resolveDeepEventTarget(ev);
+      const el = deepTarget instanceof Element ? deepTarget : null;
       const rawVal =
         el && 'value' in el && typeof (el as HTMLInputElement).value === 'string'
           ? (el as HTMLInputElement).value
           : '';
-      const safeText = isSensitiveInputElement(el) ? '[REDACTED]' : rawVal.slice(-80);
+      const safeText = isSensitiveEventPath(ev, document.activeElement)
+        ? '[REDACTED]'
+        : rawVal.slice(-80);
       this.emit({
         tMs: this.tNow(),
         type: 'text_input',

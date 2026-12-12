@@ -66,7 +66,7 @@ fn render_body(ui: &mut egui::Ui, vm: &ApprovalViewModel, t: &ThemeTokens, diff_
             t.text_secondary,
         ));
     }
-    let sha = &vm.patch_sha256[..vm.patch_sha256.len().min(12)];
+    let sha: String = vm.patch_sha256.chars().take(12).collect();
     ui.label(
         text(
             format!("Workspace: {} · SHA {sha}", vm.workspace_path),
@@ -78,8 +78,14 @@ fn render_body(ui: &mut egui::Ui, vm: &ApprovalViewModel, t: &ThemeTokens, diff_
 
     if !vm.files.is_empty() {
         ui.add_space(f32::from(SPACING.s2));
-        let add: usize = vm.files.iter().map(|f| f.added_lines).sum();
-        let rem: usize = vm.files.iter().map(|f| f.removed_lines).sum();
+        let add: usize = vm
+            .files
+            .iter()
+            .fold(0usize, |acc, f| acc.saturating_add(f.added_lines));
+        let rem: usize = vm
+            .files
+            .iter()
+            .fold(0usize, |acc, f| acc.saturating_add(f.removed_lines));
         card_frame(t.bg_panel, t.border_subtle, RADII.sm).show(ui, |ui| {
             ui.label(
                 text(
@@ -204,11 +210,22 @@ fn render_body(ui: &mut egui::Ui, vm: &ApprovalViewModel, t: &ThemeTokens, diff_
         ));
     }
     card_frame(t.bg_input, t.border_subtle, RADII.sm).show(ui, |ui| {
+        let lines: Vec<&str> = vm
+            .diff_text
+            .as_deref()
+            .unwrap_or("(no diff)")
+            .lines()
+            .collect();
+        let row_h = ui
+            .text_style_height(&egui::TextStyle::Monospace)
+            .max(code + 2.0);
         egui::ScrollArea::both()
             .id_salt("wingwalk_approval_diff")
             .max_height(diff_h)
-            .show(ui, |ui| {
-                for line in vm.diff_text.as_deref().unwrap_or("(no diff)").lines() {
+            .show_rows(ui, row_h, lines.len(), |ui, row_range| {
+                let end = row_range.end.min(lines.len());
+                let start = row_range.start.min(end);
+                for &line in &lines[start..end] {
                     let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
                         (t.success_soft_fg, Some(t.success_soft))
                     } else if line.starts_with('-') && !line.starts_with("---") {
@@ -259,16 +276,30 @@ pub(crate) fn render_approval_card(
     .collapsible(false)
     .show(ctx, |ui| {
         ui.set_style(style.clone());
-        let body_h = (win_h - 230.0).max(24.0);
+        let mut reserved = 64.0_f32;
+        if vm.murderboard_blocked {
+            reserved += 36.0;
+        }
+        if matches!(
+            vm.risk_tier,
+            RiskTier::T2HighImpact | RiskTier::T3CriticalBlastRadius
+        ) {
+            reserved += 36.0;
+        }
+        if requires_typed_phrase(vm) {
+            reserved += 64.0;
+        }
+        let body_h = (ui.available_height() - reserved).max(24.0);
         egui::ScrollArea::vertical()
             .max_height(body_h)
             .show(ui, |ui| {
                 render_body(ui, vm, t, diff_h);
             });
 
+        let same_patch = !vm.patch_sha256.is_empty() && gate.bound_patch_sha256 == vm.patch_sha256;
         ui.add_space(f32::from(SPACING.s2));
         if vm.murderboard_blocked {
-            let mut ack = gate.murderboard_override_ack;
+            let mut ack = same_patch && gate.murderboard_override_ack;
             if ui
                 .checkbox(
                     &mut ack,
@@ -287,7 +318,7 @@ pub(crate) fn render_approval_card(
             vm.risk_tier,
             RiskTier::T2HighImpact | RiskTier::T3CriticalBlastRadius
         ) {
-            let mut ack = gate.t2_warning_ack;
+            let mut ack = same_patch && gate.t2_warning_ack;
             if ui
                 .checkbox(
                     &mut ack,
@@ -312,7 +343,11 @@ pub(crate) fn render_approval_card(
                 )
                 .monospace(),
             );
-            let mut typed = gate.t3_typed_phrase.clone();
+            let mut typed = if same_patch {
+                gate.t3_typed_phrase.clone()
+            } else {
+                String::new()
+            };
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut typed)

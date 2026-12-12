@@ -201,13 +201,23 @@ test('design tokens CSS parity with wingwalk-tokens, T2/T3 approval gates, and u
     riskTier: 't3_critical_blast_radius',
     murderboardBlocked: true,
   };
-  assert.equal(requiredTypedPhraseForTier(t3Vm), 'OVERRIDE');
+  assert.equal(requiredTypedPhraseForTier(t3Vm), null);
   assert.equal(
     isApprovalUnlocked({ vm: t3Vm, murderboardAck: true, warningAck: true, typedPhrase: 'CONFIRM' }),
     false
   );
   assert.equal(
     isApprovalUnlocked({ vm: t3Vm, murderboardAck: true, warningAck: true, typedPhrase: 'OVERRIDE' }),
+    false
+  );
+  const permitted = { ...t3Vm, murderboardBlocked: false };
+  assert.equal(requiredTypedPhraseForTier(permitted), 'APPLY c1');
+  assert.equal(
+    isApprovalUnlocked({ vm: permitted, murderboardAck: false, warningAck: true, typedPhrase: 'APPLY c2' }),
+    false
+  );
+  assert.equal(
+    isApprovalUnlocked({ vm: permitted, murderboardAck: false, warningAck: true, typedPhrase: 'APPLY c1' }),
     true
   );
 

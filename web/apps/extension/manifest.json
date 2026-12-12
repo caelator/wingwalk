@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Wingwalk Assistant",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Point at any issue on your website and fix it safely with your local AI council and Security Key.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -41,12 +41,6 @@
     }
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src http://localhost:* http://127.0.0.1:*;"
-  },
-  "web_accessible_resources": [
-    {
-      "resources": ["pcm-worklet.js"],
-      "matches": ["http://*/*", "https://*/*"]
-    }
-  ]
+    "extension_pages": "script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; connect-src data: http://localhost:* http://127.0.0.1:*;"
+  }
 }

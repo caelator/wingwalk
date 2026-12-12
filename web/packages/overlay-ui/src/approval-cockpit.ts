@@ -28,8 +28,8 @@ export function riskTierLabel(tier: RiskTier): string {
 }
 
 export function requiredTypedPhraseForTier(vm: ApprovalViewModel): string | null {
-  if (vm.riskTier !== 't3_critical_blast_radius' && !vm.murderboardBlocked) return null;
-  return vm.murderboardBlocked ? 'OVERRIDE' : 'CONFIRM';
+  return !vm.murderboardBlocked && vm.riskTier === 't3_critical_blast_radius'
+    ? `APPLY ${vm.canonicalId}` : null;
 }
 
 export function isApprovalUnlocked(opts: {
@@ -38,29 +38,41 @@ export function isApprovalUnlocked(opts: {
   readonly warningAck: boolean;
   readonly typedPhrase: string;
 }): boolean {
-  const { vm, murderboardAck, warningAck, typedPhrase } = opts;
-  if (vm.murderboardBlocked && !murderboardAck) return false;
+  return approvalBlockReasons(opts).length === 0;
+}
+
+export function approvalBlockReasons(opts: {
+  readonly vm: ApprovalViewModel;
+  readonly murderboardAck: boolean;
+  readonly warningAck: boolean;
+  readonly typedPhrase: string;
+}): string[] {
+  const { vm, warningAck, typedPhrase } = opts;
+  const reasons: string[] = [];
+  if (vm.murderboardBlocked) return ['resolve blocking objections and request a new diagnosis'];
+  if (!vm.patchSha256) reasons.push('no patch digest available');
   if ((vm.riskTier === 't2_high_impact' || vm.riskTier === 't3_critical_blast_radius') && !warningAck) {
-    return false;
+    reasons.push('acknowledge the impacted files & risk flags');
   }
   const phrase = requiredTypedPhraseForTier(vm);
-  if (phrase && typedPhrase.trim().toUpperCase() !== phrase) {
-    return false;
+  if (phrase && typedPhrase !== phrase) {
+    reasons.push(`type "${phrase}"`);
   }
-  return true;
+  return reasons;
 }
 
 export interface ApprovalCockpitCallbacks {
-  readonly onApprove: (patchSha256: string) => void;
+  readonly onApprove: (patchSha256: string, warningAck: boolean, typedPhrase: string, generation?: number) => void;
   readonly onReject: () => void;
   readonly onRevert?: () => void;
   readonly onDeploy?: () => void;
+  readonly onMurderboardAckChange?: (acknowledged: boolean) => void;
 }
 
 /**
  * Risk-Tiered T0–T3 Approval Cockpit:
  * - Renders semantic file impact header (`vm.files`), `vm.commandsToRun`, and pinned `vm.riskFlags` + `repair.securityWarnings`.
- * - Enforces T2 warning-acknowledgement checkbox AND T3 typed confirmation phrase (`CONFIRM` / `OVERRIDE`).
+ * - Enforces T2 warning-acknowledgement checkbox AND T3 typed confirmation phrase (`APPLY <canonicalId>`).
  * - Enforces `>= 16px` spatial separation between `Approve` and `Reject` CTAs.
  */
 export class RiskTieredApprovalCockpit {
@@ -68,8 +80,11 @@ export class RiskTieredApprovalCockpit {
   private readonly doc: Document;
   private readonly callbacks: ApprovalCockpitCallbacks;
   private warningAck = false;
+  private murderboardAck = false;
   private typedPhrase = '';
+  private lastGeneration: number | undefined;
   private lastPatchSha = '';
+  private lastCanonicalId = '';
 
   constructor(doc: Document, callbacks: ApprovalCockpitCallbacks) {
     this.doc = doc;
@@ -81,11 +96,14 @@ export class RiskTieredApprovalCockpit {
   }
 
   render(vm: ApprovalViewModel, repair: RepairProgress, murderboardAck: boolean): void {
-    if (vm.patchSha256 !== this.lastPatchSha) {
+    if (vm.patchSha256 !== this.lastPatchSha || vm.canonicalId !== this.lastCanonicalId || vm.generation !== this.lastGeneration) {
+      this.lastGeneration = vm.generation;
       this.lastPatchSha = vm.patchSha256;
+      this.lastCanonicalId = vm.canonicalId;
       this.warningAck = false;
       this.typedPhrase = '';
     }
+    this.murderboardAck = murderboardAck;
 
     this.root.replaceChildren();
 
@@ -173,6 +191,16 @@ export class RiskTieredApprovalCockpit {
       this.root.appendChild(vt);
     }
 
+    if (vm.diffTruncated) {
+      const truncBanner = this.doc.createElement('div');
+      truncBanner.className = 'ww-banner warn';
+      truncBanner.setAttribute('role', 'alert');
+      truncBanner.dataset['testid'] = 'diff-truncated-banner';
+      truncBanner.textContent =
+        'Warning: Unified diff is truncated for display. Inspect the full isolated worktree diff before approving.';
+      this.root.appendChild(truncBanner);
+    }
+
     const diffStr = vm.diffText ?? repair.patchDiff;
     if (diffStr) {
       const pre = this.doc.createElement('pre');
@@ -187,23 +215,39 @@ export class RiskTieredApprovalCockpit {
     }
 
     let approveBtnRef: HTMLButtonElement | null = null;
+    const gateReasonEl = this.doc.createElement('p');
+    gateReasonEl.className = 'ww-muted';
+    gateReasonEl.dataset['testid'] = 'approval-disabled-reason';
+    gateReasonEl.style.margin = '0';
+    gateReasonEl.hidden = true;
+
     const syncApproveState = () => {
       if (!approveBtnRef) return;
-      approveBtnRef.disabled = !isApprovalUnlocked({
+      const reasons = approvalBlockReasons({
         vm,
-        murderboardAck,
+        murderboardAck: this.murderboardAck,
         warningAck: this.warningAck,
         typedPhrase: this.typedPhrase,
       });
+      approveBtnRef.disabled = reasons.length > 0;
+      approveBtnRef.setAttribute('aria-disabled', reasons.length > 0 ? 'true' : 'false');
+      if (reasons.length > 0) {
+        gateReasonEl.textContent = `Approval locked — ${reasons.join(', ')}.`;
+        gateReasonEl.hidden = false;
+      } else {
+        gateReasonEl.textContent = '';
+        gateReasonEl.hidden = true;
+      }
     };
 
-    // T2 / T3 Warning Acknowledgement Checkbox + T3 Typed Phrase Gate
+    // T2/T3 Warning Acknowledgement + Typed Phrase Gate
     if (repair.phase === 'AWAITING_DIFF_APPROVAL') {
-      if (vm.riskTier === 't2_high_impact' || vm.riskTier === 't3_critical_blast_radius') {
+      if (!vm.murderboardBlocked && (vm.riskTier === 't2_high_impact' || vm.riskTier === 't3_critical_blast_radius')) {
         const label = this.doc.createElement('label');
+        label.className = 'ww-checkbox-row';
         label.style.display = 'flex';
         label.style.alignItems = 'center';
-        label.style.gap = '6px';
+        label.style.gap = '8px';
         const cb = this.doc.createElement('input');
         cb.type = 'checkbox';
         cb.checked = this.warningAck;
@@ -223,7 +267,7 @@ export class RiskTieredApprovalCockpit {
         phraseWrap.style.display = 'grid';
         phraseWrap.style.gap = '4px';
         const pLabel = this.doc.createElement('label');
-        pLabel.textContent = `Type "${requiredPhrase}" to unlock T3 approval:`;
+        pLabel.textContent = `Type "${requiredPhrase}" to approve this patch`;
         const pInput = this.doc.createElement('input');
         pInput.type = 'text';
         pInput.value = this.typedPhrase;
@@ -241,6 +285,7 @@ export class RiskTieredApprovalCockpit {
     // Spatial separation >= 16px between destructive/high-stakes Approve and Reject CTAs
     const actions = this.doc.createElement('div');
     actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
     actions.style.gap = '16px';
     actions.style.alignItems = 'center';
 
@@ -256,14 +301,14 @@ export class RiskTieredApprovalCockpit {
         if (
           !isApprovalUnlocked({
             vm,
-            murderboardAck,
+            murderboardAck: this.murderboardAck,
             warningAck: this.warningAck,
             typedPhrase: this.typedPhrase,
           })
         ) {
           return;
         }
-        this.callbacks.onApprove(sha);
+        this.callbacks.onApprove(sha, this.warningAck, this.typedPhrase, vm.generation);
       });
 
       const rejectBtn = this.doc.createElement('button');
@@ -295,6 +340,11 @@ export class RiskTieredApprovalCockpit {
 
     if (actions.childElementCount > 0) {
       this.root.appendChild(actions);
+    }
+    if (!gateReasonEl.hidden) {
+      this.root.appendChild(gateReasonEl);
+    } else if (approveBtnRef) {
+      this.root.appendChild(gateReasonEl);
     }
   }
 }

@@ -142,7 +142,8 @@ impl FrameHandle {
             y_stride,
             uv_stride,
         } = planes;
-        if width == 0 || height == 0 || y_stride < width || uv_stride < width {
+        let min_uv_stride = width.div_ceil(2).saturating_mul(2);
+        if width == 0 || height == 0 || y_stride < width || uv_stride < min_uv_stride {
             return Err(MediaError::InvalidFrameBuffer {
                 width,
                 height,
@@ -150,8 +151,23 @@ impl FrameHandle {
                 actual_bytes: y.len().saturating_add(uv.len()),
             });
         }
-        let expected_y = (y_stride as usize).saturating_mul(height as usize);
-        let expected_uv = (uv_stride as usize).saturating_mul((height as usize).div_ceil(2));
+        let Some(expected_y) = (y_stride as usize).checked_mul(height as usize) else {
+            return Err(MediaError::InvalidFrameBuffer {
+                width,
+                height,
+                expected_bytes: usize::MAX,
+                actual_bytes: y.len().saturating_add(uv.len()),
+            });
+        };
+        let Some(expected_uv) = (uv_stride as usize).checked_mul((height as usize).div_ceil(2))
+        else {
+            return Err(MediaError::InvalidFrameBuffer {
+                width,
+                height,
+                expected_bytes: usize::MAX,
+                actual_bytes: y.len().saturating_add(uv.len()),
+            });
+        };
         if y.len() < expected_y || uv.len() < expected_uv {
             return Err(MediaError::InvalidFrameBuffer {
                 width,
@@ -160,7 +176,12 @@ impl FrameHandle {
                 actual_bytes: y.len().saturating_add(uv.len()),
             });
         }
-        let total = y.len().saturating_add(uv.len());
+        let Some(total) = y.len().checked_add(uv.len()) else {
+            return Err(MediaError::FrameTooLarge {
+                actual: usize::MAX,
+                limit: MAX_SURFACE_FRAME_BYTES,
+            });
+        };
         if total > MAX_SURFACE_FRAME_BYTES {
             return Err(MediaError::FrameTooLarge {
                 actual: total,
@@ -187,7 +208,7 @@ impl FrameHandle {
     }
 }
 
-/// Lock-free telemetry snapshot produced by [`FrameSlot::telemetry`] with **0 bytes** of pixel copying.
+/// Lightweight telemetry snapshot produced by [`FrameSlot::telemetry`] with **0 bytes** of pixel copying.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SurfaceTelemetry {
@@ -198,6 +219,8 @@ pub struct SurfaceTelemetry {
     pub width: u32,
     pub height: u32,
     pub fps_x10: u32,
+    #[serde(default)]
+    pub last_frame_ms: u64,
     pub backend_label: String,
     pub last_error: Option<String>,
 }
@@ -223,6 +246,7 @@ pub struct FrameSlot {
     width: Arc<AtomicU32>,
     height: Arc<AtomicU32>,
     fps_x10: Arc<AtomicU32>,
+    last_frame_ms: Arc<AtomicU64>,
     connected: Arc<AtomicBool>,
     backend_label: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -249,6 +273,7 @@ impl FrameSlot {
             width: Arc::new(AtomicU32::new(0)),
             height: Arc::new(AtomicU32::new(0)),
             fps_x10: Arc::new(AtomicU32::new(0)),
+            last_frame_ms: Arc::new(AtomicU64::new(0)),
             connected: Arc::new(AtomicBool::new(false)),
             backend_label: Arc::new(Mutex::new(backend_label.into())),
             last_error: Arc::new(Mutex::new(None)),
@@ -260,26 +285,54 @@ impl FrameSlot {
         *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker);
     }
 
-    /// Publishes a new immutable `Arc<FrameHandle>`, updating atomics and true drop counters.
+    /// Invalidate pixels and per-source telemetry before another source can attach.
+    pub fn clear(&self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        self.recent_push_times
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        for field in [
+            &self.produced_seq,
+            &self.presented_seq,
+            &self.frames_received,
+            &self.frames_dropped,
+            &self.last_frame_ms,
+        ] {
+            field.store(0, Ordering::Release);
+        }
+        for field in [&self.width, &self.height, &self.fps_x10] {
+            field.store(0, Ordering::Release);
+        }
+        self.set_status(false, None);
+    }
+
+    /// Publishes a new immutable `Arc<FrameHandle>`, updating slot storage before releasing
+    /// `produced_seq` so concurrent `latest_if_newer` readers never observe a stale `None`.
     pub fn push(&self, frame: Arc<FrameHandle>) {
         let new_seq = frame.seq;
-        self.width.store(frame.width, Ordering::Relaxed);
-        self.height.store(frame.height, Ordering::Relaxed);
-        self.frames_received.fetch_add(1, Ordering::Relaxed);
-        self.connected.store(true, Ordering::Relaxed);
-
-        let prev_seq = self.produced_seq.swap(new_seq, Ordering::AcqRel);
-        let presented = self.presented_seq.load(Ordering::Acquire);
-        if prev_seq > 0 && prev_seq > presented {
-            self.frames_dropped.fetch_add(1, Ordering::Relaxed);
-        }
+        let width = frame.width;
+        let height = frame.height;
 
         {
             let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(frame);
         }
 
+        self.width.store(width, Ordering::Relaxed);
+        self.height.store(height, Ordering::Relaxed);
+        self.frames_received.fetch_add(1, Ordering::Relaxed);
+        self.last_frame_ms
+            .store(wingwalk_core::now_ms(), Ordering::Relaxed);
+        self.connected.store(true, Ordering::Relaxed);
         self.record_fps_sample(Instant::now());
+
+        let prev_seq = self.produced_seq.swap(new_seq, Ordering::AcqRel);
+        let presented = self.presented_seq.load(Ordering::Acquire);
+        if prev_seq > 0 && prev_seq > presented {
+            self.frames_dropped.fetch_add(1, Ordering::Relaxed);
+        }
 
         if let Some(waker) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             waker();
@@ -316,6 +369,9 @@ impl FrameSlot {
     /// Sets connection status and optional error string.
     pub fn set_status(&self, connected: bool, err: Option<String>) {
         self.connected.store(connected, Ordering::Relaxed);
+        if !connected {
+            self.fps_x10.store(0, Ordering::Relaxed);
+        }
         let mut guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(msg) = err {
             *guard = Some(msg);
@@ -324,17 +380,40 @@ impl FrameSlot {
         }
     }
 
-    /// Reads telemetry strictly from atomics and lightweight metadata (0 pixel bytes cloned).
+    /// Reads telemetry strictly from atomics and lightweight metadata (0 pixel bytes cloned),
+    /// decaying `fps_x10` to `0` when disconnected or idle for more than 2 seconds.
     #[must_use]
     pub fn telemetry(&self) -> SurfaceTelemetry {
+        let connected = self.connected.load(Ordering::Relaxed);
+        let fps_x10 = if !connected {
+            self.fps_x10.store(0, Ordering::Relaxed);
+            0
+        } else {
+            let idle = {
+                let times = self
+                    .recent_push_times
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                times
+                    .back()
+                    .is_none_or(|t| Instant::now().duration_since(*t) > Duration::from_secs(2))
+            };
+            if idle {
+                self.fps_x10.store(0, Ordering::Relaxed);
+                0
+            } else {
+                self.fps_x10.load(Ordering::Relaxed)
+            }
+        };
         SurfaceTelemetry {
-            connected: self.connected.load(Ordering::Relaxed),
+            connected,
             seq: self.produced_seq.load(Ordering::Acquire),
             frames_received: self.frames_received.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
-            fps_x10: self.fps_x10.load(Ordering::Relaxed),
+            fps_x10,
+            last_frame_ms: self.last_frame_ms.load(Ordering::Relaxed),
             backend_label: self
                 .backend_label
                 .lock()

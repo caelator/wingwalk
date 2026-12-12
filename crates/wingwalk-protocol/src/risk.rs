@@ -284,12 +284,16 @@ fn is_sensitive_build_or_config_path(path: &str) -> bool {
     let lc = normalize_path_lc(path);
     let segments: Vec<&str> = lc.split('/').filter(|s| !s.is_empty()).collect();
     let mut prev_scripts = false;
+    let mut in_scripts = false;
     for seg in &segments {
         if matches!(
             *seg,
             ".git" | ".cargo" | ".github" | ".husky" | ".vscode" | ".idea" | ".chaosagent"
         ) {
             return true;
+        }
+        if *seg == "scripts" {
+            in_scripts = true;
         }
         if prev_scripts && *seg == "release" {
             return true;
@@ -298,12 +302,17 @@ fn is_sensitive_build_or_config_path(path: &str) -> bool {
     }
 
     let file = segments.last().copied().unwrap_or("");
+    if in_scripts && file.ends_with(".sh") {
+        return true;
+    }
     if matches!(
         file,
         "wingwalk.toml"
             | "build.rs"
             | "cargo.toml"
             | "cargo.lock"
+            | "package.swift"
+            | "package.resolved"
             | "package.json"
             | "package-lock.json"
             | "pnpm-lock.yaml"
@@ -343,6 +352,116 @@ fn is_security_or_auth_path(path: &str) -> bool {
         || lc.contains("crypto")
         || lc.contains("auth")
         || lc.contains("security")
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_ident_token(hay: &str, needle: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(needle) {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_idx = pos + nlen;
+        let after_ok = after_idx == bytes.len() || !is_ident_byte(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+/// Detects all Rust `unsafe` introduction forms (`unsafe{`, `unsafe {`, `unsafe fn`, `unsafe impl`,
+/// `unsafe trait`, `unsafe extern`, `unsafe mod`, Rust 2024 `#[unsafe(...)]`, and `unsafe_code`
+/// lint opt-outs via `allow(...)`).
+fn line_introduces_unsafe(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = line[start..].find("unsafe") {
+        let pos = start + rel;
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_idx = pos + "unsafe".len();
+        let after_ok = after_idx == bytes.len() || !is_ident_byte(bytes[after_idx]);
+        if before_ok && after_ok {
+            let tail = line[after_idx..].trim_start();
+            if tail.starts_with('{')
+                || tail.starts_with('(')
+                || ["fn", "impl", "trait", "extern", "mod"].iter().any(|kw| {
+                    tail.strip_prefix(kw)
+                        .is_some_and(|rest| rest.is_empty() || !is_ident_byte(rest.as_bytes()[0]))
+                })
+            {
+                return true;
+            }
+        }
+        start = pos + 1;
+    }
+
+    // Detect `allow(... unsafe_code ...)` lint opt-outs without embedding a raw attribute literal.
+    if has_ident_token(line, "unsafe_code") {
+        let mut s = 0;
+        while let Some(rel) = line[s..].find("allow") {
+            let pos = s + rel;
+            let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+            let rest = line[pos + "allow".len()..].trim_start();
+            if before_ok && rest.starts_with('(') && has_ident_token(rest, "unsafe_code") {
+                return true;
+            }
+            s = pos + 1;
+        }
+    }
+    false
+}
+
+fn line_has_proc_macro_attr(line: &str) -> bool {
+    let mut s = 0;
+    while let Some(rel) = line[s..].find('#') {
+        let pos = s + rel + 1;
+        let rest = line[pos..].trim_start();
+        if let Some(after_bracket) = rest.strip_prefix('[')
+            && after_bracket.trim_start().starts_with("proc_macro")
+        {
+            return true;
+        }
+        s = pos;
+    }
+    false
+}
+
+fn line_has_test_attr(line: &str) -> bool {
+    let mut s = 0;
+    while let Some(rel) = line[s..].find('#') {
+        let pos = s + rel + 1;
+        let rest = line[pos..].trim_start();
+        let Some(after_bracket) = rest.strip_prefix('[') else {
+            s = pos;
+            continue;
+        };
+        let inner = after_bracket.trim_start();
+        if let Some(end) = inner.find(']') {
+            let body = inner[..end].trim();
+            if body == "test"
+                || body.ends_with("::test")
+                || body.contains("::test(")
+                || (body.starts_with("cfg")
+                    && body["cfg".len()..].trim_start().starts_with('(')
+                    && has_ident_token(body, "test"))
+            {
+                return true;
+            }
+        } else if inner.starts_with("cfg")
+            && inner["cfg".len()..].trim_start().starts_with('(')
+            && has_ident_token(inner, "test")
+        {
+            return true;
+        }
+        s = pos;
+    }
+    false
 }
 
 fn removes_safety_invariant(line: &str) -> bool {
@@ -405,6 +524,17 @@ pub fn classify_risk_tier(input: &RiskClassificationInput) -> (RiskTier, Vec<Ris
             });
         }
         _ => {}
+    }
+
+    if input.will_execute_commands {
+        escalate(&mut tier, RiskTier::T2HighImpact);
+        flags.push(RiskFlag {
+            kind: RiskFlagKind::ProcessExecution,
+            severity: Severity::Warn,
+            summary: "Operation executes configured verification, build, or lifecycle commands."
+                .into(),
+            path: None,
+        });
     }
 
     if !input.isolated_worktree && input.gate_kind != ApprovalGateKind::None {
@@ -505,17 +635,17 @@ pub fn classify_risk_tier(input: &RiskClassificationInput) -> (RiskTier, Vec<Ris
     let mut flagged_exec = false;
     let mut flagged_test_attr = false;
     for line in &input.added_diff_lines {
-        if !flagged_unsafe && (line.contains("unsafe {") || line.contains("unsafe fn ")) {
+        if !flagged_unsafe && line_introduces_unsafe(line) {
             flagged_unsafe = true;
             escalate(&mut tier, RiskTier::T3CriticalBlastRadius);
             flags.push(RiskFlag {
                 kind: RiskFlagKind::UnsafeCode,
                 severity: Severity::Critical,
-                summary: "Introduces `unsafe` Rust code.".into(),
+                summary: "Introduces `unsafe` Rust code or weakens `unsafe_code` lints.".into(),
                 path: None,
             });
         }
-        if !flagged_proc_macro && line.contains("#[proc_macro") {
+        if !flagged_proc_macro && line_has_proc_macro_attr(line) {
             flagged_proc_macro = true;
             escalate(&mut tier, RiskTier::T3CriticalBlastRadius);
             flags.push(RiskFlag {
@@ -542,7 +672,7 @@ pub fn classify_risk_tier(input: &RiskClassificationInput) -> (RiskTier, Vec<Ris
                 path: None,
             });
         }
-        if !flagged_test_attr && (line.contains("#[test]") || line.contains("#[cfg(test)]")) {
+        if !flagged_test_attr && line_has_test_attr(line) {
             flagged_test_attr = true;
             escalate(&mut tier, RiskTier::T2HighImpact);
             flags.push(RiskFlag {
@@ -568,7 +698,7 @@ pub fn classify_risk_tier(input: &RiskClassificationInput) -> (RiskTier, Vec<Ris
                 path: None,
             });
         }
-        if !flagged_test_removal && (line.contains("#[test]") || line.contains("#[cfg(test)]")) {
+        if !flagged_test_removal && line_has_test_attr(line) {
             flagged_test_removal = true;
             escalate(&mut tier, RiskTier::T2HighImpact);
             flags.push(RiskFlag {
@@ -794,5 +924,102 @@ mod tests {
         assert_eq!(json["workspacePath"], "/workspace");
         assert!(json["files"].is_array());
         assert!(json["riskFlags"].is_array());
+    }
+
+    #[test]
+    fn risk_classifier_catches_commands_all_unsafe_forms_swift_scripts_and_async_tests() {
+        // will_execute_commands escalates to at least T2
+        let (t_cmd, f_cmd) = classify_risk_tier(&RiskClassificationInput {
+            gate_kind: ApprovalGateKind::LivePromote,
+            files: vec![DiffFileSummary {
+                path: "src/math.rs".into(),
+                added_lines: 1,
+                ..Default::default()
+            }],
+            will_execute_commands: true,
+            ..Default::default()
+        });
+        assert_eq!(t_cmd, RiskTier::T2HighImpact);
+        assert!(
+            f_cmd
+                .iter()
+                .any(|f| f.kind == RiskFlagKind::ProcessExecution)
+        );
+
+        // All unsafe forms escalate to T3
+        let allow_attr = format!("{}allow(unsafe_code)]", "#[");
+        for snippet in [
+            "unsafe{ do_bad() }",
+            "unsafe impl Send for Foo {}",
+            "unsafe trait Bar {}",
+            "unsafe extern \"C\" { fn f(); }",
+            "#[unsafe(no_mangle)]",
+            allow_attr.as_str(),
+        ] {
+            let (tier, flags) = classify_risk_tier(&RiskClassificationInput {
+                gate_kind: ApprovalGateKind::LivePromote,
+                added_diff_lines: vec![snippet.into()],
+                ..Default::default()
+            });
+            assert_eq!(
+                tier,
+                RiskTier::T3CriticalBlastRadius,
+                "expected T3 for `{snippet}`"
+            );
+            assert!(flags.iter().any(|f| f.kind == RiskFlagKind::UnsafeCode));
+        }
+
+        // Package.swift and scripts/*.sh escalate to T3
+        for path in [
+            "swift/WingwalkHelper/Package.swift",
+            "scripts/verify-local.sh",
+            "scripts/install-macos-app.sh",
+        ] {
+            let (tier, flags) = classify_risk_tier(&RiskClassificationInput {
+                gate_kind: ApprovalGateKind::LivePromote,
+                files: vec![DiffFileSummary {
+                    path: path.into(),
+                    added_lines: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert_eq!(
+                tier,
+                RiskTier::T3CriticalBlastRadius,
+                "expected T3 for `{path}`"
+            );
+            assert!(
+                flags
+                    .iter()
+                    .any(|f| f.kind == RiskFlagKind::SensitiveBuildOrConfig)
+            );
+        }
+
+        // Async tests and compound cfg(all(test, ...)) escalate to T2
+        for attr in [
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[cfg(all(test, unix))]",
+        ] {
+            let (tier, flags) = classify_risk_tier(&RiskClassificationInput {
+                gate_kind: ApprovalGateKind::LivePromote,
+                added_diff_lines: vec![attr.into()],
+                ..Default::default()
+            });
+            assert_eq!(tier, RiskTier::T2HighImpact, "expected T2 for `{attr}`");
+            assert!(
+                flags
+                    .iter()
+                    .any(|f| f.kind == RiskFlagKind::TestModification)
+            );
+        }
+
+        // MurderboardObjection verdict defaults fail-closed to Kill
+        let obj: MurderboardObjection = serde_json::from_str(
+            r#"{"office":"Verifier","seatId":"s1","severity":"critical","summary":"fail"}"#,
+        )
+        .unwrap();
+        assert_eq!(obj.verdict, crate::council::MurderboardVerdict::Kill);
     }
 }

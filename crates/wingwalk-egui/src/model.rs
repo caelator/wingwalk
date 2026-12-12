@@ -93,12 +93,24 @@ pub struct CouncilViewState {
     pub seat_notes_expanded: bool,
 }
 
-/// User-entered friction-gate state for the active `ApprovalViewModel`.
+/// User-entered friction-gate state bound cryptographically to a single `ApprovalViewModel::patch_sha256`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApprovalGateInput {
+    pub bound_patch_sha256: String,
     pub t2_warning_ack: bool,
     pub t3_typed_phrase: String,
     pub murderboard_override_ack: bool,
+}
+
+impl ApprovalGateInput {
+    /// Creates a fresh [`ApprovalGateInput`] bound to `patch_sha256`.
+    #[must_use]
+    pub fn for_patch(patch_sha256: impl Into<String>) -> Self {
+        Self {
+            bound_patch_sha256: patch_sha256.into(),
+            ..Default::default()
+        }
+    }
 }
 
 /// Immutable Select-Area marquee interaction state.
@@ -184,10 +196,14 @@ pub const fn can_stage_council_fix(council: &CouncilViewState) -> bool {
 }
 
 /// Returns `true` iff the Approval card `Approve` / `Revert` CTA is permitted to unlock under
-/// `T0`–`T3` and Murderboard safety invariants.
+/// `T0`–`T3`, Murderboard, and `patch_sha256` binding safety invariants.
 #[must_use]
 pub fn can_approve_patch(vm: &ApprovalViewModel, gate: &ApprovalGateInput) -> bool {
     if vm.risk_tier == RiskTier::T0ReadOnly || vm.required_gate == ApprovalGateKind::None {
+        return false;
+    }
+    // Fail closed if the active patch changed out from under previously entered acks/phrases!
+    if vm.patch_sha256.is_empty() || gate.bound_patch_sha256 != vm.patch_sha256 {
         return false;
     }
     if vm.murderboard_blocked && !gate.murderboard_override_ack {
@@ -238,16 +254,32 @@ impl WingwalkUiState {
                     c.question_reply_draft.clone_from(s);
                 }
             }
-            WingwalkUiCommand::SetApprovalT2WarningAck(v) => self.approval_gate.t2_warning_ack = *v,
+            WingwalkUiCommand::SetApprovalT2WarningAck(v) => {
+                self.rebind_approval_gate_to_active();
+                self.approval_gate.t2_warning_ack = *v;
+            }
             WingwalkUiCommand::SetApprovalT3Phrase(s) => {
-                self.approval_gate.t3_typed_phrase.clone_from(s)
+                self.rebind_approval_gate_to_active();
+                self.approval_gate.t3_typed_phrase.clone_from(s);
             }
             WingwalkUiCommand::SetApprovalMurderboardOverrideAck(v) => {
+                self.rebind_approval_gate_to_active();
                 self.approval_gate.murderboard_override_ack = *v;
             }
             WingwalkUiCommand::SetTheme(theme) => self.theme = *theme,
             _ => return false,
         }
         true
+    }
+
+    fn rebind_approval_gate_to_active(&mut self) {
+        let active_sha = self
+            .approval
+            .as_ref()
+            .map(|vm| vm.patch_sha256.as_str())
+            .unwrap_or("");
+        if self.approval_gate.bound_patch_sha256 != active_sha {
+            self.approval_gate = ApprovalGateInput::for_patch(active_sha);
+        }
     }
 }

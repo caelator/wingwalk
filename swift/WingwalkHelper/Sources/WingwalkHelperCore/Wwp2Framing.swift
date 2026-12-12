@@ -168,7 +168,7 @@ public enum Wwp2Codec {
             if data.count < Wwp2Constants.headerSize {
                 throw Wwp2Error.truncatedHeader(actual: data.count)
             }
-            let expectedLen = Int(readU32LE(data, 16))
+            let expectedLen = Int(readU32LE(data, data.startIndex + 16))
             throw Wwp2Error.truncatedPayload(
                 expected: expectedLen,
                 actual: data.count - Wwp2Constants.headerSize
@@ -315,8 +315,13 @@ public enum Wwp2UnixSocket {
         guard creds.uid == expectedUid else {
             throw Wwp2Error.peerUidMismatch(expected: expectedUid, actual: creds.uid)
         }
-        if let expectedPid, let actualPid = creds.pid, actualPid != expectedPid {
-            throw Wwp2Error.peerPidMismatch(expected: expectedPid, actual: actualPid)
+        if let expectedPid {
+            guard let actualPid = creds.pid else {
+                throw Wwp2Error.socketError("LOCAL_PEERPID unavailable while expectedPid \(expectedPid) was required")
+            }
+            guard actualPid == expectedPid else {
+                throw Wwp2Error.peerPidMismatch(expected: expectedPid, actual: actualPid)
+            }
         }
         return creds
     }

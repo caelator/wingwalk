@@ -175,4 +175,34 @@ struct Fmp4ParserTests {
             // expected
         }
     }
+
+    @Test("Preserves dataOffsetOverride on second trun run")
+    func preservesDataOffsetOverrideAcrossMultipleTruns() throws {
+        var trun1 = Data()
+        appendU32BE(&trun1, 0x0000_0201) // data_offset + sample_size
+        appendU32BE(&trun1, 1)
+        appendU32BE(&trun1, 100)
+        appendU32BE(&trun1, 512)
+
+        var trun2 = Data()
+        appendU32BE(&trun2, 0x0000_0201)
+        appendU32BE(&trun2, 2)
+        appendU32BE(&trun2, 900)
+        appendU32BE(&trun2, 256)
+        appendU32BE(&trun2, 128)
+
+        let moof = makeMoof(trackID: 1, trunPayloads: [trun1, trun2])
+        let parsed = try Fmp4Parser.parseMoofForTrack(
+            moof,
+            moofStart: 0,
+            moofPayloadStart: 8,
+            moofEnd: moof.count,
+            track: makeTrack(trackID: 1)
+        )
+        #expect(parsed.dataOffset == 100)
+        #expect(parsed.samples.count == 3)
+        #expect(parsed.samples[0].dataOffsetOverride == 100)
+        #expect(parsed.samples[1].dataOffsetOverride == 900)
+        #expect(parsed.samples[2].dataOffsetOverride == nil)
+    }
 }

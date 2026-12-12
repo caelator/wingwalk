@@ -35,7 +35,14 @@ impl ReadbackRing {
             });
         }
         let padded_row = aligned_rgba_row_bytes(width_px);
-        let size = u64::from(padded_row) * u64::from(height_px);
+        let size = u64::from(padded_row).saturating_mul(u64::from(height_px));
+        let max_buf = ctx.device().limits().max_buffer_size;
+        if size == 0 || size > max_buf {
+            return Err(GpuError::InvalidDimensions {
+                width: width_px,
+                height: height_px,
+            });
+        }
         let mk = |label: &'static str| {
             ctx.device().create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -69,13 +76,19 @@ impl ReadbackRing {
         self.padded_row
     }
 
-    /// Encodes a `copy_texture_to_buffer` into the current write slot and returns the slot index.
+    /// Encodes a `copy_texture_to_buffer` into the current write slot and returns the slot index,
+    /// failing closed if that slot is still in flight.
     pub fn encode_copy(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         texture: &wgpu::Texture,
-    ) -> usize {
+    ) -> Result<usize> {
         let slot = self.write_idx;
+        if self.in_flight[slot] {
+            return Err(GpuError::BufferMap(format!(
+                "readback slot {slot} is still in flight; read it before overwriting"
+            )));
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -98,28 +111,38 @@ impl ReadbackRing {
             },
         );
         self.in_flight[slot] = true;
-        self.write_idx = (slot + 1) % 2;
-        slot
+        self.write_idx = (slot + 1) % self.buffers.len();
+        Ok(slot)
     }
 
     /// Maps and unpads a previously submitted slot into tightly-packed RGBA8 pixels.
     pub fn read_slot_rgba(&mut self, slot: usize) -> Result<Vec<u8>> {
-        let idx = slot % 2;
-        if !self.in_flight[idx] {
+        if slot >= self.buffers.len() {
             return Err(GpuError::BufferMap(format!(
-                "readback slot {idx} not in flight"
+                "invalid readback slot index {slot} (expected 0..{})",
+                self.buffers.len()
             )));
         }
-        let buf = &self.buffers[idx];
+        if !self.in_flight[slot] {
+            return Err(GpuError::BufferMap(format!(
+                "readback slot {slot} not in flight"
+            )));
+        }
+        let buf = &self.buffers[slot];
         let slice = buf.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
         self.ctx.device().poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|e| GpuError::BufferMap(format!("channel closed: {e}")))?
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let map_res = rx
+            .recv()
+            .map_err(|e| GpuError::BufferMap(format!("channel closed: {e}")))
+            .and_then(|inner| inner.map_err(|e| GpuError::BufferMap(e.to_string())));
+        if let Err(err) = map_res {
+            self.in_flight[slot] = false;
+            return Err(err);
+        }
 
         let unpadded = (self.width_px as usize) * 4;
         let padded = self.padded_row as usize;
@@ -131,7 +154,7 @@ impl ReadbackRing {
         }
         drop(mapped);
         buf.unmap();
-        self.in_flight[idx] = false;
+        self.in_flight[slot] = false;
         Ok(rgba)
     }
 }

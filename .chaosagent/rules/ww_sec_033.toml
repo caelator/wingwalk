@@ -1,0 +1,29 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-033"
+
+[[rules]]
+id = "WW-SEC-033"
+title = "Discover the native bridge without a fixed fallback port"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '^\s*49152\s*,?\s*$|\b(?:port|bridge_port)\s*:\s*49152\b|\.unwrap_or\(\s*49152\s*\)'
+require_file_matches = 'NmhBridgeTarget'
+skip_tests = true
+summary = "Sending native requests to a guessed port can disclose bearer credentials to an unrelated listener."
+remediation = "Verify the private per-launch descriptor and connection proof before forwarding RPCs."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-nmh/src/main.rs"
+code = "fn resolve_bridge_target() -> NmhBridgeTarget { LoopbackTcp(SocketAddr::from(([127,0,0,1],\n  49152,\n))) }"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-nmh/src/main.rs"
+code = "let t = NmhBridgeTarget { port: 49152 };"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-nmh/src/main.rs"
+code = "fn resolve_bridge_target() -> NmhBridgeTarget { NmhBridgeTarget::Discovery(path) }"

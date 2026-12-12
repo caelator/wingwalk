@@ -5,7 +5,7 @@ import WebKit
 import WingwalkHelperCore
 
 @MainActor
-final class WingwalkStudioWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate {
+final class WingwalkStudioWindowController: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     private let initialURL: URL
     private let windowTitle: String
     private let policy: StudioWindowPolicy
@@ -42,6 +42,7 @@ final class WingwalkStudioWindowController: NSObject, NSApplicationDelegate, NSW
         webView = WKWebView(frame: frame, configuration: cfg)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         window.contentView = webView
 
         installSignalHandlers()
@@ -80,6 +81,29 @@ final class WingwalkStudioWindowController: NSObject, NSApplicationDelegate, NSW
         }
     }
 
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        guard let url = navigationAction.request.url else {
+            return nil
+        }
+        switch policy.evaluate(url, isMainFrame: true) {
+        case .allow:
+            let path = url.path
+            if path == "/auth" || path.hasPrefix("/auth/") {
+                NSWorkspace.shared.open(url)
+            } else {
+                fputs("wingwalk-helper studio-window blocked popup outside /auth (\(url.absoluteString))\n", stderr)
+            }
+        case .block(let reason):
+            fputs("wingwalk-helper studio-window blocked popup (\(url.absoluteString)): \(reason)\n", stderr)
+        }
+        return nil
+    }
+
     private func installSignalHandlers() {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
@@ -107,8 +131,8 @@ func runStudioWindow(args: [String]) -> Int32 {
         return 2
     }
 
-    let policy = StudioWindowPolicy()
-    switch policy.evaluate(urlString: rawUrl, isMainFrame: true) {
+    let bootstrapPolicy = StudioWindowPolicy()
+    switch bootstrapPolicy.evaluate(urlString: rawUrl, isMainFrame: true) {
     case .allow:
         break
     case .block(let reason):
@@ -116,16 +140,30 @@ func runStudioWindow(args: [String]) -> Int32 {
         return 2
     }
 
-    guard let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-        fputs("wingwalk-helper studio-window: malformed --url\n", stderr)
+    guard let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)),
+          let primaryPort = url.port
+    else {
+        fputs("wingwalk-helper studio-window: malformed --url or missing port\n", stderr)
         return 2
     }
+
+    var allowedPorts: Set<Int> = [primaryPort]
+    for rawPort in argValues(args, "--auth-port") {
+        guard let p = Int(rawPort), (1...65_535).contains(p) else {
+            fputs("wingwalk-helper studio-window: invalid --auth-port '\(rawPort)'\n", stderr)
+            return 2
+        }
+        allowedPorts.insert(p)
+    }
+    let policy = StudioWindowPolicy(allowedPorts: allowedPorts)
 
     let title = argValue(args, "--title") ?? "Wingwalk Studio"
 
     let app = NSApplication.shared
     let delegate = WingwalkStudioWindowController(initialURL: url, title: title, policy: policy)
     app.delegate = delegate
-    app.run()
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
     return 0
 }

@@ -1,0 +1,6 @@
+body { margin: 0; font: 15px/1.4 system-ui, sans-serif; color: #f2f6fa; }
+button, a { color: #071325; background: #83beff; border: 0; font: inherit; font-weight: 700; cursor: pointer; }
+button { position: fixed; right: 4px; bottom: 4px; border-radius: 50%; width: 56px; height: 56px; }
+main { background: #121c2a; border-radius: 16px; padding: 18px; overflow-wrap: anywhere; }
+textarea { display: block; box-sizing: border-box; width: 100%; background: #0a121e; color: inherit; padding: 8px; margin-top: 6px; font: inherit; border-radius: 8px; resize: none; }
+a { padding: 8px 12px; display: inline-block; border-radius: 8px; text-decoration: none; }

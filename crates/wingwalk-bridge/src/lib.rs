@@ -12,10 +12,12 @@ pub mod service;
 
 pub use error::{BridgeError, Result};
 pub use http::{
-    AUTH_JSON_MAX_BODY_BYTES, AUTH_MEDIA_MAX_BODY_BYTES, HttpRequestHead, MAX_HEADER_COUNT,
-    MAX_HEADER_LINE_BYTES, MAX_REQUEST_LINE_BYTES, MAX_TOTAL_HEADER_BYTES, PRE_AUTH_MAX_BODY_BYTES,
-    read_bounded_body, read_bounded_line, read_request_head, validate_loopback_host_header,
-    validate_media_magic,
+    AUTH_JSON_MAX_BODY_BYTES, AUTH_MEDIA_MAX_BODY_BYTES, DEFAULT_WRITE_TIMEOUT, HttpRequestHead,
+    MAX_HEADER_COUNT, MAX_HEADER_LINE_BYTES, MAX_REQUEST_LINE_BYTES, MAX_TOTAL_HEADER_BYTES,
+    PRE_AUTH_MAX_BODY_BYTES, linger_close_stream, read_bounded_body,
+    read_bounded_body_with_timeout, read_bounded_line, read_request_head,
+    read_request_head_with_timeout, validate_loopback_host_header, validate_media_magic,
+    write_json_response, write_raw_response,
 };
 pub use server::{BridgeServer, BridgeServerConfig};
 pub use service::{
@@ -623,6 +625,11 @@ mod tests {
         assert_eq!(st_ch, 200);
         let cid = body_ch["challengeId"].as_str().unwrap().to_owned();
         let challenge_b64 = body_ch["challenge"].as_str().unwrap().to_owned();
+        let auth_url_str = body_ch["authUrl"].as_str().unwrap();
+        assert!(auth_url_str.starts_with(srv.ceremony_origin()));
+        assert!(!auth_url_str.contains("verifier="));
+        assert_eq!(body_ch["allowCredentials"][0]["type"], "public-key");
+        assert_eq!(body_ch["allowCredentials"][0]["id"], cred_id_b64);
 
         // 2. Verify WYSIWYS /api/auth/challenge-info returns files, riskFlags, commandsToRun, workspacePath!
         let (st_info, _, body_info) = raw_http(
@@ -639,8 +646,9 @@ mod tests {
         assert!(!body_info["riskFlags"].as_array().unwrap().is_empty());
         assert!(!body_info["commandsToRun"].as_array().unwrap().is_empty());
 
-        // 3. Complete WebAuthn assertion via /api/auth/verify.
-        let (ad, cd, sig) = sign_assertion("localhost", srv.base_url(), &challenge_b64, 2, &sk);
+        // 3. Complete WebAuthn assertion via /api/auth/verify against canonical `http://localhost:<port>` ceremony origin.
+        let (ad, cd, sig) =
+            sign_assertion("localhost", srv.ceremony_origin(), &challenge_b64, 2, &sk);
         let (st_ver, _, _) = raw_http(
             srv.addr(),
             "POST",
@@ -691,7 +699,36 @@ mod tests {
         .await;
         assert_eq!(st_res, 200);
         let session_tok = body_res["sessionToken"].as_str().unwrap().to_owned();
+        assert_eq!(body_res["site"], "demo-site");
         let auth_hdr = format!("Bearer {session_tok}");
+        let hint = wingwalk_core::crypto::sha256_hex(session_tok.as_bytes());
+        let nonce = "hello-bridge-12345678";
+        let (st_proof, _, proof) = raw_http(
+            srv.addr(),
+            "GET",
+            &format!("/api/handshake?nonce={nonce}&sessionHint={hint}&site=demo-site"),
+            &[("Origin", caller_origin)],
+            b"",
+        )
+        .await;
+        assert_eq!(st_proof, 200);
+        assert_eq!(proof["bridgeId"], body_res["bridgeId"]);
+        assert_eq!(
+            proof["proof"],
+            wingwalk_core::crypto::hmac_sha256_hex(
+                session_tok.as_bytes(),
+                format!("wingwalk-server-proof:{nonce}:{caller_origin}").as_bytes()
+            )
+        );
+        let (wrong_site, _, _) = raw_http(
+            srv.addr(),
+            "GET",
+            &format!("/api/handshake?nonce={nonce}&sessionHint={hint}&site=other"),
+            &[("Origin", caller_origin)],
+            b"",
+        )
+        .await;
+        assert_eq!(wrong_site, 401);
 
         // 5. Gate 2 /api/deploy without approval token -> 202 gateRequired!
         let (st_g2_init, _, body_g2_init) = raw_http(
@@ -704,7 +741,7 @@ mod tests {
                 ("Authorization", &auth_hdr),
                 ("Content-Type", "application/json"),
             ],
-            br#"{"canonicalId":"prob-42","artifactDigest":"sha256:abc123"}"#,
+            br#"{"canonicalId":"prob-42","artifactDigest":"sha256:abc123","resultChallenge":"75dfb0fe5dd443e70a42189a01b225e32e1aa470c0ab4430b7d0e7d32e692a56"}"#,
         )
         .await;
         assert_eq!(st_g2_init, 202);
@@ -721,7 +758,7 @@ mod tests {
         )
         .await;
         let g2_chal = g2_info["challenge"].as_str().unwrap().to_owned();
-        let (ad2, cd2, sig2) = sign_assertion("localhost", srv.base_url(), &g2_chal, 3, &sk);
+        let (ad2, cd2, sig2) = sign_assertion("localhost", srv.ceremony_origin(), &g2_chal, 3, &sk);
         let (st_g2_ver, _, _) = raw_http(
             srv.addr(),
             "POST",
@@ -748,7 +785,7 @@ mod tests {
                 ("Origin", caller_origin),
                 ("Content-Type", "application/json"),
             ],
-            serde_json::to_vec(&json!({ "cid": g2_cid }))
+            serde_json::to_vec(&json!({ "cid": g2_cid, "resultVerifier":"s256-long-forward-protected-proof-fixture-1234567890" }))
                 .unwrap()
                 .as_slice(),
         )
@@ -950,6 +987,30 @@ mod tests {
         assert_eq!(st0, 202);
         assert_eq!(b0["status"], "chunk_received");
 
+        // Even a colliding upload ID cannot join chunks across two sites.
+        let (other_status, _, _) = raw_http(
+            srv.addr(),
+            "POST",
+            "/api/media/upload/chunk",
+            &[
+                ("Authorization", &auth_hdr),
+                ("X-Wingwalk-Site", "other"),
+                ("Content-Type", "application/json"),
+            ],
+            serde_json::to_vec(&json!({
+                "uploadId": "up-1",
+                "chunkIndex": 1,
+                "totalChunks": 2,
+                "mimeType": "image/jpeg",
+                "filename": "frame.jpg",
+                "chunkBase64": encode_b64url(p1),
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .await;
+        assert_eq!(other_status, 202);
+
         let (st1, _, b1) = raw_http(
             srv.addr(),
             "POST",
@@ -983,12 +1044,12 @@ mod tests {
                 ("Origin", caller_origin),
                 ("Content-Type", "application/json"),
             ],
-            br#"{"intent":"session:unlock","site":"demo-site"}"#,
+            br#"{"intent":"session:unlock","site":"demo-site","resultChallenge":"75dfb0fe5dd443e70a42189a01b225e32e1aa470c0ab4430b7d0e7d32e692a56"}"#,
         )
         .await;
         let cid = ch["challengeId"].as_str().unwrap();
         let chal = ch["challenge"].as_str().unwrap();
-        let (ad, cd, sig) = sign_assertion("localhost", srv.base_url(), chal, 2, &sk);
+        let (ad, cd, sig) = sign_assertion("localhost", srv.ceremony_origin(), chal, 2, &sk);
         let (stv, _, _) = raw_http(
             srv.addr(),
             "POST",
@@ -1014,7 +1075,7 @@ mod tests {
                 ("Origin", caller_origin),
                 ("Content-Type", "application/json"),
             ],
-            serde_json::to_vec(&json!({ "cid": cid }))
+            serde_json::to_vec(&json!({ "cid": cid, "resultVerifier":"s256-long-forward-protected-proof-fixture-1234567890" }))
                 .unwrap()
                 .as_slice(),
         )
@@ -1048,6 +1109,121 @@ mod tests {
             .expect("SSE stream must close <= 1s on session idle expiry")
             .unwrap();
         assert!(String::from_utf8_lossy(&tail).contains("session_expired"));
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn expired_unverified_challenge_returns_410_gone_and_preauth_does_not_starve_api() {
+        let dir = temp_dir("410-preauth");
+        let (mgr, clock, _, _) = setup_enrolled_manager(&dir, WebAuthnMode::GatesOnly);
+        let token = "tok-preauth-iso-1234";
+        let caller_origin = "http://localhost:3000";
+        let srv = BridgeServer::start(
+            BridgeServerConfig {
+                bridge_token: SecretBytes::new(token.as_bytes().to_vec()),
+                allow_origins: vec![caller_origin.into()],
+                max_preauth_concurrency: 1,
+                max_api_concurrency: 4,
+                ..Default::default()
+            },
+            Arc::new(MockService),
+            mgr,
+        )
+        .await
+        .unwrap();
+
+        let (st_ch, _, ch) = raw_http(
+            srv.addr(),
+            "POST",
+            "/api/auth/challenge",
+            &[
+                ("Origin", caller_origin),
+                ("Content-Type", "application/json"),
+            ],
+            br#"{"intent":"session:unlock","site":"demo-site","resultChallenge":"75dfb0fe5dd443e70a42189a01b225e32e1aa470c0ab4430b7d0e7d32e692a56"}"#,
+        )
+        .await;
+        assert_eq!(st_ch, 200);
+        let cid = ch["challengeId"].as_str().unwrap().to_owned();
+
+        // Hold the sole pre-auth permit with a long-poll on /api/auth/result.
+        let addr = srv.addr();
+        let cid_c = cid.clone();
+        let lp_task = tokio::spawn(async move {
+            raw_http(
+                addr,
+                "POST",
+                "/api/auth/result",
+                &[
+                    ("Origin", caller_origin),
+                    ("Content-Type", "application/json"),
+                ],
+                serde_json::to_vec(&json!({ "cid": cid_c, "waitMs": 300 }))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Authenticated /api/health MUST still return 200 while pre-auth pool is saturated!
+        let (st_health, _, _) = raw_http(
+            srv.addr(),
+            "GET",
+            "/api/health?site=demo-site",
+            &[
+                ("Origin", caller_origin),
+                ("Authorization", &format!("Bearer {token}")),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(st_health, 200);
+        let (st_lp, _, body_lp) = lp_task.await.unwrap();
+        assert_eq!(st_lp, 202);
+        assert_eq!(body_lp["status"], "pending");
+
+        // Advance MockClock past challenge TTL (10 minutes) -> /api/auth/result returns 410 Gone
+        // and /api/auth/challenge-info returns 404 Not Found!
+        clock.advance_ms(600_000);
+        let (st_gone, _, body_gone) = raw_http(
+            srv.addr(),
+            "POST",
+            "/api/auth/result",
+            &[
+                ("Origin", caller_origin),
+                ("Content-Type", "application/json"),
+            ],
+            serde_json::to_vec(&json!({ "cid": cid, "waitMs": 5_000 }))
+                .unwrap()
+                .as_slice(),
+        )
+        .await;
+        assert_eq!(st_gone, 410);
+        assert_eq!(body_gone["status"], "expired");
+
+        let (st_info, _, _) = raw_http(
+            srv.addr(),
+            "GET",
+            &format!("/api/auth/challenge-info?cid={cid}"),
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st_info, 404);
+
+        // When keys are already enrolled, unauthenticated /api/auth/enroll/challenge MUST fail 401.
+        let (st_enr, _, _) = raw_http(
+            srv.addr(),
+            "POST",
+            "/api/auth/enroll/challenge",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        )
+        .await;
+        assert_eq!(st_enr, 401);
 
         srv.shutdown();
         let _ = fs::remove_dir_all(&dir);

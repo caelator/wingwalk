@@ -66,6 +66,30 @@
   --ww-sensor-worktree-badge-dot: #10B981;
   --ww-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", system-ui, sans-serif;
   --ww-font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --ww-text-display-size: 20px;
+  --ww-text-display-lh: 26px;
+  --ww-text-display-weight: 600;
+  --ww-text-heading-size: 17px;
+  --ww-text-heading-lh: 23px;
+  --ww-text-heading-weight: 600;
+  --ww-text-title-size: 15px;
+  --ww-text-title-lh: 21px;
+  --ww-text-title-weight: 600;
+  --ww-text-body-size: 13px;
+  --ww-text-body-lh: 19px;
+  --ww-text-body-weight: 400;
+  --ww-text-label-size: 12px;
+  --ww-text-label-lh: 16px;
+  --ww-text-label-weight: 500;
+  --ww-text-caption-size: 11px;
+  --ww-text-caption-lh: 15px;
+  --ww-text-caption-weight: 500;
+  --ww-text-code-size: 12px;
+  --ww-text-code-lh: 17px;
+  --ww-text-code-weight: 400;
+  --ww-text-micro-size: 10px;
+  --ww-text-micro-lh: 14px;
+  --ww-text-micro-weight: 600;
   --ww-space-0: 0px;
   --ww-space-1: 4px;
   --ww-space-2: 8px;
@@ -91,6 +115,8 @@
   --ww-scrim-alpha-light: 0.36;
   --ww-min-hit: 28px;
   --ww-standard-hit: 32px;
+  --ww-touch-hit: 44px;
+  --ww-target-touch: 44px;
   --ww-primary-cta-height: 38px;
   --ww-safety-bar-height: 36px;
   --ww-focus-ring-width: 2px;
@@ -104,6 +130,7 @@
 }
 
 [data-ww-theme="light"] {
+  color-scheme: light;
   --ww-bg-canvas: #F6F8FB;
   --ww-bg-panel: #FFFFFF;
   --ww-bg-elevated: #EEF2F7;
@@ -170,7 +197,8 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root:not([data-ww-theme]), :host {
+  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {
+    color-scheme: light;
     --ww-bg-canvas: #F6F8FB;
     --ww-bg-panel: #FFFFFF;
     --ww-bg-elevated: #EEF2F7;
@@ -238,6 +266,7 @@
 }
 
 [data-ww-theme="high-contrast"] {
+  color-scheme: dark;
   --ww-bg-canvas: #000000;
   --ww-bg-panel: #09090D;
   --ww-bg-elevated: #14141C;
@@ -307,7 +336,8 @@
 }
 
 @media (prefers-contrast: more) {
-  :root, :host {
+  :root:not([data-ww-theme]), :host(:not([data-ww-theme])) {
+    color-scheme: dark;
     --ww-bg-canvas: #000000;
     --ww-bg-panel: #09090D;
     --ww-bg-elevated: #14141C;

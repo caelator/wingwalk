@@ -27,7 +27,7 @@ unsafe_code = "forbid"
 
 [package]
 name = "wingwalk"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -45,37 +45,55 @@ workspace = true
 [features]
 default = ["egui"]
 egui = ["dep:wingwalk-egui", "dep:egui"]
+runtime = [
+    "dep:wingwalk-auth",
+    "dep:wingwalk-core",
+    "dep:wingwalk-council",
+    "dep:wingwalk-media",
+    "dep:wingwalk-platform",
+    "dep:wingwalk-repair",
+    "dep:wingwalk-sandbox",
+    "dep:wingwalk-watch",
+]
 gpu = ["dep:wingwalk-gpu"]
 transports = ["dep:wingwalk-transports"]
-bridge = ["dep:wingwalk-bridge", "dep:wingwalk-nmh"]
+bridge = ["runtime", "dep:wingwalk-bridge", "dep:wingwalk-nmh"]
 studio = ["bridge", "gpu", "transports", "dep:wingwalk-studio"]
 release-embed = ["egui", "wingwalk-egui/release-embed"]
-all = ["egui", "studio"]
+all = ["egui", "runtime", "studio"]
 
 [dependencies]
 egui = { version = "0.31", optional = true }
-wingwalk-auth = { path = "crates/wingwalk-auth" }
-wingwalk-bridge = { path = "crates/wingwalk-bridge", optional = true }
-wingwalk-core = { path = "crates/wingwalk-core" }
-wingwalk-council = { path = "crates/wingwalk-council" }
-wingwalk-egui = { path = "crates/wingwalk-egui", optional = true }
-wingwalk-gpu = { path = "crates/wingwalk-gpu", optional = true }
-wingwalk-media = { path = "crates/wingwalk-media" }
-wingwalk-nmh = { path = "crates/wingwalk-nmh", optional = true }
-wingwalk-platform = { path = "crates/wingwalk-platform" }
-wingwalk-protocol = { path = "crates/wingwalk-protocol" }
-wingwalk-repair = { path = "crates/wingwalk-repair" }
-wingwalk-sandbox = { path = "crates/wingwalk-sandbox" }
-wingwalk-studio = { path = "crates/wingwalk-studio", optional = true }
-wingwalk-tokens = { path = "crates/wingwalk-tokens" }
-wingwalk-transports = { path = "crates/wingwalk-transports", optional = true }
-wingwalk-watch = { path = "crates/wingwalk-watch" }
+wingwalk-auth = { version = "0.2.1", path = "crates/wingwalk-auth", optional = true }
+wingwalk-bridge = { version = "0.2.1", path = "crates/wingwalk-bridge", optional = true }
+wingwalk-core = { version = "0.2.1", path = "crates/wingwalk-core", optional = true }
+wingwalk-council = { version = "0.2.1", path = "crates/wingwalk-council", optional = true }
+wingwalk-egui = { version = "0.2.1", path = "crates/wingwalk-egui", optional = true }
+wingwalk-gpu = { version = "0.2.1", path = "crates/wingwalk-gpu", optional = true }
+wingwalk-media = { version = "0.2.1", path = "crates/wingwalk-media", optional = true }
+wingwalk-nmh = { version = "0.2.1", path = "crates/wingwalk-nmh", optional = true }
+wingwalk-platform = { version = "0.2.1", path = "crates/wingwalk-platform", optional = true }
+wingwalk-protocol = { version = "0.2.1", path = "crates/wingwalk-protocol" }
+wingwalk-repair = { version = "0.2.1", path = "crates/wingwalk-repair", optional = true }
+wingwalk-sandbox = { version = "0.2.1", path = "crates/wingwalk-sandbox", optional = true }
+wingwalk-studio = { version = "0.2.1", path = "crates/wingwalk-studio", optional = true }
+wingwalk-tokens = { version = "0.2.1", path = "crates/wingwalk-tokens" }
+wingwalk-transports = { version = "0.2.1", path = "crates/wingwalk-transports", optional = true }
+wingwalk-watch = { version = "0.2.1", path = "crates/wingwalk-watch", optional = true }
 
 [dev-dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "x11"] }
 serde_json = "1.0"
 tokio = { version = "1.44", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 
 [[example]]
 name = "flightdeck"
-required-features = ["egui"]
+required-features = ["egui", "runtime"]
+
+[[test]]
+name = "v2_end_to_end"
+required-features = ["runtime"]
+
+[[test]]
+name = "v2_security_invariants"
+required-features = ["runtime"]

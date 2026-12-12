@@ -1,0 +1,24 @@
+# ChaosAgent declarative security regression rule
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-041"
+
+[[rules]]
+id = "WW-SEC-041"
+title = "Derive live microphone state from the recorder"
+severity = "HIGH"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '\.mic_live\s*=\s*(?:enable_mic|requested_mic|mic_enabled)\b'
+skip_tests = true
+summary = "A request to use a microphone does not establish whether samples are being collected."
+remediation = "Report recording only after the recorder confirms an active stream and clear it on teardown."
+created_utc = "2026-12-11T18:50:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "self.watch_sensors.mic_live = enable_mic;"
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-studio/src/actor.rs"
+code = "self.watch_sensors.mic_live = recorder.is_recording();"

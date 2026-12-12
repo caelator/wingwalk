@@ -1,16 +1,24 @@
 [package]
 name = "wingwalk-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Default-deny OS sandboxing (macOS Seatbelt, Linux bwrap), per-job egress credential proxy, process-group watchdog, and nonce-fenced telemetry for Wingwalk."
 repository = "https://github.com/caelator/wingwalk"
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
-wingwalk-core = { path = "../wingwalk-core" }
-wingwalk-protocol = { path = "../wingwalk-protocol" }
+wingwalk-core = { version = "0.2.1", path = "../wingwalk-core" }
+wingwalk-protocol = { version = "0.2.1", path = "../wingwalk-protocol" }
+zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs", "process"] }

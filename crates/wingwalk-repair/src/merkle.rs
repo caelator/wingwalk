@@ -79,7 +79,10 @@ impl SnapshotDiff {
 /// Computes a deterministic streaming 256-bit SHA-256 chunk-tree digest for a regular file
 /// using a fixed 64 KiB buffer (constant memory regardless of file size).
 pub fn hash_file_streaming(path: &Path) -> Result<(u64, String)> {
-    let mut file = File::open(path)?;
+    hash_reader(File::open(path)?)
+}
+
+pub(crate) fn hash_reader(mut file: impl Read) -> Result<(u64, String)> {
     let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
     let mut total_len = 0_u64;
@@ -134,23 +137,18 @@ fn collect_workspace_entries(
     dir: &Path,
     out: &mut BTreeMap<PathBuf, FileDigestEntry>,
 ) -> Result<()> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
+    for entry_res in fs::read_dir(dir)? {
+        let entry = entry_res?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        let ft = entry.file_type()?;
         if ft.is_symlink() {
-            if let Ok(rel) = path.strip_prefix(root)
-                && let Ok((len, sha256_hex)) = hash_symlink_target(&path)
-            {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let (len, sha256_hex) = hash_symlink_target(&path)?;
                 out.insert(
                     rel.to_path_buf(),
                     FileDigestEntry {
@@ -166,8 +164,9 @@ fn collect_workspace_entries(
             collect_workspace_entries(root, &path, out)?;
         } else if ft.is_file()
             && let Ok(rel) = path.strip_prefix(root)
-            && let Ok((len, sha256_hex)) = hash_file_streaming(&path)
         {
+            // Fail closed on unreadable workspace files (e.g. `chmod 000`) instead of silently skipping.
+            let (len, sha256_hex) = hash_file_streaming(&path)?;
             out.insert(
                 rel.to_path_buf(),
                 FileDigestEntry {
@@ -215,7 +214,13 @@ fn record_git_dir_control(
     git_dir: &Path,
     out: &mut BTreeMap<PathBuf, FileDigestEntry>,
 ) {
-    for rel_file in ["config", "HEAD", "commondir"] {
+    for rel_file in [
+        "config",
+        "config.worktree",
+        "HEAD",
+        "commondir",
+        "info/attributes",
+    ] {
         record_git_control_file(
             &format!("{prefix}/{rel_file}"),
             &git_dir.join(rel_file),

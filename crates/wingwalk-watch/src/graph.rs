@@ -11,6 +11,12 @@ use wingwalk_protocol::{SurfaceKind, WatchEvent, WatchEventKind};
 /// Default upper bound on retained nodes per [`WatchCausalGraph`].
 pub const DEFAULT_MAX_EVENTS: usize = 10_000;
 
+/// Minimum continuous pointer dwell duration (ms) recorded into `dwell_spans`.
+pub const MIN_RECORDED_DWELL_MS: u64 = 200;
+
+/// Hard upper bound on retained [`DwellSpan`] entries per [`WatchCausalGraph`].
+pub const MAX_DWELL_SPANS: usize = 2_048;
+
 /// Default pointer stasis radius (in logical pixels) for continuous dwell tracking.
 pub const DEFAULT_DWELL_RADIUS_PX: f32 = 12.0;
 
@@ -499,8 +505,8 @@ impl WatchCausalGraph {
         self.last_t_ms = self.last_t_ms.max(end_t_ms);
         if let Some(active) = self.active_dwell.take() {
             let final_end = self.last_t_ms.max(active.last_t_ms);
-            if final_end > active.start_ms {
-                self.dwell_spans.push(DwellSpan {
+            if final_end.saturating_sub(active.start_ms) >= MIN_RECORDED_DWELL_MS {
+                self.push_dwell_span(DwellSpan {
                     anchor_seq: active.anchor_seq,
                     start_ms: active.start_ms,
                     end_ms: final_end,
@@ -647,12 +653,13 @@ impl WatchCausalGraph {
         if !anomalies.is_empty() {
             header.push_str("\nAnomalies:\n");
             for a in anomalies.iter().take(12) {
+                let clean_summary = truncate_chars(&redact_sensitive_telemetry(&a.summary), 200);
                 header.push_str(&format!(
                     "- [+{:.2}s][{}] {}: {}\n",
                     a.t_ms as f64 / 1000.0,
                     a.severity.as_str(),
                     a.kind.label(),
-                    a.summary
+                    clean_summary
                 ));
             }
         }
@@ -735,8 +742,8 @@ impl WatchCausalGraph {
             }
             // Pointer actually left the dwell zone — emit true continuous dwell duration.
             let span_end = t_ms.max(active.last_t_ms);
-            if span_end > active.start_ms {
-                self.dwell_spans.push(DwellSpan {
+            if span_end.saturating_sub(active.start_ms) >= MIN_RECORDED_DWELL_MS {
+                self.push_dwell_span(DwellSpan {
                     anchor_seq: active.anchor_seq,
                     start_ms: active.start_ms,
                     end_ms: span_end,
@@ -770,8 +777,8 @@ impl WatchCausalGraph {
             let radius = self.dwell_radius_px * self.scale_factor.max(1.0) * 2.0;
             let dist = ((x - active.x).powi(2) + (y - active.y).powi(2)).sqrt();
             let followed_by = (dist <= radius).then_some(click_seq);
-            if span_end > active.start_ms {
-                self.dwell_spans.push(DwellSpan {
+            if span_end.saturating_sub(active.start_ms) >= MIN_RECORDED_DWELL_MS {
+                self.push_dwell_span(DwellSpan {
                     anchor_seq: active.anchor_seq,
                     start_ms: active.start_ms,
                     end_ms: span_end,
@@ -784,19 +791,39 @@ impl WatchCausalGraph {
         }
     }
 
+    fn push_dwell_span(&mut self, span: DwellSpan) {
+        if self.dwell_spans.len() >= MAX_DWELL_SPANS {
+            let drop_count = (MAX_DWELL_SPANS / 4).max(1);
+            self.dwell_spans.drain(..drop_count);
+        }
+        self.dwell_spans.push(span);
+    }
+
     fn enforce_capacity(&mut self) {
         if self.nodes.len() < self.max_events {
             return;
         }
-        if let Some(pos) = self
-            .nodes
-            .iter()
-            .position(|n| matches!(n.kind, WatchEventKind::PointerMove { .. }))
-        {
-            self.nodes.remove(pos);
-            self.evicted_pointer_moves += 1;
-        } else if !self.nodes.is_empty() {
-            self.nodes.remove(0);
+        // Amortized O(1) batch eviction: drop up to max_events/8 oldest PointerMove nodes
+        // in one single-pass retain, falling back to oldest FIFO batch if no PointerMoves remain.
+        let batch = (self.max_events / 8).max(1);
+        let mut to_drop = batch;
+        let mut dropped_moves = 0usize;
+        self.nodes.retain(|n| {
+            if to_drop > 0 && matches!(n.kind, WatchEventKind::PointerMove { .. }) {
+                to_drop -= 1;
+                dropped_moves += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if dropped_moves > 0 {
+            self.evicted_pointer_moves = self.evicted_pointer_moves.saturating_add(dropped_moves);
+            return;
+        }
+        let fifo_drop = batch.min(self.nodes.len());
+        if fifo_drop > 0 {
+            self.nodes.drain(..fifo_drop);
         }
     }
 
@@ -1055,7 +1082,8 @@ fn format_causal_line(node: &CausalNode) -> String {
             status,
             duration_ms,
         } => format!(
-            "{ts} NET {method} {url} -> {} ({}ms)",
+            "{ts} NET {method} {} -> {} ({}ms)",
+            truncate_chars(&redact_sensitive_telemetry(url), 160),
             status.map_or_else(|| "pending".to_owned(), |s| s.to_string()),
             duration_ms.unwrap_or(node.duration_ms())
         ),
@@ -1064,11 +1092,15 @@ fn format_causal_line(node: &CausalNode) -> String {
             url,
             message,
         } => format!(
-            "{ts} NET_ERR {method} {url}: {}",
-            truncate_chars(message, 100)
+            "{ts} NET_ERR {method} {}: {}",
+            truncate_chars(&redact_sensitive_telemetry(url), 160),
+            truncate_chars(&redact_sensitive_telemetry(message), 100)
         ),
         WatchEventKind::ConsoleLog { level, message } => {
-            format!("{ts} CONSOLE [{level}] {}", truncate_chars(message, 120))
+            format!(
+                "{ts} CONSOLE [{level}] {}",
+                truncate_chars(&redact_sensitive_telemetry(message), 120)
+            )
         }
         WatchEventKind::AppLog {
             level,
@@ -1076,14 +1108,23 @@ fn format_causal_line(node: &CausalNode) -> String {
             message,
         } => format!(
             "{ts} LOG [{level}] {source}: {}",
-            truncate_chars(message, 120)
+            truncate_chars(&redact_sensitive_telemetry(message), 120)
         ),
         WatchEventKind::DomMutation {
             summary,
             node_count,
-        } => format!("{ts} DOM (n={node_count}) {}", truncate_chars(summary, 100)),
-        WatchEventKind::StateDiff { path, .. } => format!("{ts} STATE {path}"),
-        WatchEventKind::RouteChange { from, to } => format!("{ts} ROUTE {from} -> {to}"),
+        } => format!(
+            "{ts} DOM (n={node_count}) {}",
+            truncate_chars(&redact_sensitive_telemetry(summary), 100)
+        ),
+        WatchEventKind::StateDiff { path, .. } => {
+            format!("{ts} STATE {}", truncate_chars(path, 120))
+        }
+        WatchEventKind::RouteChange { from, to } => format!(
+            "{ts} ROUTE {} -> {}",
+            truncate_chars(&redact_sensitive_telemetry(from), 120),
+            truncate_chars(&redact_sensitive_telemetry(to), 120)
+        ),
         WatchEventKind::FrameTiming { dt_ms } => format!(
             "{ts} FRAME {dt_ms:.1}ms{}",
             if node.meta.is_idle_frame {
@@ -1098,7 +1139,8 @@ fn format_causal_line(node: &CausalNode) -> String {
         WatchEventKind::Keyframe {
             label, png_path, ..
         } => format!(
-            "{ts} KEYFRAME {label} ({})",
+            "{ts} KEYFRAME {} ({})",
+            truncate_chars(label, 80),
             png_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1113,7 +1155,10 @@ fn format_causal_line(node: &CausalNode) -> String {
             ..
         } => format!(
             "{ts} BOX {width_pt:.0}x{height_pt:.0}@({x_pt:.0},{y_pt:.0}) {}",
-            note.as_deref().unwrap_or("")
+            truncate_chars(
+                &redact_sensitive_telemetry(note.as_deref().unwrap_or("")),
+                120
+            )
         ),
         WatchEventKind::VoiceTranscript {
             start_ms,
@@ -1124,7 +1169,7 @@ fn format_causal_line(node: &CausalNode) -> String {
             "{ts} VOICE [{:.1}s..{:.1}s] \"{}\"",
             *start_ms as f64 / 1000.0,
             *end_ms as f64 / 1000.0,
-            truncate_chars(text, 140)
+            truncate_chars(&redact_sensitive_telemetry(text), 140)
         ),
         WatchEventKind::Scroll { dx, dy } => format!("{ts} SCROLL ({dx:.1},{dy:.1})"),
         WatchEventKind::PointerMove { x, y } => format!("{ts} MOVE ({x:.0},{y:.0})"),
@@ -1143,6 +1188,190 @@ pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
             out.push(ch);
             count += 1;
         }
+    }
+    out
+}
+
+/// Redacts URL query-parameter secrets, `Bearer` credentials, and well-known API/secret token
+/// prefixes from telemetry text before embedding into LLM prompt digests.
+#[must_use]
+pub fn redact_sensitive_telemetry(input: &str) -> String {
+    let step1 = redact_query_secrets(input);
+    let step2 = redact_bearer_tokens(&step1);
+    redact_known_secret_prefixes(&step2)
+}
+
+fn redact_query_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'?' {
+            // Scan query string up to whitespace, quote, fragment, or closing delimiter.
+            let q_start = i + 1;
+            let mut q_end = q_start;
+            while q_end < bytes.len()
+                && !matches!(
+                    bytes[q_end],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']' | b'>' | b'#'
+                )
+            {
+                q_end += 1;
+            }
+            if q_end > q_start {
+                out.push('?');
+                let query = &input[q_start..q_end];
+                for (idx, pair) in query.split('&').enumerate() {
+                    if idx > 0 {
+                        out.push('&');
+                    }
+                    if let Some((k, _v)) = pair.split_once('=') {
+                        if is_sensitive_query_key(k) {
+                            out.push_str(k);
+                            out.push_str("=[REDACTED]");
+                        } else {
+                            out.push_str(pair);
+                        }
+                    } else {
+                        out.push_str(pair);
+                    }
+                }
+                i = q_end;
+                continue;
+            }
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let lc = key.trim().to_ascii_lowercase();
+    matches!(
+        lc.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth"
+            | "authorization"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "sig"
+            | "signature"
+            | "jwt"
+            | "session"
+            | "session_id"
+            | "cookie"
+            | "code"
+            | "credential"
+            | "bearer"
+    ) || lc.ends_with("_token")
+        || lc.ends_with("_secret")
+        || lc.ends_with("_key")
+        || lc.contains("password")
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 7 <= lower_bytes.len()
+            && &lower_bytes[i..i + 7] == b"bearer "
+            && (i == 0 || !lower_bytes[i - 1].is_ascii_alphanumeric())
+        {
+            out.push_str(&input[i..i + 7]);
+            let mut j = i + 7;
+            while j < bytes.len() && bytes[j] == b' ' {
+                out.push(' ');
+                j += 1;
+            }
+            let tok_start = j;
+            while j < bytes.len()
+                && !matches!(
+                    bytes[j],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
+            {
+                j += 1;
+            }
+            if j > tok_start {
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
+            i = tok_start;
+            continue;
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_known_secret_prefixes(input: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "AKIA",
+        "sk-",
+    ];
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let left_boundary =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let mut matched = None;
+        if left_boundary {
+            for &pfx in PREFIXES {
+                if input[i..].starts_with(pfx) {
+                    let rest_start = i + pfx.len();
+                    let mut j = rest_start;
+                    while j < bytes.len()
+                        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+                    {
+                        j += 1;
+                    }
+                    if j - rest_start >= 12 {
+                        matched = Some((pfx, j));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((_pfx, end)) = matched {
+            out.push_str("[REDACTED_SECRET]");
+            i = end;
+            continue;
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

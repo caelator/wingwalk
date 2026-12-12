@@ -93,6 +93,21 @@ export function extractFetchUrl(input: unknown): string {
   return String(input ?? '');
 }
 
+export function matchesIgnoredOrigin(
+  rawUrl: string,
+  ignoreOriginPrefix: string | undefined,
+  baseHref = 'http://localhost'
+): boolean {
+  if (!ignoreOriginPrefix) return false;
+  try {
+    const targetOrigin = new URL(rawUrl, baseHref).origin;
+    const ignoredOrigin = new URL(ignoreOriginPrefix).origin;
+    return targetOrigin === ignoredOrigin;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Tier 2 opt-in, non-destructive `MAIN`-world telemetry tap.
  *
@@ -107,7 +122,7 @@ export class MainWorldTap {
   private active = false;
   private installed = false;
   private lastRoute = '';
-  private readonly teardownChecks: (() => void)[] = [];
+  private readonly teardownChecks: (() => boolean)[] = [];
 
   constructor(opts: MainWorldTapOptions) {
     this.opts = opts;
@@ -153,11 +168,12 @@ export class MainWorldTap {
       ) {
         if (!tap.active) return await prevFetch.call(this, input, init);
         const rawUrl = extractFetchUrl(input);
-        if (tap.opts.ignoreOriginPrefix && rawUrl.startsWith(tap.opts.ignoreOriginPrefix)) {
+        const baseHref = tap.g.location?.href ?? 'http://localhost';
+        if (matchesIgnoredOrigin(rawUrl, tap.opts.ignoreOriginPrefix, baseHref)) {
           return await prevFetch.call(this, input, init);
         }
         const method = extractFetchMethod(input, init);
-        const safeUrl = scrubSensitiveUrl(rawUrl, tap.g.location?.href ?? 'http://localhost');
+        const safeUrl = scrubSensitiveUrl(rawUrl, baseHref);
         const t0 = tap.perfNow();
         try {
           const res = await prevFetch.call(this, input, init);
@@ -194,7 +210,9 @@ export class MainWorldTap {
       this.teardownChecks.push(() => {
         if (this.g.fetch === wrappedFetch) {
           this.g.fetch = prevFetch;
+          return true;
         }
+        return false;
       });
     }
 
@@ -229,15 +247,16 @@ export class MainWorldTap {
         ...args: unknown[]
       ) {
         const meta = xhrMeta.get(this);
+        const baseHref = tap.g.location?.href ?? 'http://localhost';
         if (
           tap.active &&
           meta &&
           meta.url &&
-          (!tap.opts.ignoreOriginPrefix || !meta.url.startsWith(tap.opts.ignoreOriginPrefix)) &&
+          !matchesIgnoredOrigin(meta.url, tap.opts.ignoreOriginPrefix, baseHref) &&
           typeof this.addEventListener === 'function'
         ) {
           const t0 = tap.perfNow();
-          const safeUrl = scrubSensitiveUrl(meta.url, tap.g.location?.href ?? 'http://localhost');
+          const safeUrl = scrubSensitiveUrl(meta.url, baseHref);
           this.addEventListener(
             'loadend',
             () => {
@@ -264,8 +283,12 @@ export class MainWorldTap {
       proto.open = wrappedOpen;
       proto.send = wrappedSend;
       this.teardownChecks.push(() => {
+        let restored = true;
         if (proto.open === wrappedOpen) proto.open = prevOpen;
+        else restored = false;
         if (proto.send === wrappedSend) proto.send = prevSend;
+        else restored = false;
+        return restored;
       });
     }
 
@@ -302,8 +325,12 @@ export class MainWorldTap {
       hist.pushState = wrappedPush;
       hist.replaceState = wrappedReplace;
       this.teardownChecks.push(() => {
+        let restored = true;
         if (hist.pushState === wrappedPush) hist.pushState = prevPush;
+        else restored = false;
         if (hist.replaceState === wrappedReplace) hist.replaceState = prevReplace;
+        else restored = false;
+        return restored;
       });
     }
 
@@ -340,8 +367,12 @@ export class MainWorldTap {
       con.warn = wrappedWarn;
       con.error = wrappedError;
       this.teardownChecks.push(() => {
+        let restored = true;
         if (con.warn === wrappedWarn) con.warn = prevWarn;
+        else restored = false;
         if (con.error === wrappedError) con.error = prevError;
+        else restored = false;
+        return restored;
       });
     }
   }
@@ -349,9 +380,18 @@ export class MainWorldTap {
   stop(): void {
     this.active = false;
     // Restore globals ONLY if no subsequent wrapper chained on top of us.
+    // Keep `installed = true` if any wrapper stayed chained so re-starting doesn't stack duplicates.
+    let allRestored = true;
+    const remaining: (() => boolean)[] = [];
     for (const check of this.teardownChecks.splice(0)) {
-      check();
+      if (!check()) {
+        allRestored = false;
+        remaining.push(check);
+      }
     }
-    this.installed = false;
+    this.teardownChecks.push(...remaining);
+    if (allRestored) {
+      this.installed = false;
+    }
   }
 }

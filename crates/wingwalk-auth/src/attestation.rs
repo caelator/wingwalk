@@ -17,6 +17,7 @@ use ciborium::Value as CborValue;
 use p256::EncodedPoint;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{DerSignature, VerifyingKey};
+use std::collections::BTreeSet;
 use wingwalk_core::crypto::{ct_eq, to_hex};
 use wingwalk_protocol::AuthTier;
 
@@ -107,6 +108,23 @@ pub struct AttestationInput<'a> {
     pub pubkey_sec1: &'a [u8],
     pub aaguid_bytes: &'a [u8; 16],
     pub now_unix_secs: i64,
+}
+
+fn validate_unique_att_stmt_keys(map: &[(CborValue, CborValue)]) -> Result<()> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (k, _) in map {
+        let CborValue::Text(s) = k else {
+            return Err(AuthError::AttestationFailed(
+                "attStmt contains non-text CBOR map key".into(),
+            ));
+        };
+        if !seen.insert(s.as_str()) {
+            return Err(AuthError::AttestationFailed(format!(
+                "duplicate key `{s}` in attStmt CBOR map"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn cbor_map_get<'a>(map: &'a [(CborValue, CborValue)], key: &str) -> Option<&'a CborValue> {
@@ -214,6 +232,7 @@ pub fn verify_attestation(
     input: &AttestationInput<'_>,
     policy: &AttestationPolicy,
 ) -> Result<AttestationOutcome> {
+    validate_unique_att_stmt_keys(input.att_stmt)?;
     let aaguid_hex = to_hex(input.aaguid_bytes);
 
     match input.fmt {
@@ -323,6 +342,12 @@ pub fn verify_attestation(
             }
         }
         "fido-u2f" => {
+            // WebAuthn §8.6: fido-u2f authData AAGUID MUST be all-zero (0x00 * 16).
+            if *input.aaguid_bytes != [0_u8; 16] {
+                return Err(AuthError::AttestationFailed(
+                    "fido-u2f authData AAGUID must be 16 zero bytes per WebAuthn §8.6".into(),
+                ));
+            }
             let x5c = extract_x5c(input.att_stmt)?.ok_or_else(|| {
                 AuthError::AttestationFailed("fido-u2f attStmt missing required x5c".into())
             })?;
@@ -367,9 +392,25 @@ pub fn verify_attestation(
                 )
             })?;
 
-            // Use cert AAGUID if present, otherwise authData AAGUID.
-            let effective_aaguid = leaf.fido_aaguid.map(|b| to_hex(&b)).unwrap_or(aaguid_hex);
-            enforce_aaguid_policy(&effective_aaguid, policy)?;
+            // NEVER satisfy AAGUID allowlists from unsigned `authData` in `fido-u2f`
+            // (verificationData does not sign authData.aaguid!). Only a certificate-embedded
+            // `id-fido-gen-ce-aaguid` OID is cryptographically attested.
+            let effective_aaguid = match leaf.fido_aaguid {
+                Some(cert_aaguid) => {
+                    let hex = to_hex(&cert_aaguid);
+                    enforce_aaguid_policy(&hex, policy)?;
+                    hex
+                }
+                None => {
+                    if policy.require_yubikey_aaguid || !policy.allowed_aaguids.is_empty() {
+                        return Err(AuthError::AttestationFailed(
+                            "fido-u2f attestation certificate lacks id-fido-gen-ce-aaguid required by AAGUID policy"
+                                .into(),
+                        ));
+                    }
+                    to_hex(&[0_u8; 16])
+                }
+            };
 
             Ok(AttestationOutcome {
                 format: "fido-u2f".to_owned(),

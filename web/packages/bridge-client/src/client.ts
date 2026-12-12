@@ -1,12 +1,13 @@
 import type { CouncilResponse, DeliberationMode, HealthResponse, MediaUploadResult } from '@wingwalk/protocol';
 import { validateHealthResponse } from '@wingwalk/protocol';
 import { AuthGateMachine, type AuthHooks } from './auth-machine.ts';
-import { assertProtocolVersion, type BridgeTransport, type SseSubscription } from './transport.ts';
+import { assertProtocolVersion, sha256Hex, type BridgeTransport, type SseSubscription } from './transport.ts';
 
 export type SurfaceConnectKind = 'screen' | 'browser' | 'ssh_pty' | 'device';
 
 export interface SurfaceConnectRequest {
   readonly kind: SurfaceConnectKind;
+  readonly nativeCapture?: boolean;
   readonly url?: string;
   readonly host?: string;
   readonly user?: string;
@@ -33,16 +34,58 @@ export interface CaptureRegionRequest {
 
 export interface CaptureRegionResult {
   readonly mediaId: string;
+  readonly hasLiveFrame: true;
   readonly region: CaptureRegionRequest;
   readonly width: number;
   readonly height: number;
   readonly sha256: string;
 }
 
+export interface StudioJob {
+  readonly operationId: string;
+  readonly kind: 'explain' | 'stage' | 'approve' | 'deploy';
+  readonly state: 'running' | 'cancelling' | 'cancelled' | 'failed' | 'interrupted' | 'uncertain' | 'succeeded';
+  readonly phase: string;
+  readonly cancellable: boolean;
+  readonly updatedAtMs: number;
+  readonly canonicalId?: string;
+}
+
+export class JobsUnauthorized extends Error {}
+
+function readJob(value: unknown): StudioJob {
+  const job = value as StudioJob | null;
+  if (!job || typeof job.operationId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(job.operationId) ||
+      !['explain', 'stage', 'approve', 'deploy'].includes(job.kind) ||
+      !['running', 'cancelling', 'cancelled', 'failed', 'interrupted', 'uncertain', 'succeeded'].includes(job.state) ||
+      typeof job.phase !== 'string' || typeof job.cancellable !== 'boolean' ||
+      !Number.isSafeInteger(job.updatedAtMs) ||
+      (job.canonicalId != null && typeof job.canonicalId !== 'string')) {
+    throw new Error('Invalid job record');
+  }
+  return job;
+}
+
+function assertCompletedMutation(label: string, res: { status: number; ok: boolean; data: unknown }): void {
+  if (res.status === 202) {
+    throw new Error(`${label} requires additional approval (HTTP 202)`);
+  }
+  if (!res.ok) {
+    const serverMsg =
+      typeof res.data === 'object' &&
+      res.data !== null &&
+      typeof (res.data as Record<string, unknown>)['error'] === 'string'
+        ? ((res.data as Record<string, unknown>)['error'] as string)
+        : '';
+    throw new Error(serverMsg || `${label} failed (HTTP ${res.status})`);
+  }
+}
+
 export class WingwalkBridgeClient {
   readonly transport: BridgeTransport;
   readonly auth: AuthGateMachine;
   private readonly hooks: AuthHooks;
+  private readonly deployIds = new Map<string, string>();
 
   constructor(transport: BridgeTransport, hooks: AuthHooks) {
     this.transport = transport;
@@ -81,13 +124,47 @@ export class WingwalkBridgeClient {
   }
 
   async deleteSession(canonicalId: string, pageOrigin?: string): Promise<void> {
+    const res = await this.auth.callWithGateRetry('/api/session/delete', {
+      canonicalId,
+      ...(pageOrigin ? { pageOrigin } : {}),
+    });
+    assertCompletedMutation('Delete session', res);
+  }
+
+  // Polling and cancellation must never initiate reauthentication or resubmit the action.
+  private async requestJobs(operationId?: string, cancel = false): Promise<unknown> {
     const token = await this.hooks.getSessionToken();
+    if (!token) throw new JobsUnauthorized('Unlock Studio to view jobs.');
     const res = await this.transport.requestJson(
-      '/api/session/delete',
-      { canonicalId, ...(pageOrigin ? { pageOrigin } : {}) },
+      cancel ? '/api/jobs/cancel' : '/api/jobs',
+      operationId ? { operationId } : {},
       { token }
     );
-    if (!res.ok) throw new Error(`Delete session failed (HTTP ${res.status})`);
+    if (res.status === 401 || (!cancel && res.status === 403)) {
+      throw new JobsUnauthorized('Job access expired.');
+    }
+    assertCompletedMutation(cancel ? 'Cancel job' : 'Load jobs', res);
+    return res.data;
+  }
+
+  async listJobs(): Promise<StudioJob[]> {
+    const response = await this.requestJobs() as { jobs?: unknown[] } | null;
+    if (!Array.isArray(response?.jobs)) throw new Error('Invalid job list');
+    return response.jobs.map(readJob);
+  }
+
+  async getJob(operationId: string): Promise<StudioJob> {
+    return this.readOneJob(operationId, false);
+  }
+
+  async cancelJob(operationId: string): Promise<StudioJob> {
+    return this.readOneJob(operationId, true);
+  }
+
+  private async readOneJob(operationId: string, cancel: boolean): Promise<StudioJob> {
+    const job = readJob(await this.requestJobs(operationId, cancel));
+    if (job.operationId !== operationId) throw new Error('Mismatched job ID');
+    return job;
   }
 
   async uploadMedia(bytes: Uint8Array, mimeType: string, filename?: string): Promise<MediaUploadResult> {
@@ -99,44 +176,53 @@ export class WingwalkBridgeClient {
   }
 
   async explain(payload: {
+    readonly operationId?: string;
     readonly title: string;
     readonly userPrompt: string;
     readonly deliberation: DeliberationMode;
-    readonly selectedSeats: readonly string[];
+    readonly selectedSeats?: readonly string[];
     readonly canonicalId?: string;
     readonly pageOrigin?: string;
     readonly expectedRepoPath?: string;
     readonly mediaRefId?: string;
     readonly appContext?: Record<string, unknown>;
   }): Promise<{ readonly canonicalId: string }> {
-    const res = await this.auth.callWithGateRetry('/api/explain', payload as Record<string, unknown>);
-    if (!res.ok) throw new Error(`Explain failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/explain', {
+      ...payload, operationId: payload.operationId ?? crypto.randomUUID(),
+    });
+    assertCompletedMutation('Explain', res);
     return res.data as { canonicalId: string };
   }
 
   async stageRepair(payload: {
+    readonly operationId?: string;
     readonly canonicalId: string;
     readonly pageOrigin?: string;
-    readonly overrideMurderboard?: boolean;
+    readonly edits?: Readonly<Record<string, string>>;
     readonly expectedRepoPath?: string;
     readonly resolverSeat?: string;
     readonly resolverModel?: string;
   }): Promise<unknown> {
-    const res = await this.auth.callWithGateRetry('/api/repair', payload as Record<string, unknown>);
-    if (!res.ok) throw new Error(`Stage repair failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/repair', {
+      ...payload, operationId: payload.operationId ?? crypto.randomUUID(),
+    });
+    assertCompletedMutation('Stage repair', res);
     return res.data;
   }
 
   async approveDiff(payload: {
+    readonly operationId?: string;
     readonly canonicalId: string;
     readonly patchSha256: string;
+    readonly warningAck?: boolean;
+    readonly typedPhrase?: string;
+    readonly generation?: number;
     readonly pageOrigin?: string;
   }): Promise<unknown> {
-    const res = await this.auth.callWithGateRetry(
-      '/api/repair/approve',
-      payload as Record<string, unknown>
-    );
-    if (!res.ok) throw new Error(`Approve diff failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/repair/approve', {
+      ...payload, operationId: payload.operationId ?? crypto.randomUUID(),
+    });
+    assertCompletedMutation('Approve diff', res);
     return res.data;
   }
 
@@ -149,19 +235,33 @@ export class WingwalkBridgeClient {
       '/api/repair/reject',
       payload as Record<string, unknown>
     );
-    if (!res.ok) throw new Error(`Reject diff failed (HTTP ${res.status})`);
+    assertCompletedMutation('Reject diff', res);
     return res.data;
   }
 
   async revert(payload: { readonly canonicalId: string; readonly pageOrigin?: string }): Promise<unknown> {
     const res = await this.auth.callWithGateRetry('/api/revert', payload as Record<string, unknown>);
-    if (!res.ok) throw new Error(`Revert failed (HTTP ${res.status})`);
+    assertCompletedMutation('Revert', res);
     return res.data;
   }
 
-  async deploy(payload: { readonly canonicalId: string; readonly pageOrigin?: string }): Promise<unknown> {
-    const res = await this.auth.callWithGateRetry('/api/deploy', payload as Record<string, unknown>);
-    if (!res.ok) throw new Error(`Deploy failed (HTTP ${res.status})`);
+  async deploy(
+    payload: { readonly canonicalId: string; readonly pageOrigin?: string },
+    retry?: { workspace: string; storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> }
+  ): Promise<unknown> {
+    // Keep only an opaque receipt ID across tab refreshes. Never persist a token or project path.
+    const key = 'wingwalk.deploy.' + await sha256Hex(JSON.stringify([retry?.workspace, payload.canonicalId]));
+    const operationId = retry?.storage.getItem(key) ?? this.deployIds.get(key) ?? crypto.randomUUID();
+    if (retry) retry.storage.setItem(key, operationId);
+    else this.deployIds.set(key, operationId);
+    const res = await this.auth.callWithGateRetry('/api/deploy', { ...payload, operationId });
+    assertCompletedMutation('Deploy', res);
+    const receipt = res.data as { deployed?: boolean; operationId?: string } | null;
+    if (receipt?.deployed !== true || receipt.operationId !== operationId) {
+      throw new Error('Deployment outcome is unknown. Check the target before trying again.');
+    }
+    retry?.storage.removeItem(key);
+    this.deployIds.delete(key);
     return res.data;
   }
 
@@ -180,52 +280,38 @@ export class WingwalkBridgeClient {
     readonly name?: string;
     readonly id?: string;
   }): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
-      '/api/studio/profile',
-      { workspace: payload.workspacePath, ...payload } as Record<string, unknown>,
-      { method: 'POST', token }
-    );
-    if (!res.ok) throw new Error(`Switch profile failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/studio/profile', {
+      workspace: payload.workspacePath,
+      ...payload,
+    } as Record<string, unknown>);
+    assertCompletedMutation('Switch profile', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
   async startWatch(payload?: { readonly enableMic?: boolean }): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
+    const res = await this.auth.callWithGateRetry(
       '/api/watch/start',
-      (payload ?? {}) as Record<string, unknown>,
-      { method: 'POST', token }
+      (payload ?? {}) as Record<string, unknown>
     );
-    if (!res.ok) throw new Error(`Watch start failed (HTTP ${res.status})`);
+    assertCompletedMutation('Watch start', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
   async recordWatchEvent(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson('/api/watch/event', payload, {
-      method: 'POST',
-      token,
-    });
-    if (!res.ok) throw new Error(`Watch event failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/watch/event', payload);
+    assertCompletedMutation('Watch event', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
-  async stopWatch(): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson('/api/watch/stop', {}, { method: 'POST', token });
-    if (!res.ok) throw new Error(`Watch stop failed (HTTP ${res.status})`);
+  async stopWatch(watchId: string): Promise<Record<string, unknown>> {
+    const res = await this.auth.callWithGateRetry('/api/watch/stop', { watchId });
+    assertCompletedMutation('Watch stop', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
-  async panicDiscardWatch(): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
-      '/api/watch/panic-discard',
-      {},
-      { method: 'POST', token }
-    );
-    if (!res.ok) throw new Error(`Panic discard failed (HTTP ${res.status})`);
+  async panicDiscardWatch(watchId?: string): Promise<Record<string, unknown>> {
+    const res = await this.auth.callWithGateRetry('/api/watch/panic-discard', { watchId });
+    assertCompletedMutation('Panic discard', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
@@ -245,20 +331,17 @@ export class WingwalkBridgeClient {
   }
 
   async connectSurface(req: SurfaceConnectRequest): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
+    const res = await this.auth.callWithGateRetry(
       '/api/surface/connect',
-      req as unknown as Record<string, unknown>,
-      { method: 'POST', token }
+      req as unknown as Record<string, unknown>
     );
-    if (!res.ok) throw new Error(`Surface connect failed (HTTP ${res.status})`);
+    assertCompletedMutation('Surface connect', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
   async disconnectSurface(): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson('/api/surface/disconnect', {}, { method: 'POST', token });
-    if (!res.ok) throw new Error(`Surface disconnect failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/surface/disconnect', {});
+    assertCompletedMutation('Surface disconnect', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
@@ -285,15 +368,15 @@ export class WingwalkBridgeClient {
   }
 
   async captureRegion(region: CaptureRegionRequest): Promise<CaptureRegionResult> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
+    const res = await this.auth.callWithGateRetry(
       '/api/surface/capture-region',
-      region as unknown as Record<string, unknown>,
-      { method: 'POST', token }
+      region as unknown as Record<string, unknown>
     );
-    if (!res.ok) throw new Error(`Capture region failed (HTTP ${res.status})`);
+    assertCompletedMutation('Capture region', res);
     const d = (res.data ?? {}) as Record<string, unknown>;
+    if (d['hasLiveFrame'] !== true || !d['mediaId']) throw new Error('No live frame was captured.');
     return {
+      hasLiveFrame: true,
       mediaId: typeof d['mediaId'] === 'string' ? d['mediaId'] : String(d['media_id'] ?? ''),
       region: (d['region'] as CaptureRegionRequest | undefined) ?? region,
       width: typeof d['width'] === 'number' ? d['width'] : region.w,
@@ -303,13 +386,8 @@ export class WingwalkBridgeClient {
   }
 
   async transcribeVoice(mediaId: string): Promise<Record<string, unknown>> {
-    const token = await this.hooks.getSessionToken();
-    const res = await this.transport.requestJson(
-      '/api/voice/transcribe',
-      { mediaId },
-      { method: 'POST', token }
-    );
-    if (!res.ok) throw new Error(`Voice transcribe failed (HTTP ${res.status})`);
+    const res = await this.auth.callWithGateRetry('/api/voice/transcribe', { mediaId });
+    assertCompletedMutation('Voice transcribe', res);
     return (res.data ?? {}) as Record<string, unknown>;
   }
 
@@ -318,10 +396,13 @@ export class WingwalkBridgeClient {
     opts: {
       readonly pageOrigin?: string;
       readonly site?: string;
+      readonly onOpen?: () => void;
       readonly onUpdate: (snap: CouncilResponse) => void;
       readonly onUnauthorized: () => void;
       readonly onError: (err: Error) => void;
+      readonly onReconnecting?: (attempt: number, delayMs: number) => void;
       readonly onClose?: () => void;
+      readonly reconnect?: boolean;
     }
   ): Promise<SseSubscription> {
     const token = await this.hooks.getSessionToken();

@@ -18,7 +18,7 @@ test('protocol constants and loopback origin validation', () => {
   assert.equal(PROTOCOL_VERSION, 2);
   assert.equal(PROTOCOL_HEADER, 'X-Wingwalk-Protocol');
   assert.equal(isProtocolCompatible(2), true);
-  assert.equal(isProtocolCompatible(undefined), true);
+  assert.equal(isProtocolCompatible(undefined), false);
   assert.equal(isProtocolCompatible(99), false);
 
   assert.equal(validateLoopbackOrigin('http://localhost:54321/'), 'http://localhost:54321');

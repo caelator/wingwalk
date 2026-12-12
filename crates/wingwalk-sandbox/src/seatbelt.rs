@@ -2,18 +2,22 @@
 
 use crate::bwrap::{build_bwrap_args, build_verify_bwrap_args};
 use crate::context::{
-    AdapterSandboxExtra, OsSandboxMode, SandboxContext, scrubbed_build_command,
-    scrubbed_command_with_home, validate_sandbox_path,
+    AdapterSandboxExtra, OsSandboxMode, SandboxContext, ScrubbedCommandOptions,
+    scrubbed_build_command, scrubbed_command_internal, validate_adapter_config_dir,
+    validate_sandbox_path,
 };
 use crate::error::{Result, SandboxError};
-use crate::fs_private::ensure_private_dir;
+use crate::fs_private::{ensure_private_dir, write_private_file};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
+use wingwalk_core::crypto::random_hex;
 
-const DEPLOY_CLI_DENY_PRIMARY: &str = "(deny process-exec (regex #\"/(fly|flyctl|gh)$\"))";
-const DEPLOY_CLI_DENY_SECONDARY: &str = "(deny process-exec (regex #\"/(wrangler|vercel|netlify|kubectl|helm|terraform|aws|gcloud|az|ssh|scp|sftp|rsync)$\"))";
+/// Case-insensitive macOS APFS deploy-CLI execution denies.
+const DEPLOY_CLI_DENY_PRIMARY: &str =
+    "(deny process-exec (regex #\"/([Ff][Ll][Yy]|[Ff][Ll][Yy][Cc][Tt][Ll]|[Gg][Hh])$\"))";
+const DEPLOY_CLI_DENY_SECONDARY: &str = "(deny process-exec (regex #\"/([Ww][Rr][Aa][Nn][Gg][Ll][Ee][Rr]|[Vv][Ee][Rr][Cc][Ee][Ll]|[Nn][Ee][Tt][Ll][Ii][Ff][Yy]|[Kk][Uu][Bb][Ee][Cc][Tt][Ll]|[Hh][Ee][Ll][Mm]|[Tt][Ee][Rr][Rr][Aa][Ff][Oo][Rr][Mm]|[Aa][Ww][Ss]|[Gg][Cc][Ll][Oo][Uu][Dd]|[Aa][Zz]|[Ss][Ss][Hh]|[Ss][Cc][Pp]|[Ss][Ff][Tt][Pp]|[Rr][Ss][Yy][Nn][Cc])$\"))";
 
 /// Sensitive user-home credential subpaths denied for both read and write inside OS sandboxes.
 pub const SECRET_SUBPATHS: &[&str] = &[
@@ -77,7 +81,7 @@ pub fn resolve_sbpl_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn push_default_deny_base(rules: &mut Vec<String>) {
+fn push_default_deny_base(rules: &mut Vec<String>, allow_keychain_mach: bool) {
     rules.extend([
         "(version 1)".to_owned(),
         "(deny default)".to_owned(),
@@ -87,7 +91,24 @@ fn push_default_deny_base(rules: &mut Vec<String>) {
         "(allow signal (target self))".to_owned(),
         "(allow signal (target same-sandbox))".to_owned(),
         "(allow sysctl-read)".to_owned(),
-        "(allow mach-lookup)".to_owned(),
+        "(allow mach-lookup \
+            (global-name \"com.apple.system.logger\") \
+            (global-name \"com.apple.system.notification_center\") \
+            (global-name \"com.apple.system.opendirectoryd.libinfo\") \
+            (global-name \"com.apple.system.opendirectoryd.membership\") \
+            (global-name \"com.apple.SystemConfiguration.configd\") \
+            (global-name \"com.apple.SystemConfiguration.DNSConfiguration\") \
+            (global-name \"com.apple.dnssd.service\") \
+            (global-name \"com.apple.trustd\") \
+            (global-name \"com.apple.trustd.agent\") \
+            (global-name \"com.apple.securityd.xpc\") \
+            (global-name \"com.apple.SecurityServer\") \
+            (global-name \"com.apple.cfprefsd.daemon\") \
+            (global-name \"com.apple.cfprefsd.agent\") \
+            (global-name \"com.apple.bsd.dirhelper\") \
+            (global-name \"com.apple.logd\") \
+            (global-name \"com.apple.diagnosticd\"))"
+            .to_owned(),
         "(allow ipc-posix-shm-read-data)".to_owned(),
         "(allow file-ioctl)".to_owned(),
         "(allow file-read-metadata)".to_owned(),
@@ -112,6 +133,15 @@ fn push_default_deny_base(rules: &mut Vec<String>) {
             (literal \"/dev/dtracehelper\"))"
             .to_owned(),
     ]);
+    if allow_keychain_mach {
+        rules.push(
+            "(allow mach-lookup \
+                (global-name \"com.apple.security.agent\") \
+                (global-name \"com.apple.secd\") \
+                (global-name \"com.apple.security.KeychainStamping\"))"
+                .to_owned(),
+        );
+    }
 }
 
 /// Builds a **default-deny** macOS Seatbelt (`sandbox-exec -p`) profile for AI CLI subprocesses.
@@ -131,7 +161,7 @@ pub fn build_seatbelt_profile(
 ) -> String {
     let resolved_home = ctx.real_home.as_deref().map(resolve_sbpl_path);
     let mut rules = Vec::with_capacity(64);
-    push_default_deny_base(&mut rules);
+    push_default_deny_base(&mut rules, extra.allow_keychain_read);
 
     // 1. Network policy (default-deny):
     if !extra.disable_network {
@@ -161,8 +191,9 @@ pub fn build_seatbelt_profile(
                     escape_sbpl_str(&p)
                 ));
             }
-            if let Some(cfg_rel) = adapter_config_dir {
-                let clean_rel = cfg_rel.trim_start_matches('/');
+            if let Some(cfg_rel) = adapter_config_dir
+                && let Ok(clean_rel) = validate_adapter_config_dir(cfg_rel)
+            {
                 let cfg_path = resolve_sbpl_path(&home.join(clean_rel));
                 rules.push(format!(
                     "(allow file-read* (subpath \"{}\"))",
@@ -281,14 +312,14 @@ pub fn build_seatbelt_profile(
 
     if let Some(ref home) = resolved_home {
         for rel in SECRET_SUBPATHS {
-            if extra.allow_keychain_read && *rel == "Library/Keychains" {
-                continue;
-            }
             let p = resolve_sbpl_path(&home.join(rel));
             let esc = escape_sbpl_str(&p);
-            rules.push(format!(
-                "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))"
-            ));
+            if !(extra.allow_keychain_read && *rel == "Library/Keychains") {
+                rules.push(format!(
+                    "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))"
+                ));
+            }
+            // Always deny writes to Library/Keychains even when read opt-in is enabled.
             rules.push(format!(
                 "(deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))"
             ));
@@ -313,7 +344,7 @@ pub fn build_verify_seatbelt_profile(
     let resolved_home = ctx.real_home.as_deref().map(resolve_sbpl_path);
 
     let mut rules = Vec::with_capacity(48);
-    push_default_deny_base(&mut rules);
+    push_default_deny_base(&mut rules, false);
 
     if ctx.allow_verify_network {
         rules.push("(allow network-outbound)".to_owned());
@@ -346,17 +377,27 @@ pub fn build_verify_seatbelt_profile(
         escape_sbpl_str(&resolved_ws),
         escape_sbpl_str(&resolved_tmp)
     ));
-    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-        let rt = resolve_sbpl_path(&target_dir);
+    if let Some(ref target_dir) = ctx.cargo_target_dir
+        && validate_sandbox_path(target_dir).is_ok()
+    {
+        let rt = resolve_sbpl_path(target_dir);
         let esc = escape_sbpl_str(&rt);
         rules.push(format!("(allow file-read* (subpath \"{esc}\"))"));
         rules.push(format!("(allow file-write* (subpath \"{esc}\"))"));
     }
 
-    // Last-match-wins denies.
+    // Last-match-wins denies (aligned with AI profile for .env and .git/config + .git/hooks).
     rules.push(DEPLOY_CLI_DENY_PRIMARY.to_owned());
     rules.push(DEPLOY_CLI_DENY_SECONDARY.to_owned());
     rules.push("(deny file-read* (regex #\"(^|/)\\.[Ee][Nn][Vv]($|\\.)\"))".to_owned());
+    rules.push(
+        "(deny file-read* (regex #\"(^|/)\\.[Gg][Ii][Tt]/([Cc][Oo][Nn][Ff][Ii][Gg]|[Hh][Oo][Oo][Kk][Ss](/|$))\"))"
+            .to_owned(),
+    );
+    rules.push(
+        "(deny file-write* (regex #\"(^|/)\\.[Gg][Ii][Tt]/([Cc][Oo][Nn][Ff][Ii][Gg]|[Hh][Oo][Oo][Kk][Ss](/|$))\"))"
+            .to_owned(),
+    );
     if let Some(ref home) = resolved_home {
         for rel in SECRET_SUBPATHS {
             let p = resolve_sbpl_path(&home.join(rel));
@@ -418,6 +459,9 @@ pub fn confined_ai_command(
     if let Some(ws) = ws_opt {
         validate_sandbox_path(ws)?;
     }
+    if let Some(cfg_rel) = adapter_cfg {
+        validate_adapter_config_dir(cfg_rel)?;
+    }
 
     let iso_home = sandbox_dir.join("home");
     let iso_tmp = sandbox_dir.join("tmp");
@@ -434,55 +478,64 @@ pub fn confined_ai_command(
             ));
         }
         let profile = build_seatbelt_profile(ctx, mode, extra);
-        let mut cmd = if !extra.force_isolated_home
-            && adapter_cfg.is_some()
-            && let Some(ref rh) = ctx.real_home
-        {
-            let mut c = scrubbed_command_with_home(
-                sandbox_exec,
-                cwd,
-                rh,
-                &iso_tmp,
-                ctx.real_home.as_deref(),
-            )?;
-            c.env("XDG_CONFIG_HOME", iso_home.join(".config"));
-            c
+        let profile_path = iso_tmp.join(format!("seatbelt-ai-{}.sb", random_hex(8)));
+        write_private_file(&profile_path, profile.as_bytes())?;
+
+        let xdg_cfg = iso_home.join(".config");
+        let use_real_home =
+            !extra.force_isolated_home && adapter_cfg.is_some() && ctx.real_home.is_some();
+        let env_home: &Path = if use_real_home {
+            ctx.real_home.as_deref().unwrap_or(iso_home.as_path())
         } else {
-            scrubbed_command_with_home(
-                sandbox_exec,
-                cwd,
-                &iso_home,
-                &iso_tmp,
-                ctx.real_home.as_deref(),
-            )?
+            iso_home.as_path()
         };
+        // NEVER run `ensure_private_dir` (`chmod 0o700`) on the user's real `$HOME`!
+        let mut cmd = scrubbed_command_internal(
+            sandbox_exec,
+            cwd,
+            &ScrubbedCommandOptions {
+                env_home,
+                xdg_config_home: &xdg_cfg,
+                isolated_tmp: &iso_tmp,
+                real_home: ctx.real_home.as_deref(),
+                ensure_home_private: !use_real_home,
+                strip_no_proxy: ctx.egress_proxy_port.is_some(),
+            },
+        )?;
         for (k, v) in extra.env_overrides {
             cmd.env(k, v);
         }
-        cmd.arg("-p").arg(profile).arg("--").arg(bin).args(args);
+        cmd.arg("-f")
+            .arg(&profile_path)
+            .arg("--")
+            .arg(bin)
+            .args(args);
         let _ = build_bwrap_args;
         Ok(cmd)
     }
 
     #[cfg(target_os = "linux")]
     {
-        let bwrap = Path::new("bwrap");
-        let has_bwrap = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).any(|dir| dir.join("bwrap").is_file()))
-            .unwrap_or(false);
-        if !has_bwrap {
-            return Err(SandboxError::PolicyViolation(
-                "OS sandbox (bwrap) unavailable on Linux".into(),
-            ));
-        }
+        let bwrap = resolve_bwrap_binary()?;
         let bwrap_args = build_bwrap_args(ctx, mode, extra, bin, args);
-        let mut cmd =
-            scrubbed_command_with_home(bwrap, cwd, &iso_home, &iso_tmp, ctx.real_home.as_deref())?;
+        let xdg_cfg = iso_home.join(".config");
+        let mut cmd = scrubbed_command_internal(
+            &bwrap,
+            cwd,
+            &ScrubbedCommandOptions {
+                env_home: &iso_home,
+                xdg_config_home: &xdg_cfg,
+                isolated_tmp: &iso_tmp,
+                real_home: ctx.real_home.as_deref(),
+                ensure_home_private: true,
+                strip_no_proxy: ctx.egress_proxy_port.is_some(),
+            },
+        )?;
         for (k, v) in extra.env_overrides {
             cmd.env(k, v);
         }
         cmd.args(bwrap_args);
-        let _ = adapter_cfg;
+        let _ = (adapter_cfg, write_private_file, random_hex);
         Ok(cmd)
     }
 
@@ -497,11 +550,44 @@ pub fn confined_ai_command(
             ctx,
             extra,
             build_bwrap_args,
+            scrubbed_command_internal,
+            write_private_file,
+            random_hex,
         );
         Err(SandboxError::PolicyViolation(
             "OS sandbox unavailable on this platform".into(),
         ))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_bwrap_binary() -> Result<PathBuf> {
+    for fixed in ["/usr/bin/bwrap", "/bin/bwrap"] {
+        let p = Path::new(fixed);
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            return Ok(p.to_path_buf());
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join("bwrap");
+            if let Ok(meta) = fs::symlink_metadata(&cand)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(SandboxError::PolicyViolation(
+        "OS sandbox (bwrap) unavailable on Linux".into(),
+    ))
 }
 
 /// Wraps a `verify_cmd` / `build_cmd` invocation in fail-closed OS confinement (`sandbox-exec` on
@@ -516,6 +602,9 @@ pub fn confined_build_command(
     validate_sandbox_path(bin)?;
     validate_sandbox_path(workspace_root)?;
     validate_sandbox_path(sandbox_dir)?;
+    if let Some(ref td) = ctx.cargo_target_dir {
+        validate_sandbox_path(td)?;
+    }
 
     let iso_home = sandbox_dir.join("home");
     let iso_tmp = sandbox_dir.join("tmp");
@@ -531,6 +620,8 @@ pub fn confined_build_command(
             ));
         }
         let profile = build_verify_seatbelt_profile(ctx, workspace_root, &iso_tmp);
+        let profile_path = iso_tmp.join(format!("seatbelt-verify-{}.sb", random_hex(8)));
+        write_private_file(&profile_path, profile.as_bytes())?;
         let mut cmd = scrubbed_build_command(
             sandbox_exec,
             workspace_root,
@@ -538,25 +629,21 @@ pub fn confined_build_command(
             &iso_tmp,
             ctx.real_home.as_deref(),
         )?;
-        cmd.arg("-p").arg(profile).arg("--").arg(bin).args(args);
+        cmd.arg("-f")
+            .arg(&profile_path)
+            .arg("--")
+            .arg(bin)
+            .args(args);
         let _ = build_verify_bwrap_args;
         Ok(cmd)
     }
 
     #[cfg(target_os = "linux")]
     {
-        let bwrap = Path::new("bwrap");
-        let has_bwrap = std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).any(|dir| dir.join("bwrap").is_file()))
-            .unwrap_or(false);
-        if !has_bwrap {
-            return Err(SandboxError::PolicyViolation(
-                "OS sandbox (bwrap) unavailable on Linux".into(),
-            ));
-        }
+        let bwrap = resolve_bwrap_binary()?;
         let bwrap_args = build_verify_bwrap_args(ctx, workspace_root, sandbox_dir, bin, args);
         let mut cmd = scrubbed_build_command(
-            bwrap,
+            &bwrap,
             workspace_root,
             &iso_home,
             &iso_tmp,

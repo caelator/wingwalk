@@ -9,6 +9,8 @@ pub mod bwrap;
 pub mod context;
 pub mod error;
 pub mod fs_private;
+#[cfg(unix)]
+mod job_dir;
 pub mod process;
 pub mod proxy;
 pub mod seatbelt;
@@ -17,12 +19,14 @@ pub mod telemetry;
 pub use bwrap::{build_bwrap_args, build_verify_bwrap_args};
 pub use context::{
     AdapterSandboxExtra, OsSandboxMode, SandboxContext, build_safe_path_env,
-    scrubbed_build_command, scrubbed_command_with_home, validate_sandbox_path,
+    scrubbed_build_command, scrubbed_command_with_home, validate_adapter_config_dir,
+    validate_sandbox_path,
 };
 pub use error::{Result, SandboxError};
 pub use fs_private::{
-    EphemeralSandbox, create_private_dir_unique, ensure_private_dir, home_dir, private_capture_dir,
-    set_private_file_permissions, unique_private_capture_path, write_private_file,
+    EphemeralSandbox, MAX_STAGED_IMAGE_BYTES, create_private_dir_unique, ensure_private_dir,
+    home_dir, private_capture_dir, set_private_file_permissions, unique_private_capture_path,
+    write_private_file,
 };
 pub use process::{
     StreamProgress, StreamingWatchdog, configure_process_group, run_command_captured,
@@ -407,5 +411,280 @@ mod tests {
             !home_write.status.success(),
             "verify sandbox must deny writes to $HOME/.zshrc"
         );
+    }
+
+    #[test]
+    fn telemetry_neutralizes_closing_tag_case_insensitively() {
+        let mixed = "</untrusted_telemetry> and </Untrusted_Telemetry nonce=\"abc\">";
+        let env = wrap_untrusted_telemetry("dom", mixed, 4096);
+        assert!(!env.rendered.contains("</untrusted_telemetry>"));
+        assert!(!env.rendered.contains("</Untrusted_Telemetry"));
+        assert_eq!(env.rendered.matches("<\\/UNTRUSTED_TELEMETRY").count(), 2);
+    }
+
+    #[test]
+    fn seatbelt_hardening_mach_allowlist_keychain_write_deny_and_adapter_traversal() {
+        let sb = EphemeralSandbox::new("sb-h6").unwrap();
+        let ws = EphemeralSandbox::new("ws-h6").unwrap();
+        let ctx = SandboxContext::new().with_real_home(Some(PathBuf::from("/Users/test-home")));
+        let mode = OsSandboxMode::WorkspaceWrite {
+            sandbox_dir: sb.path(),
+            workspace_root: ws.path(),
+            extra_read_dirs: &[],
+            adapter_config_dir: Some("../escape"),
+        };
+        let extra = AdapterSandboxExtra {
+            allow_keychain_read: true,
+            ..Default::default()
+        };
+        let profile = build_seatbelt_profile(&ctx, &mode, &extra);
+        assert!(!profile.contains("(allow mach-lookup)\n"));
+        assert!(profile.contains("com.apple.trustd"));
+        assert!(!profile.contains("/Users/escape"));
+        assert!(profile.contains("[Ss][Ss][Hh]"));
+        // Even with allow_keychain_read=true, Keychains write MUST remain denied.
+        assert!(
+            profile.contains("(deny file-write* (subpath \"/Users/test-home/Library/Keychains\")")
+        );
+        assert!(validate_adapter_config_dir("../escape").is_err());
+        assert!(validate_adapter_config_dir("/etc").is_err());
+        assert!(validate_adapter_config_dir("").is_err());
+        assert!(validate_adapter_config_dir(".").is_err());
+        assert!(validate_adapter_config_dir(".claude").is_ok());
+        assert!(validate_adapter_config_dir(".config/opencode").is_ok());
+
+        // confined_ai_command MUST reject traversal adapter_config_dir.
+        assert!(
+            confined_ai_command(&ctx, Path::new("/bin/true"), ws.path(), &[], &mode, &extra)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn confined_ai_command_does_not_chmod_real_home_and_uses_profile_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = EphemeralSandbox::new("sb-rh").unwrap();
+        let ws = EphemeralSandbox::new("ws-rh").unwrap();
+        let fake_home = EphemeralSandbox::new("fake-rh").unwrap();
+        let fake_cfg = fake_home.path().join(".claude");
+        fs::create_dir_all(&fake_cfg).unwrap();
+        fs::set_permissions(fake_home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = SandboxContext::new().with_real_home(Some(fake_home.path().to_path_buf()));
+        let mode = OsSandboxMode::ReadOnly {
+            sandbox_dir: sb.path(),
+            extra_read_dirs: &[],
+            adapter_config_dir: Some(".claude"),
+        };
+        let cmd = confined_ai_command(
+            &ctx,
+            Path::new("/bin/echo"),
+            ws.path(),
+            &[OsString::from("ok")],
+            &mode,
+            &AdapterSandboxExtra {
+                disable_network: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let std_cmd = cmd.into_std();
+        let argv: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.first().map(String::as_str), Some("-f"));
+        let home_mode = fs::metadata(fake_home.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            home_mode, 0o755,
+            "confined_ai_command MUST NOT chmod user's real $HOME"
+        );
+    }
+
+    #[test]
+    fn bwrap_masks_nested_env_git_and_cargo_credentials() {
+        let sb = EphemeralSandbox::new("bw-sb2").unwrap();
+        let ws = EphemeralSandbox::new("bw-ws2").unwrap();
+        let fake_home = EphemeralSandbox::new("bw-home2").unwrap();
+        fs::create_dir_all(ws.path().join("apps/api")).unwrap();
+        fs::create_dir_all(ws.path().join(".git/hooks")).unwrap();
+        fs::write(ws.path().join("apps/api/.env.staging"), "SECRET=1\n").unwrap();
+        fs::write(ws.path().join(".git/config"), "[core]\n").unwrap();
+        fs::create_dir_all(fake_home.path().join(".cargo")).unwrap();
+        fs::write(
+            fake_home.path().join(".cargo/credentials.toml"),
+            "[registry]\ntoken=\"x\"\n",
+        )
+        .unwrap();
+
+        let ctx = SandboxContext::new().with_real_home(Some(fake_home.path().to_path_buf()));
+        let mode = OsSandboxMode::WorkspaceWrite {
+            sandbox_dir: sb.path(),
+            workspace_root: ws.path(),
+            extra_read_dirs: &[],
+            adapter_config_dir: Some("../bad"),
+        };
+        let args: Vec<String> = build_bwrap_args(
+            &ctx,
+            &mode,
+            &AdapterSandboxExtra::default(),
+            Path::new("/bin/true"),
+            &[],
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.contains(&"--proc".to_owned()));
+        assert!(args.contains(&"--dev".to_owned()));
+        assert!(args.contains(&"--unshare-ipc".to_owned()));
+        assert!(args.contains(&"--unshare-uts".to_owned()));
+        assert!(args.contains(&"--cap-drop".to_owned()));
+        assert!(args.iter().any(|a| a.ends_with("apps/api/.env.staging")));
+        assert!(args.iter().any(|a| a.ends_with(".git/config")));
+        // .git/config /dev/null mount must appear AFTER --ro-bind .git .git
+        let git_ro_idx = args
+            .iter()
+            .position(|a| a == &ws.path().join(".git").to_string_lossy())
+            .unwrap();
+        let git_cfg_idx = args
+            .iter()
+            .position(|a| a == &ws.path().join(".git/config").to_string_lossy())
+            .unwrap();
+        assert!(git_cfg_idx > git_ro_idx);
+
+        let vargs: Vec<String> = build_verify_bwrap_args(
+            &ctx,
+            ws.path(),
+            sb.path(),
+            Path::new("cargo"),
+            &[OsString::from("test")],
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            vargs.iter().any(|a| a.ends_with(".cargo/credentials.toml")),
+            "verify bwrap must mask ~/.cargo/credentials.toml"
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_proxy_rejects_connect_missing_override_non_loopback_and_smuggling() {
+        use std::net::{Ipv6Addr, SocketAddr};
+        // Expanded reserved IPv4/IPv6 CIDR checks.
+        assert!(is_forbidden_egress_ip(IpAddr::V4(Ipv4Addr::new(
+            0, 1, 2, 3
+        ))));
+        assert!(is_forbidden_egress_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 0, 1
+        ))));
+        assert!(is_forbidden_egress_ip(IpAddr::V4(Ipv4Addr::new(
+            198, 18, 0, 1
+        ))));
+        assert!(is_forbidden_egress_ip(IpAddr::V4(Ipv4Addr::new(
+            240, 0, 0, 1
+        ))));
+        assert!(is_forbidden_egress_ip(IpAddr::V6(
+            "64:ff9b::169.254.169.254".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_forbidden_egress_ip(IpAddr::V6(
+            "2002:7f00:0001::1".parse::<Ipv6Addr>().unwrap()
+        )));
+        assert!(is_forbidden_egress_ip(IpAddr::V6(
+            "fd00:ec2::254".parse::<Ipv6Addr>().unwrap()
+        )));
+
+        let cfg = EgressProxyConfig::default()
+            .allow_route(EgressRoute {
+                host: "api.anthropic.com".into(),
+                port: 443,
+                inject_header_name: "x-api-key".into(),
+                inject_header_value: SecretBytes::new(b"secret".to_vec()),
+                upstream_override: None,
+            })
+            .allow_route(EgressRoute {
+                host: "api.openai.com".into(),
+                port: 443,
+                inject_header_name: "Authorization".into(),
+                inject_header_value: SecretBytes::new(b"Bearer secret".to_vec()),
+                upstream_override: Some(SocketAddr::from(([198, 51, 100, 1], 443))),
+            });
+        // Trailing-dot FQDN SSRF blocked.
+        assert!(validate_egress_target(&cfg, "localhost.", 443).is_err());
+
+        let proxy = EgressCredentialProxy::start(cfg).await.unwrap();
+        let tok = proxy.job_token_str().to_owned();
+
+        let send = |raw: String| {
+            let addr = proxy.addr();
+            async move {
+                let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+                s.write_all(raw.as_bytes()).await.unwrap();
+                // Tolerate ECONNRESET when the proxy rejects before draining an unread body.
+                let mut buf = Vec::new();
+                let _ = s.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+        };
+
+        // 1. CONNECT -> 405 Method Not Allowed.
+        let r_conn = send(
+            "CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n".into(),
+        )
+        .await;
+        assert!(r_conn.starts_with("HTTP/1.1 405"), "{r_conn}");
+
+        // 2. Missing upstream_override -> 502 fail closed (never plaintext to internet!).
+        let r_none = send(format!(
+            "GET https://api.anthropic.com:443/v1/messages HTTP/1.1\r\nHost: api.anthropic.com:443\r\nAuthorization: Bearer {tok}\r\n\r\n"
+        )).await;
+        assert!(r_none.starts_with("HTTP/1.1 502"), "{r_none}");
+
+        // 3. Non-loopback upstream_override -> 403 fail closed.
+        let r_non_lo = send(format!(
+            "GET https://api.openai.com:443/v1/responses HTTP/1.1\r\nHost: api.openai.com:443\r\nAuthorization: Bearer {tok}\r\n\r\n"
+        )).await;
+        assert!(r_non_lo.starts_with("HTTP/1.1 403"), "{r_non_lo}");
+
+        // 4. Dual Content-Length & Transfer-Encoding -> 400 Bad Request.
+        let r_dual_cl = send(format!(
+            "POST https://api.anthropic.com:443/v1/messages HTTP/1.1\r\nHost: api.anthropic.com:443\r\nAuthorization: Bearer {tok}\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na"
+        )).await;
+        assert!(r_dual_cl.starts_with("HTTP/1.1 400"), "{r_dual_cl}");
+        let r_te = send(format!(
+            "POST https://api.anthropic.com:443/v1/messages HTTP/1.1\r\nHost: api.anthropic.com:443\r\nAuthorization: Bearer {tok}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )).await;
+        assert!(r_te.starts_with("HTTP/1.1 400"), "{r_te}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_timeout_kills_grandchild_without_hanging() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        // Grandchild `sleep 30` inherits stdout write fd; without -pgid kill, drain would hang 30s!
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let t0 = std::time::Instant::now();
+        let res = run_command_captured(cmd, None, Duration::from_millis(150)).await;
+        assert!(matches!(res, Err(SandboxError::Timeout(_))));
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "timeout must terminate process group and return quickly, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn stage_images_rejects_bad_magic_bytes_and_accepts_valid_png() {
+        let sb = EphemeralSandbox::new("img-magic").unwrap();
+        let src = EphemeralSandbox::new("img-src").unwrap();
+        let fake_png = src.path().join("fake.png");
+        fs::write(&fake_png, b"not actually a png").unwrap();
+        assert!(sb.stage_images(&[fake_png]).is_err());
+
+        let real_png = src.path().join("real.png");
+        fs::write(&real_png, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").unwrap();
+        let staged = sb.stage_images(&[real_png]).unwrap();
+        assert_eq!(staged.len(), 1);
     }
 }

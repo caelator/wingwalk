@@ -99,6 +99,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "as-raw-xcb-connection"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
+
+[[package]]
 name = "ash"
 version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -284,6 +290,15 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "cgl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ced0551234e87afee12411d535648dd89d2e7f34c78b753395567aff3d447ff"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "chrono"
@@ -582,6 +597,9 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "egui_glow",
+ "glutin",
+ "glutin-winit",
  "image",
  "js-sys",
  "log",
@@ -655,6 +673,24 @@ dependencies = [
  "smithay-clipboard",
  "web-time",
  "webbrowser",
+ "winit",
+]
+
+[[package]]
+name = "egui_glow"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "910906e3f042ea6d2378ec12a6fd07698e14ddae68aed2d819ffe944a73aab9e"
+dependencies = [
+ "ahash",
+ "bytemuck",
+ "egui",
+ "glow",
+ "log",
+ "memoffset",
+ "profiling",
+ "wasm-bindgen",
+ "web-sys",
  "winit",
 ]
 
@@ -905,6 +941,62 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "glutin"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12124de845cacfebedff80e877bb37b5b75c34c5a4c89e47e1cdd67fb6041325"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg_aliases",
+ "cgl",
+ "dispatch2",
+ "glutin_egl_sys",
+ "glutin_glx_sys",
+ "glutin_wgl_sys",
+ "libloading",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "once_cell",
+ "raw-window-handle",
+ "windows-sys 0.52.0",
+ "x11-dl",
+]
+
+[[package]]
+name = "glutin-winit"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85edca7075f8fc728f28cb8fbb111a96c3b89e930574369e3e9c27eb75d3788f"
+dependencies = [
+ "cfg_aliases",
+ "glutin",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
+name = "glutin_egl_sys"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c4680ba6195f424febdc3ba46e7a42a0e58743f2edb115297b86d7f8ecc02d2"
+dependencies = [
+ "gl_generator",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "glutin_glx_sys"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7bb2938045a88b612499fbcba375a77198e01306f52272e692f8c1f3751185"
+dependencies = [
+ "gl_generator",
+ "x11-dl",
 ]
 
 [[package]]
@@ -1388,6 +1480,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "metal"
 version = "0.31.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1599,6 +1700,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]
@@ -3371,7 +3473,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wingwalk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "egui",
@@ -3397,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3415,11 +3517,12 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-auth"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "chrono",
  "ciborium",
+ "libc",
  "p256",
  "rand",
  "serde",
@@ -3432,7 +3535,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64",
  "ciborium",
@@ -3450,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -3468,14 +3571,13 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "hkdf",
  "hmac",
  "rand",
  "serde",
- "serde_json",
  "sha2",
  "subtle",
  "thiserror 2.0.21",
@@ -3486,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-council"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rand",
  "serde",
@@ -3501,7 +3603,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-egui"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "egui",
  "wingwalk-protocol",
@@ -3510,7 +3612,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-gpu"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "pollster",
  "thiserror 2.0.21",
@@ -3520,11 +3622,9 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-media"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
- "image",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
  "wingwalk-core",
  "wingwalk-protocol",
@@ -3532,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-nmh"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3544,18 +3644,18 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "wingwalk-core",
- "wingwalk-protocol",
 ]
 
 [[package]]
 name = "wingwalk-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3564,8 +3664,9 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-repair"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3578,20 +3679,25 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-sandbox"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "libc",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "wingwalk-core",
  "wingwalk-protocol",
+ "zeroize",
 ]
 
 [[package]]
 name = "wingwalk-studio"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
+ "image",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3615,16 +3721,15 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-tokens"
-version = "0.1.0"
+version = "0.2.1"
 
 [[package]]
 name = "wingwalk-transports"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "wingwalk-core",
  "wingwalk-media",
  "wingwalk-platform",
@@ -3633,7 +3738,7 @@ dependencies = [
 
 [[package]]
 name = "wingwalk-watch"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3652,6 +3757,7 @@ dependencies = [
  "atomic-waker",
  "bitflags 2.13.2",
  "block2",
+ "bytemuck",
  "calloop 0.13.0",
  "cfg_aliases",
  "concurrent-queue",
@@ -3667,6 +3773,7 @@ dependencies = [
  "objc2-foundation 0.2.2",
  "objc2-ui-kit",
  "orbclient",
+ "percent-encoding",
  "pin-project",
  "raw-window-handle",
  "redox_syscall 0.4.1",
@@ -3679,6 +3786,8 @@ dependencies = [
  "web-sys",
  "web-time",
  "windows-sys 0.52.0",
+ "x11-dl",
+ "x11rb",
  "xkbcommon-dl",
 ]
 
@@ -3707,12 +3816,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "x11-dl"
+version = "2.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38735924fedd5314a6e548792904ed8c6de6636285cb9fec04d5b1db85c1516f"
+dependencies = [
+ "libc",
+ "once_cell",
+ "pkg-config",
+]
+
+[[package]]
 name = "x11rb"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
 dependencies = [
+ "as-raw-xcb-connection",
  "gethostname",
+ "libc",
+ "libloading",
+ "once_cell",
  "rustix 1.1.6",
  "x11rb-protocol",
 ]

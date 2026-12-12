@@ -1,0 +1,40 @@
+# ChaosAgent Declarative Ratchet Rule Pack
+# Auto-discovered by `chaosagent audit` and verified via `chaosagent ratchet verify`.
+
+schema_version = 1
+pack = "wingwalk_security"
+description = "Ratcheted regression rule for WW-SEC-028"
+
+[[rules]]
+id = "WW-SEC-028"
+title = "No derived #[serde(transparent)] Deserialize bypassing CanonicalProblemId::parse"
+severity = "CRITICAL"
+discipline = "static_audit"
+extensions = ["rs"]
+pattern = '#\[\s*serde\s*\(\s*transparent\s*\)\s*\]'
+require_file_matches = 'pub struct CanonicalProblemId'
+forbid_file_matches = 'impl<[^>]*>\s+Deserialize<[^>]*>\s+for\s+CanonicalProblemId'
+skip_tests = true
+summary = "Deriving #[serde(transparent)] Deserialize on CanonicalProblemId bypasses validate_session_id(), allowing path-traversal or control-character IDs across wire boundaries."
+remediation = "Implement custom Deserialize for CanonicalProblemId delegating directly to CanonicalProblemId::parse(&raw)."
+created_utc = "2026-12-09T02:15:00+00:00"
+
+[[rules.tests.positive]]
+filename = "crates/wingwalk-protocol/src/council.rs"
+code = """
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct CanonicalProblemId(String);
+"""
+
+[[rules.tests.negative]]
+filename = "crates/wingwalk-protocol/src/council.rs"
+code = """
+pub struct CanonicalProblemId(String);
+impl<'de> Deserialize<'de> for CanonicalProblemId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+"""
