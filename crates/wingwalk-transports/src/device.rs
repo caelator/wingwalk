@@ -158,10 +158,7 @@ fn validate_device_host(host: &str) -> Result<()> {
     if bare.is_empty() || bare.len() > 253 {
         return Err(TransportError::InvalidUrl("invalid URL host".into()));
     }
-    if bare == "metadata"
-        || bare == "metadata.google.internal"
-        || bare.ends_with(".metadata.google.internal")
-    {
+    if is_blocked_metadata_hostname(bare) {
         return Err(TransportError::InvalidUrl(format!(
             "blocked cloud metadata host `{bare}`"
         )));
@@ -224,58 +221,63 @@ fn is_blocked_device_ipv4(v4: std::net::Ipv4Addr) -> bool {
     (o[0] == 169 && o[1] == 254) || o == [100, 100, 100, 200] || o[0] == 0
 }
 
+fn is_blocked_metadata_hostname(host: &str) -> bool {
+    let bare = host.trim_end_matches('.');
+    matches!(
+        bare,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+            | "internal.cloudapp.net"
+    ) || bare.ends_with(".metadata.google.internal")
+        || bare.ends_with(".metadata.goog")
+        || bare.ends_with(".instance-data")
+        || bare.ends_with(".metadata.aws.internal")
+        || bare.ends_with(".metadata.azure.internal")
+        || bare.ends_with(".internal.cloudapp.net")
+}
+
 fn is_blocked_device_ipv6(v6: std::net::Ipv6Addr) -> bool {
     if v6.is_unspecified() {
         return true;
     }
     let segs = v6.segments();
-    // fe80::/10 link-local
-    if (segs[0] & 0xffc0) == 0xfe80 {
+    // Link-local fe80::/10 and deprecated site-local fec0::/10.
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
         return true;
     }
     // fd00:ec2::254 AWS IPv6 IMDS
     if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
         return true;
     }
-    // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
-    if let Some(v4) = v6.to_ipv4_mapped().or_else(|| {
-        if segs[0..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
-            Some(std::net::Ipv4Addr::new(
-                (segs[6] >> 8) as u8,
-                (segs[6] & 0xff) as u8,
-                (segs[7] >> 8) as u8,
-                (segs[7] & 0xff) as u8,
-            ))
-        } else {
-            None
-        }
-    }) && is_blocked_device_ipv4(v4)
+    // IPv4-mapped (::ffff:a.b.c.d) — block when embedded IPv4 is link-local/metadata/unspecified.
+    if let Some(v4) = v6.to_ipv4_mapped()
+        && is_blocked_device_ipv4(v4)
     {
         return true;
     }
-    // NAT64 well-known prefix 64:ff9b::/96
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        if is_blocked_device_ipv4(v4) {
-            return true;
-        }
+    // Deprecated IPv4-compatible ::a.b.c.d (unconditional, preserving ::1 loopback).
+    if segs[0..6] == [0; 6] && !(segs[6] == 0 && segs[7] == 1) {
+        return true;
     }
-    // 6to4 prefix 2002::/16 embedding IPv4 in segs[1..3]
+    // IPv4-translated ::ffff:0:a.b.c.d (RFC 2765).
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2..6] == [0; 4] || segs[2] == 0x0001) {
+        return true;
+    }
+    // 6to4 prefix 2002::/16.
     if segs[0] == 0x2002 {
-        let v4 = std::net::Ipv4Addr::new(
-            (segs[1] >> 8) as u8,
-            (segs[1] & 0xff) as u8,
-            (segs[2] >> 8) as u8,
-            (segs[2] & 0xff) as u8,
-        );
-        if is_blocked_device_ipv4(v4) {
-            return true;
-        }
+        return true;
+    }
+    // Teredo prefix 2001::/32.
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
     }
     false
 }

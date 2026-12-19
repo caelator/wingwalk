@@ -4281,10 +4281,17 @@ fn prepare_bridge_stage_repair(
         &actor.workspace.policy().allowed_extensions,
     )
     .map_err(|e| BridgeError::BadRequest(e.to_string()))?;
-    let (lease, cancel_rx) = actor
-        .workspace
-        .prepare_staging(&cid)
-        .map_err(|e| BridgeError::Internal(e.to_string()))?;
+    let (lease, cancel_rx) = actor.workspace.prepare_staging(&cid).map_err(|e| match e {
+        wingwalk_repair::RepairError::PolicyViolation(_)
+        | wingwalk_repair::RepairError::ToctouViolation(_)
+        | wingwalk_repair::RepairError::StaleGeneration { .. }
+        | wingwalk_repair::RepairError::InvalidTransition { .. }
+        | wingwalk_repair::RepairError::UndoConflict(_)
+        | wingwalk_repair::RepairError::Canceled => BridgeError::BadRequest(e.to_string()),
+        wingwalk_repair::RepairError::SessionNotFound(_)
+        | wingwalk_repair::RepairError::BackupNotFound(_) => BridgeError::NotFound(e.to_string()),
+        other => BridgeError::Internal(other.to_string()),
+    })?;
 
     let headline = body
         .get("headline")

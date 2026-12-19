@@ -119,9 +119,23 @@ pub async fn read_bounded_line<R: AsyncRead + Unpin>(
             buf.pop();
         }
     }
+    // RFC 9112 §2.2 / RFC 9110 §5.5: reject embedded bare CR, NUL, and disallowed CTL bytes.
+    if buf
+        .iter()
+        .any(|&b| b == b'\r' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
+    {
+        return Err(BridgeError::BadRequest(
+            "invalid control byte in HTTP head line".into(),
+        ));
+    }
     let s = String::from_utf8(buf)
         .map_err(|_| BridgeError::BadRequest("non-UTF-8 bytes in HTTP head".into()))?;
     Ok(Some(s))
+}
+
+fn is_valid_header_value(v: &str) -> bool {
+    !v.bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7F)
 }
 
 /// Parses an HTTP/1.1 request head with strict bounds before any body bytes are read.
@@ -133,6 +147,11 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
     };
     if req_line.is_empty() {
         return Ok(None);
+    }
+    if req_line.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(BridgeError::BadRequest(
+            "invalid control byte in HTTP request line".into(),
+        ));
     }
 
     let mut parts = req_line.split(' ');
@@ -193,6 +212,11 @@ pub async fn read_request_head<R: AsyncRead + Unpin>(
                 .any(|b| !b.is_ascii_graphic() || b.is_ascii_whitespace())
         {
             return Err(BridgeError::BadRequest("invalid HTTP header name".into()));
+        }
+        if !is_valid_header_value(val) {
+            return Err(BridgeError::BadRequest(
+                "invalid control byte in HTTP header value".into(),
+            ));
         }
         let key = name.to_ascii_lowercase();
         let val = val.trim().to_owned();

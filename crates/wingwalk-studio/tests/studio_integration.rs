@@ -1566,6 +1566,91 @@ async fn symlink_config_and_symlink_staged_repair_fail_closed() {
     srv.shutdown();
 }
 
+#[tokio::test]
+async fn dirty_workspace_prepare_staging_returns_400_not_500() {
+    let tmp = TempDir::new("dirty-stage-400");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+    fs::write(ws.join("src/untouched.txt"), "clean\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Dirty a tracked file so isolated worktree staging fails closed with PolicyViolation.
+    fs::write(ws.join("src/untouched.txt"), "dirty\n").unwrap();
+
+    let profile = ProjectProfile::local("dirty-check", "Dirty Check", &ws, tmp.path().join("j"));
+    let clock = Arc::new(MockClock::new(1_767_225_600_000));
+    let actor = StudioActor::new(profile, clock.clone()).unwrap();
+    let handle = StudioActorHandle::spawn(actor, &tokio::runtime::Handle::current());
+    let webauthn = Arc::new(
+        WebAuthnManager::with_clock(
+            WebAuthnPolicy {
+                mode: WebAuthnMode::Off,
+                keys_path: tmp.path().join("keys.toml"),
+                ..Default::default()
+            },
+            clock,
+        )
+        .unwrap(),
+    );
+    let tok = "dirty-stage-token";
+    let srv = BridgeServer::start(
+        BridgeServerConfig {
+            bridge_token: SecretBytes::new(tok.as_bytes().to_vec()),
+            allow_mutations: true,
+            ..Default::default()
+        },
+        handle.bridge_service(),
+        webauthn,
+    )
+    .await
+    .unwrap();
+    let auth = format!("Bearer {tok}");
+    let (st, _, body) = http_req(
+        srv.addr(),
+        "POST",
+        "/api/repair",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"canonicalId":"session:dirty-ws","edits":{"src/lib.rs":"pub fn ok() -> u32 { 2 }\n"}}"#,
+    )
+    .await;
+    assert_eq!(
+        st, 400,
+        "expected HTTP 400 on dirty workspace, got {st}: {body}"
+    );
+    assert!(
+        body.contains("dirty tracked files"),
+        "expected dirty tracked files error, got: {body}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("src/untouched.txt")).unwrap(),
+        "dirty\n"
+    );
+    srv.shutdown();
+}
+
 #[test]
 fn startup_and_profile_switch_reject_unsafe_policy_and_unknown_schema() {
     let temp = TempDir::new("policy");

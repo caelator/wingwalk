@@ -197,14 +197,39 @@ mod tests {
     fn device_http_url_blocks_ssrf_metadata_whitespace_and_invalid_ports() {
         for bad in [
             "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254./latest/meta-data/",
+            "http://0.0.0.1/meta",
+            "http://[::]/meta",
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://[::ffff:0.0.0.1]/meta",
+            "http://[::169.254.169.254]/meta",
+            "http://[::192.0.2.1]/meta",
+            "http://[::ffff:0:169.254.169.254]/meta",
+            "http://[::ffff:0:192.0.2.1]/meta",
             "http://[fe80::1]:8080/frame",
+            "http://[fec0::1]:8080/frame",
+            "http://[feff::1]:8080/frame",
             "http://[fd00:ec2::254]/latest/meta-data/",
             "http://100.100.100.200/latest/meta-data/",
             "http://[64:ff9b::169.254.169.254]/meta",
+            "http://[64:ff9b::192.0.2.1]/meta",
+            "http://[64:ff9b:1::1]/meta",
+            "http://[2002:a9fe:a9fe::]/meta",
+            "http://[2002:c000:0201::]/meta",
+            "http://[2001::a9fe:a9fe]/meta",
+            "http://[2001::1]/meta",
             "http://2852039166/latest/meta-data/",
             "http://0xa9fea9fe/latest/meta-data/",
+            "http://0251.0376.0251.0376/latest/meta-data/",
+            "http://metadata/latest/meta-data/",
             "http://metadata.google.internal/computeMetadata/v1/",
+            "http://sub.metadata.google.internal./computeMetadata/v1/",
+            "http://METADATA.GOOG/computeMetadata/v1/",
+            "http://instance-data/latest/meta-data/",
+            "http://metadata.aws.internal/latest/meta-data/",
+            "http://metadata.azure.internal/metadata/instance",
+            "http://vm.internal.cloudapp.net/metadata/instance",
             "http://192.0.2.10:8080/foo bar",
             "http://:8080/frame",
             "http://192.0.2.10:99999/frame",
@@ -217,6 +242,8 @@ mod tests {
         }
         assert!(validate_device_http_url("http://192.0.2.10:8080/frame").is_ok());
         assert!(validate_device_http_url("https://[2001:db8::1]:8443/stream").is_ok());
+        assert!(validate_device_http_url("http://[::ffff:192.0.2.10]:8080/frame").is_ok());
+        assert!(validate_device_http_url("http://[::1]:8080/frame").is_ok());
     }
 
     #[test]

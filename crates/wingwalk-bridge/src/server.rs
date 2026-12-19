@@ -3093,7 +3093,7 @@ async fn dispatch_api(
                     "/api/sessions/<id> requires GET".into(),
                 ));
             }
-            let auth = authenticate_request(rt, head, None, true)?;
+            let auth = authenticate_request(rt, head, None, false)?;
             let raw_seg = &other["/api/sessions/".len()..];
             if raw_seg.is_empty() || raw_seg.contains('/') {
                 return Err(BridgeError::BadRequest(
@@ -3113,9 +3113,14 @@ async fn dispatch_api(
                         key_id: auth.key_id,
                         mutations_enabled: rt.cfg.allow_mutations,
                     },
-                    canonical_id,
+                    canonical_id.clone(),
                 )
                 .await?;
+            if val.get("session").is_none_or(Value::is_null) {
+                return Err(BridgeError::NotFound(format!(
+                    "session `{canonical_id}` not found"
+                )));
+            }
             Ok((200, "OK", val))
         }
 
@@ -3148,7 +3153,19 @@ mod batch1_regression_tests {
             _ctx: RequestContext,
             canonical_id: String,
         ) -> BoxFuture<'a, Result<Value>> {
-            Box::pin(async move { Ok(json!({ "canonicalId": canonical_id, "found": true })) })
+            Box::pin(async move {
+                match canonical_id.as_str() {
+                    "missing" | "deleted" => {
+                        Ok(json!({ "canonicalId": canonical_id, "session": null }))
+                    }
+                    "absent" => Ok(json!({ "canonicalId": canonical_id })),
+                    _ => Ok(json!({
+                        "canonicalId": canonical_id,
+                        "found": true,
+                        "session": { "canonicalId": canonical_id },
+                    })),
+                }
+            })
         }
         fn delete_session<'a>(
             &'a self,
@@ -3395,6 +3412,34 @@ mod batch1_regression_tests {
         )
         .await;
         assert_eq!(st_post, 405);
+
+        // 6. Missing/deleted/absent session on GET /api/sessions/<id> -> 404.
+        for missing_id in ["missing", "deleted", "absent"] {
+            let (st_miss, _) = simple_raw_http(
+                srv.addr(),
+                format!(
+                    "GET /api/sessions/{missing_id} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert_eq!(
+                st_miss, 404,
+                "GET /api/sessions/{missing_id} must return 404"
+            );
+        }
+
+        // 7. POST /api/session polling contract stays 200 with session: null.
+        let (st_poll, body_poll) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "POST /api/session HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{{\"id\":\"missing\"}}"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_poll, 200);
+        assert!(body_poll["session"].is_null());
 
         srv.shutdown();
         let _ = fs::remove_dir_all(&dir);
@@ -3774,10 +3819,41 @@ mod batch1_regression_tests {
             format!(
                 "GET /api/session?id=../etc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
             ),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\rb\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\x00b\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\x01b\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\x7fb\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET\t/api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Test: a\r\n\x00: b\r\nConnection: close\r\n\r\n"
+            ),
         ] {
             let (st, _) = simple_raw_http(srv.addr(), bad_req.as_bytes()).await;
             assert_eq!(st, 400, "expected 400 for malformed request: {bad_req:?}");
         }
+        // Valid HTAB in header value remains allowed per RFC 9110 §5.5.
+        let (st_htab, _) = simple_raw_http(
+            srv.addr(),
+            format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nX-Test: a\tb\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st_htab, 200);
 
         // 6. 204 No Content omits Content-Length & security headers present on JSON/204 responses.
         let mut s204 = TcpStream::connect(srv.addr()).await.unwrap();

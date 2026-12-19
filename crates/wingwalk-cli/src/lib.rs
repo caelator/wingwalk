@@ -12,7 +12,8 @@ use wingwalk_app::{AppLaunchArgs, LauncherError, run_app};
 use wingwalk_auth::{load_keys, verify_git_signed_head};
 use wingwalk_core::SystemClock;
 use wingwalk_core::config::{
-    CONFIG_SCHEMA_VERSION, WebAuthnMode, WingwalkConfig, detect_stack, stack_defaults,
+    CONFIG_SCHEMA_VERSION, MAX_TRUSTED_CONFIG_BYTES, WebAuthnMode, WingwalkConfig, detect_stack,
+    stack_defaults,
 };
 use wingwalk_core::crypto::random_hex;
 use wingwalk_core::migrate::{migrate_v1_config_dir, migrate_v1_wingwalk_toml};
@@ -578,6 +579,82 @@ fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_bounded_workspace_toml(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            ))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400_000;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            target_os = "linux"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CliError::Usage(format!(
+            "refusing to migrate non-regular or symlinked config: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TRUSTED_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_TRUSTED_CONFIG_BYTES {
+        return Err(CliError::Usage(format!(
+            "config file exceeds {MAX_TRUSTED_CONFIG_BYTES} byte limit: {}",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        CliError::Usage(format!(
+            "workspace config is not valid UTF-8 ({}): {e}",
+            path.display()
+        ))
+    })
+}
+
 fn format_warnings(warnings: &[String]) -> String {
     if warnings.is_empty() {
         return String::new();
@@ -713,10 +790,18 @@ pub fn execute_sync_command(cmd: &CliCommand) -> Result<String> {
                                 toml_path.display()
                             )));
                         }
-                        let raw = fs::read_to_string(&toml_path)?;
+                        let raw = read_bounded_workspace_toml(&toml_path)?;
                         let (migrated, warnings) = migrate_v1_wingwalk_toml(&raw)?;
+                        WingwalkConfig::from_toml_str(&migrated)?;
                         let warn_text = format_warnings(&warnings);
-                        if *dry_run {
+                        if migrated == raw {
+                            sections.push(format!(
+                                "migrate ({}): {} is already up to date (warnings={}){warn_text}",
+                                if *dry_run { "dry-run" } else { "workspace" },
+                                toml_path.display(),
+                                warnings.len()
+                            ));
+                        } else if *dry_run {
                             sections.push(format!(
                                 "migrate dry-run ({}): would migrate {} (warnings={}){warn_text}",
                                 ws.display(),
@@ -1150,7 +1235,7 @@ mod tests {
         ])
         .unwrap();
         let both_out = execute_sync_command(&both_cmd).unwrap();
-        assert!(both_out.contains("would migrate"));
+        assert!(both_out.contains("already up to date"));
         assert!(both_out.contains("would inspect"));
 
         // 4. `init --force` refuses symlink destinations (fail-closed).
@@ -1172,6 +1257,81 @@ mod tests {
             assert!(execute_sync_command(&init_cmd).is_err());
             assert_eq!(fs::read_to_string(&target).unwrap(), "# keep\n");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_workspace_is_noop_for_v2_and_rejects_oversized_or_invalid_toml() {
+        let dir = std::env::temp_dir().join(format!("ww-cli-ws-mig-v2-{}", random_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let ws_toml = dir.join("wingwalk.toml");
+        let v2_body = "schema_version = 2\n";
+        fs::write(&ws_toml, v2_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ws_toml, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let dry_cmd =
+            parse_cli_args(["migrate", "--workspace", dir.to_str().unwrap(), "--dry-run"]).unwrap();
+        let dry_out = execute_sync_command(&dry_cmd).unwrap();
+        assert!(
+            dry_out.contains("already up to date"),
+            "unexpected dry-run output: {dry_out}"
+        );
+        assert!(!dir.join(".wingwalk.toml.v1.bak").exists());
+
+        let apply_cmd = parse_cli_args(["migrate", "--workspace", dir.to_str().unwrap()]).unwrap();
+        let apply_out = execute_sync_command(&apply_cmd).unwrap();
+        assert!(
+            apply_out.contains("already up to date"),
+            "unexpected apply output: {apply_out}"
+        );
+        assert!(!dir.join(".wingwalk.toml.v1.bak").exists());
+        assert_eq!(fs::read_to_string(&ws_toml).unwrap(), v2_body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&ws_toml).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // Invalid migrated TOML fails validation before creating backup or rewriting file.
+        let bad_dir = dir.join("bad-v1");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let bad_toml = bad_dir.join("wingwalk.toml");
+        let bad_body = "[[streamed_targets]]\nframe_url = \"http://169.254.169.254/latest\"\n";
+        fs::write(&bad_toml, bad_body).unwrap();
+        let bad_apply =
+            parse_cli_args(["migrate", "--workspace", bad_dir.to_str().unwrap()]).unwrap();
+        assert!(execute_sync_command(&bad_apply).is_err());
+        assert!(!bad_dir.join(".wingwalk.toml.v1.bak").exists());
+        assert_eq!(fs::read_to_string(&bad_toml).unwrap(), bad_body);
+
+        // Oversized config file is rejected in both dry-run and apply modes.
+        let big_dir = dir.join("oversized");
+        fs::create_dir_all(&big_dir).unwrap();
+        fs::write(
+            big_dir.join("wingwalk.toml"),
+            vec![b'#'; MAX_TRUSTED_CONFIG_BYTES + 16],
+        )
+        .unwrap();
+        let big_dry = parse_cli_args([
+            "migrate",
+            "--workspace",
+            big_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(execute_sync_command(&big_dry).is_err());
+        let big_apply =
+            parse_cli_args(["migrate", "--workspace", big_dir.to_str().unwrap()]).unwrap();
+        assert!(execute_sync_command(&big_apply).is_err());
+        assert!(!big_dir.join(".wingwalk.toml.v1.bak").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

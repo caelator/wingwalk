@@ -646,6 +646,58 @@ fn validate_command_argv(label: &str, cmd: Option<&Vec<String>>) -> Result<()> {
     Ok(())
 }
 
+fn is_blocked_metadata_hostname(bare_lower: &str) -> bool {
+    matches!(
+        bare_lower,
+        "metadata"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "metadata.aws.internal"
+            | "metadata.azure.internal"
+            | "internal.cloudapp.net"
+    ) || bare_lower.ends_with(".metadata.google.internal")
+        || bare_lower.ends_with(".metadata.goog")
+        || bare_lower.ends_with(".instance-data")
+        || bare_lower.ends_with(".metadata.aws.internal")
+        || bare_lower.ends_with(".metadata.azure.internal")
+        || bare_lower.ends_with(".internal.cloudapp.net")
+}
+
+fn parse_noncanonical_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals: Vec<u32> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let val = if let Some(hex) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            if hex.is_empty() {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else if p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| (b'0'..=b'7').contains(&b))
+        {
+            u32::from_str_radix(p, 8).ok()?
+        } else if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse::<u32>().ok()?
+        } else {
+            return None;
+        };
+        vals.push(val);
+    }
+    let ip_u32 = match vals.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xff && *b <= 0xff_ffff => (a << 24) | b,
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(ip_u32))
+}
+
 fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_metadata_v4(v4),
@@ -654,10 +706,21 @@ fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
                 return is_blocked_metadata_v4(v4);
             }
             let segs = v6.segments();
-            // Unspecified `::`, link-local `fe80::/10`, AWS IPv6 IMDS `fd00:ec2::254`
+            // Unspecified `::`, link-local `fe80::/10`, deprecated site-local `fec0::/10`,
+            // AWS IPv6 IMDS `fd00:ec2::254`, IPv4-compatible `::a.b.c.d` (preserving `::1`),
+            // IPv4-translated `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`,
+            // 6to4 `2002::/16`, and Teredo `2001::/32`.
             v6.is_unspecified()
                 || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xffc0) == 0xfec0
                 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || (segs[0..6] == [0; 6] && !(segs[6] == 0 && segs[7] == 1))
+                || segs[0..6] == [0, 0, 0, 0, 0xffff, 0]
+                || (segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && (segs[2..6] == [0; 4] || segs[2] == 0x0001))
+                || segs[0] == 0x2002
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
         }
     }
 }
@@ -731,11 +794,28 @@ fn validate_streamed_frame_url(label: &str, raw: &str) -> Result<()> {
             return Err(CoreError::Config(format!("`{label}` cannot use port 0")));
         }
     }
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && is_blocked_metadata_ip(ip)
-    {
+    let bare = host.trim_end_matches('.').to_ascii_lowercase();
+    if bare.is_empty() || bare.len() > 253 {
         return Err(CoreError::Config(format!(
-            "`{label}` targets blocked link-local/metadata IP `{ip}`"
+            "`{label}` has invalid host `{host}`"
+        )));
+    }
+    if is_blocked_metadata_hostname(&bare) {
+        return Err(CoreError::Config(format!(
+            "`{label}` targets blocked cloud metadata host `{bare}`"
+        )));
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_blocked_metadata_ip(ip) {
+            return Err(CoreError::Config(format!(
+                "`{label}` targets blocked link-local/metadata IP `{ip}`"
+            )));
+        }
+        return Ok(());
+    }
+    if parse_noncanonical_ipv4(&bare).is_some() {
+        return Err(CoreError::Config(format!(
+            "`{label}` disallows non-canonical numeric IPv4 literal `{bare}`"
         )));
     }
     Ok(())
@@ -1053,6 +1133,67 @@ mod tests {
             .is_err()
         );
         assert!(WingwalkConfig::from_toml_str("[[streamed_targets]]\nframe_url = \"\"\n").is_err());
+
+        for bad_frame_url in [
+            "http://metadata/x",
+            "http://metadata.google.internal/x",
+            "http://sub.METADATA.GOOGLE.INTERNAL./x",
+            "http://metadata.goog/x",
+            "http://instance-data/x",
+            "http://metadata.aws.internal/x",
+            "http://metadata.azure.internal/x",
+            "http://vm.internal.cloudapp.net/x",
+            "http://2852039166/x",
+            "http://0xa9fea9fe/x",
+            "http://0251.0376.0251.0376/x",
+            "http://169.254.43518/x",
+            "http://0x7f.1/x",
+            "http://169.254.169.254./x",
+            "http://0.0.0.1/x",
+            "http://100.100.100.200/x",
+            "http://[::]/x",
+            "http://[fe80::1]/x",
+            "http://[fec0::1]/x",
+            "http://[feff::1]/x",
+            "http://[fd00:ec2::254]/x",
+            "http://[64:ff9b::169.254.169.254]/x",
+            "http://[64:ff9b::192.0.2.1]/x",
+            "http://[64:ff9b:1::1]/x",
+            "http://[::169.254.169.254]/x",
+            "http://[::192.0.2.1]/x",
+            "http://[::ffff:169.254.169.254]/x",
+            "http://[::ffff:0:169.254.169.254]/x",
+            "http://[::ffff:0:192.0.2.1]/x",
+            "http://[2002:a9fe:a9fe::]/x",
+            "http://[2002:c000:0201::]/x",
+            "http://[2001::a9fe:a9fe]/x",
+            "http://[2001::1]/x",
+            "http://./x",
+        ] {
+            assert!(
+                WingwalkConfig::from_toml_str(&format!(
+                    "[[streamed_targets]]\nframe_url = \"{bad_frame_url}\"\n"
+                ))
+                .is_err(),
+                "expected rejection for streamed frame_url `{bad_frame_url}`"
+            );
+        }
+        for good_frame_url in [
+            "http://127.0.0.1:18765/frame",
+            "http://[::1]:18765/frame",
+            "http://192.0.2.10:8080/frame",
+            "https://[2001:db8::1]:8443/stream",
+            "http://[::ffff:192.0.2.10]:8080/frame",
+            "https://tv.example.com/frame",
+        ] {
+            assert!(
+                WingwalkConfig::from_toml_str(&format!(
+                    "[[streamed_targets]]\nframe_url = \"{good_frame_url}\"\n"
+                ))
+                .is_ok(),
+                "expected valid streamed frame_url `{good_frame_url}` to be accepted"
+            );
+        }
 
         let valid = WingwalkConfig::from_toml_str(
             r#"
