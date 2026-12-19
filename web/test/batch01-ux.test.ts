@@ -321,6 +321,18 @@ test('F-010/F-012/F-013/F-014/F-018: Studio shell chrome, locked state, Select A
   });
   assert.equal(targetSlot['textContent'], 'Wingwalk (workspace-a)');
   assert.equal(targetSlot['title'], 'Wingwalk — /tmp/deep/runtime/workspace-a');
+  bar.update({
+    mode: 'idle',
+    executionMode: 'worktree',
+    targetLabel: 'workspace-a',
+    workspaceLabel: '/tmp/deep/runtime/workspace-a',
+    micLive: false,
+    watchLive: false,
+    simulated: false,
+    elapsedMs: 0,
+  });
+  assert.equal(targetSlot['textContent'], 'workspace-a');
+  assert.equal(targetSlot['title'], 'workspace-a — /tmp/deep/runtime/workspace-a');
 
   // RiskTieredApprovalCockpit humanizes phase & uses basename + tooltip on Impacted Files
   const cockpit = new RiskTieredApprovalCockpit(stubDoc, { onApprove: () => {}, onReject: () => {} });
