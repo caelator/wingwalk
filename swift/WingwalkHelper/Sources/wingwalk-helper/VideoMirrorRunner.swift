@@ -4,6 +4,7 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 import VideoToolbox
 import WingwalkHelperCore
 
@@ -651,15 +652,166 @@ private final class FragmentedMp4MirrorSession: NSObject, URLSessionDataDelegate
     }
 }
 
+private func resolveContentTypeIdentifier(mimeType: String?, url: URL) -> String {
+    if let mimeType {
+        let base = mimeType.split(separator: ";", maxSplits: 1)[0]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if let ut = UTType(mimeType: base), ut.conforms(to: .audiovisualContent) {
+            return ut.identifier
+        }
+    }
+    let ext = url.pathExtension.lowercased()
+    if !ext.isEmpty, let ut = UTType(filenameExtension: ext), ut.conforms(to: .audiovisualContent) {
+        return ut.identifier
+    }
+    return UTType.mpeg4Movie.identifier
+}
+
+/// Routes every `AVURLAsset` media/range request through `SeekableMediaFetcher` so HTTP redirects
+/// on GET/Range requests cannot bypass `BrowserNavigationPolicy` after HEAD preflight.
+private final class SeekableAssetResourceLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+    private let fetcher: SeekableMediaFetcher
+    private let lock = NSLock()
+    private var activeHandles: [ObjectIdentifier: SeekableMediaRequestHandle] = [:]
+
+    init(
+        policy: BrowserNavigationPolicy,
+        onSecurityFailure: @escaping @Sendable (SeekableVideoGuardError) -> Void
+    ) {
+        self.fetcher = SeekableMediaFetcher(
+            policy: policy,
+            onSecurityFailure: onSecurityFailure
+        )
+        super.init()
+    }
+
+    var securityFailure: SeekableVideoGuardError? {
+        fetcher.securityFailure
+    }
+
+    func invalidateAndCancel() {
+        lock.lock()
+        let handles = Array(activeHandles.values)
+        activeHandles.removeAll()
+        lock.unlock()
+        for handle in handles {
+            handle.cancel()
+        }
+        fetcher.invalidateAndCancel()
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+    ) -> Bool {
+        guard let customUrl = loadingRequest.request.url,
+              let originalUrl = SeekableVideoURLRewriter.toOriginalURL(customUrl)
+        else {
+            loadingRequest.finishLoading(
+                with: SeekableVideoGuardError.blocked(reason: "disallowed resource loader URL scheme")
+            )
+            return true
+        }
+
+        let contentInfo = loadingRequest.contentInformationRequest
+        let dataRequest = loadingRequest.dataRequest
+        let requestedOffset = dataRequest?.requestedOffset ?? 0
+        let requestedLength: Int64?
+        if let dataRequest {
+            if dataRequest.requestsAllDataToEndOfResource {
+                requestedLength = nil
+            } else {
+                requestedLength = Int64(max(0, dataRequest.requestedLength))
+            }
+        } else if contentInfo != nil {
+            requestedLength = 2
+        } else {
+            requestedLength = nil
+        }
+
+        let reqKey = ObjectIdentifier(loadingRequest)
+        let handle = fetcher.startRequest(
+            url: originalUrl,
+            requestedOffset: requestedOffset,
+            requestedLength: requestedLength,
+            onMetadata: { meta in
+                if let contentInfo {
+                    contentInfo.contentType = resolveContentTypeIdentifier(
+                        mimeType: meta.contentType,
+                        url: meta.finalURL
+                    )
+                    contentInfo.isByteRangeAccessSupported = meta.isByteRangeAccessSupported
+                    if let totalLen = meta.contentLength {
+                        contentInfo.contentLength = totalLen
+                    }
+                }
+            },
+            onData: { chunk in
+                dataRequest?.respond(with: chunk)
+            },
+            onComplete: { [weak self] result in
+                self?.removeHandle(for: reqKey)
+                switch result {
+                case .success:
+                    loadingRequest.finishLoading()
+                case .failure(let err):
+                    loadingRequest.finishLoading(with: err)
+                }
+            }
+        )
+
+        lock.lock()
+        activeHandles[reqKey] = handle
+        lock.unlock()
+        return true
+    }
+
+    func resourceLoader(
+        _ resourceLoader: AVAssetResourceLoader,
+        didCancel loadingRequest: AVAssetResourceLoadingRequest
+    ) {
+        let reqKey = ObjectIdentifier(loadingRequest)
+        lock.lock()
+        let handle = activeHandles.removeValue(forKey: reqKey)
+        lock.unlock()
+        handle?.cancel()
+    }
+
+    private func removeHandle(for key: ObjectIdentifier) {
+        lock.lock()
+        activeHandles.removeValue(forKey: key)
+        lock.unlock()
+    }
+}
+
 private func runSeekableVideoMirror(
     url: URL,
+    policy: BrowserNavigationPolicy,
     maxWidth: Int,
     fps: Int,
     startMs: Int64,
     control: VideoMirrorControl
 ) -> Int32 {
+    let customUrl: URL
+    do {
+        customUrl = try SeekableVideoURLRewriter.toCustomSchemeURL(url)
+    } catch {
+        fputs("wingwalk-helper video-mirror seekable URL rewrite failed: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
+
     let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    let asset = AVURLAsset(url: url)
+    let loaderQueue = DispatchQueue(label: "io.wingwalk.video-resource-loader")
+    let loader = SeekableAssetResourceLoader(policy: policy) { err in
+        fputs("wingwalk-helper video-mirror seekable SSRF guard blocked fetch: \(err.localizedDescription)\n", stderr)
+        control.markStopped()
+    }
+    defer { loader.invalidateAndCancel() }
+
+    let asset = AVURLAsset(url: customUrl)
+    asset.resourceLoader.setDelegate(loader, queue: loaderQueue)
+
     let item = AVPlayerItem(asset: asset)
     let pbAttrs: [String: any Sendable] = [
         kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -706,6 +858,7 @@ private func runSeekableVideoMirror(
                 }
             }
         } else if item.status == .failed {
+            player.pause()
             fputs("wingwalk-helper video-mirror AVPlayer failed: \(item.error?.localizedDescription ?? "unknown")\n", stderr)
             return 1
         }
@@ -714,81 +867,10 @@ private func runSeekableVideoMirror(
     }
 
     player.pause()
+    if loader.securityFailure != nil {
+        return 1
+    }
     return 0
-}
-
-/// Pre-flights HTTP redirects with `BrowserNavigationPolicy` so `AVURLAsset` cannot be bounced to
-/// metadata/RFC1918/loopback hosts via HTTP 30x redirects.
-private final class RedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let policy: BrowserNavigationPolicy
-    private let lock = NSLock()
-    private(set) var blockedReason: String?
-    private(set) var finalURL: URL
-
-    init(initialURL: URL, policy: BrowserNavigationPolicy) {
-        self.finalURL = initialURL
-        self.policy = policy
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        guard let nextUrl = request.url else {
-            completionHandler(nil)
-            return
-        }
-        switch policy.evaluate(nextUrl, isMainFrame: true) {
-        case .allow:
-            lock.lock()
-            finalURL = nextUrl
-            lock.unlock()
-            completionHandler(request)
-        case .block(let reason):
-            lock.lock()
-            blockedReason = "blocked redirect to \(nextUrl.absoluteString): \(reason)"
-            lock.unlock()
-            completionHandler(nil)
-        }
-    }
-
-    func snapshot() -> (url: URL, blocked: String?) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (finalURL, blockedReason)
-    }
-}
-
-private func preflightSeekableRedirects(url: URL, policy: BrowserNavigationPolicy) -> Result<URL, Error> {
-    let delegate = RedirectGuardDelegate(initialURL: url, policy: policy)
-    let cfg = URLSessionConfiguration.ephemeral
-    cfg.timeoutIntervalForRequest = 8.0
-    cfg.urlCache = nil
-    let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-    defer { session.invalidateAndCancel() }
-
-    var req = URLRequest(url: url)
-    req.httpMethod = "HEAD"
-    req.cachePolicy = .reloadIgnoringLocalCacheData
-    let sem = DispatchSemaphore(value: 0)
-    let task = session.dataTask(with: req) { _, _, _ in
-        sem.signal()
-    }
-    task.resume()
-    _ = sem.wait(timeout: .now() + 8.0)
-    task.cancel()
-
-    let snap = delegate.snapshot()
-    if let blocked = snap.blocked {
-        return .failure(NSError(domain: "WingwalkVideoMirror", code: 403, userInfo: [NSLocalizedDescriptionKey: blocked]))
-    }
-    if case .block(let reason) = policy.evaluate(snap.url, isMainFrame: true) {
-        return .failure(NSError(domain: "WingwalkVideoMirror", code: 403, userInfo: [NSLocalizedDescriptionKey: reason]))
-    }
-    return .success(snap.url)
 }
 
 func runVideoMirror(args: [String]) -> Int32 {
@@ -844,6 +926,7 @@ func runVideoMirror(args: [String]) -> Int32 {
         startVideoMirrorStdinLoop(control: control)
         return runSeekableVideoMirror(
             url: resolvedUrl,
+            policy: policy,
             maxWidth: maxWidth,
             fps: fps,
             startMs: startMs,
