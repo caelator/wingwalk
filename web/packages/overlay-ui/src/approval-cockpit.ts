@@ -119,7 +119,8 @@ export class RiskTieredApprovalCockpit {
     tierBadge.textContent = riskTierLabel(vm.riskTier);
 
     const status = this.doc.createElement('strong');
-    status.textContent = `${repair.phase}: ${repair.statusLine}`;
+    const phase = repair.phase.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+    status.textContent = `${phase}: ${repair.statusLine}`;
 
     header.append(status, tierBadge);
     this.root.appendChild(header);
@@ -130,7 +131,9 @@ export class RiskTieredApprovalCockpit {
       filesBox.className = 'ww-card';
       filesBox.dataset['section'] = 'files';
       const fTitle = this.doc.createElement('strong');
-      fTitle.textContent = `Impacted Files (${vm.files.length}) · ${vm.workspacePath}`;
+      const wsBase = vm.workspacePath.split('/').filter(Boolean).pop() || vm.workspacePath;
+      fTitle.textContent = `Impacted Files (${vm.files.length}) · ${wsBase}`;
+      fTitle.title = vm.workspacePath;
       filesBox.appendChild(fTitle);
       for (const f of vm.files) {
         const tags: string[] = [];

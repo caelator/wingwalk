@@ -6,9 +6,10 @@
 }
 
 body {
-  margin: 0;
+  margin: 0 auto;
   padding: var(--ww-space-3, 12px);
   width: 320px;
+  max-width: 100%;
   background: var(--ww-bg-canvas);
   color: var(--ww-text-primary);
   font-family: var(--ww-font-sans);
@@ -66,6 +67,12 @@ body {
   border-color: var(--ww-warning);
 }
 
+.ww-pill.err {
+  background: var(--ww-danger-soft);
+  color: var(--ww-danger-soft-fg);
+  border-color: var(--ww-danger);
+}
+
 .ww-pop-card {
   display: flex;
   flex-direction: column;
@@ -84,10 +91,10 @@ body {
 
 .ww-pop-input {
   width: 100%;
-  min-height: 36px;
-  padding: 6px 8px;
+  min-height: var(--ww-target-touch, 44px);
+  padding: 8px 10px;
   border-radius: var(--ww-radius-sm, 6px);
-  border: 1px solid var(--ww-border-subtle);
+  border: 1px solid var(--ww-border-strong);
   background: var(--ww-bg-input);
   color: var(--ww-text-primary);
   font-family: var(--ww-font-mono);
@@ -102,8 +109,8 @@ body {
 .ww-pop-btn {
   appearance: none;
   flex: 1 1 auto;
-  min-height: 36px;
-  padding: 6px 10px;
+  min-height: var(--ww-target-touch, 44px);
+  padding: 8px 10px;
   border-radius: var(--ww-radius-sm, 6px);
   border: 1px solid var(--ww-border-strong);
   background: var(--ww-bg-elevated);
@@ -112,6 +119,11 @@ body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  transition: background var(--ww-motion-fast, 120ms) ease, border-color var(--ww-motion-fast, 120ms) ease;
+}
+
+.ww-pop-btn:hover:not(:disabled) {
+  border-color: var(--ww-focus-ring);
 }
 
 .ww-pop-btn.primary {
@@ -120,16 +132,30 @@ body {
   border-color: var(--ww-accent);
 }
 
+.ww-pop-btn.primary:hover:not(:disabled) {
+  background: var(--ww-accent-hover);
+  border-color: var(--ww-accent-hover);
+}
+
 .ww-pop-btn.danger {
   background: var(--ww-danger);
   color: var(--ww-danger-fg);
   border-color: var(--ww-danger);
 }
 
+.ww-pop-btn:disabled {
+  cursor: not-allowed;
+  background: var(--ww-bg-canvas);
+  color: var(--ww-text-muted);
+  border-color: var(--ww-border-subtle);
+  opacity: 0.82;
+}
+
 .ww-pop-status {
   margin: 0;
-  padding: 6px 8px;
+  padding: 8px 10px;
   border-radius: var(--ww-radius-sm, 6px);
+  border: 1px solid var(--ww-border-subtle);
   background: var(--ww-info-soft);
   color: var(--ww-info-soft-fg);
   font-size: 12px;
@@ -139,9 +165,11 @@ body {
 .ww-pop-status[data-tone='error'] {
   background: var(--ww-danger-soft);
   color: var(--ww-danger-soft-fg);
+  border-color: var(--ww-danger);
 }
 
 .ww-pop-status[data-tone='success'] {
   background: var(--ww-success-soft);
   color: var(--ww-success-soft-fg);
+  border-color: var(--ww-success);
 }

@@ -5,11 +5,17 @@
   box-sizing: border-box;
 }
 
-html,
-body {
+html {
   margin: 0;
   padding: 0;
+  height: 100%;
+}
+
+body {
+  margin: 0;
   min-height: 100vh;
+  min-height: 100dvh;
+  padding: var(--ww-space-4, 16px);
   background: var(--ww-bg-canvas);
   color: var(--ww-text-primary);
   font-family: var(--ww-font-sans);
@@ -17,7 +23,6 @@ body {
   line-height: var(--ww-text-body-lh, 19px);
   display: grid;
   place-items: center;
-  padding: var(--ww-space-4, 16px);
 }
 
 [hidden] {
@@ -143,16 +148,80 @@ dd {
   border-color: var(--ww-success);
 }
 
-#enrollment label { display: block; margin: 1rem 0; }
+#status a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.ww-return-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: var(--ww-target-touch, 44px);
+  padding: 10px 16px;
+  border-radius: var(--ww-radius-md, 8px);
+  border: 1px solid var(--ww-border-strong);
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-primary);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.ww-return-link:hover {
+  border-color: var(--ww-focus-ring);
+}
+
+#enrollment {
+  display: grid;
+  gap: var(--ww-space-3, 12px);
+}
+
+#enrollment label {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  font-size: var(--ww-text-label-size, 12px);
+  font-weight: 600;
+  color: var(--ww-text-secondary);
+}
+
 #enrollment input:not([type=checkbox]) {
   display: block;
-  box-sizing: border-box;
   width: 100%;
-  padding: .6rem;
-  margin-top: .4rem;
+  min-height: var(--ww-target-touch, 44px);
+  padding: 10px 12px;
   font: inherit;
-  border: 1px solid currentColor;
-  border-radius: 6px;
-  background: inherit;
-  color: inherit;
+  font-weight: 400;
+  border: 1px solid var(--ww-border-strong);
+  border-radius: var(--ww-radius-sm, 6px);
+  background: var(--ww-bg-input);
+  color: var(--ww-text-primary);
+}
+
+#enrollment input:not([type=checkbox]):disabled {
+  background: var(--ww-bg-canvas);
+  color: var(--ww-text-muted);
+  border-color: var(--ww-border-subtle);
+  cursor: not-allowed;
+}
+
+#enrollment label.ww-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--ww-target-touch, 44px);
+  font-weight: 500;
+  color: var(--ww-text-primary);
+  cursor: pointer;
+}
+
+#enrollment input[type=checkbox] {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--ww-accent);
 }

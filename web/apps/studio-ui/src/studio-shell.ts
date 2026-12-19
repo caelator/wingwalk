@@ -321,7 +321,9 @@ export class WingwalkStudioShell {
   readonly renderUndo: (page: UndoPage | null, enabled: boolean) => void;
   readonly renderJobs: (jobs: readonly StudioJob[] | null, unavailable?: boolean) => void;
   private readonly authBannerEl: HTMLDivElement;
+  private readonly authHintEl: HTMLSpanElement;
   private readonly authTokenInput: HTMLInputElement;
+  private readonly mainEl: HTMLElement;
 
   // Cockpit elements
   private readonly targetKvGrid: HTMLDivElement;
@@ -469,11 +471,13 @@ export class WingwalkStudioShell {
     this.bannerEl.appendChild(this.bannerTextEl);
 
     // Optional Auth Unlock bar (shown cleanly on HTTP 401)
-    this.authBannerEl = element('div', 'ww-banner warn');
+    this.authBannerEl = element('div', 'ww-banner warn ww-auth-banner');
     this.authBannerEl.hidden = true;
     const authRow = element('form', 'ww-auth-row');
     const authMsg = doc.createElement('span');
     authMsg.textContent = 'Bridge authentication required:';
+    this.authHintEl = element('span', 'ww-auth-hint');
+    this.authHintEl.hidden = true;
     this.authTokenInput = element('input', 'ww-input');
     this.authTokenInput.type = 'password';
     this.authTokenInput.placeholder = 'Paste session/bridge bearer token…';
@@ -494,7 +498,7 @@ export class WingwalkStudioShell {
     enroll.type = 'button';
     enroll.addEventListener('click', () => callbacks.onEnrollKey?.());
     authRow.append(authMsg, this.authTokenInput, authSubmit, authCeremonyBtn, enroll);
-    this.authBannerEl.appendChild(authRow);
+    this.authBannerEl.append(authRow, this.authHintEl);
 
     const activity = element('details', 'ww-jobs');
     const summary = element('summary', 'ww-jobs-heading');
@@ -797,6 +801,8 @@ export class WingwalkStudioShell {
     this.selectAreaBtn.type = 'button';
     this.selectAreaBtn.dataset['testid'] = 'select-area-btn';
     this.selectAreaBtn.textContent = 'Select Area';
+    this.selectAreaBtn.disabled = true;
+    this.selectAreaBtn.title = 'Connect a live surface to select a region';
     this.selectAreaBtn.addEventListener('click', () => this.toggleSelectArea());
     selectHead.append(selectTitle, this.selectAreaBtn);
 
@@ -1287,7 +1293,7 @@ export class WingwalkStudioShell {
 
     const metricsCard = element('div', 'ww-card');
     const metricsHead = element('div', 'ww-card-head');
-    const metricsTitle = element('h2', 'ww-card-title', 'Live Bridge Telemetry (/api/metrics)');
+    const metricsTitle = element('h2', 'ww-card-title', 'Live Bridge Telemetry');
     const refreshMetricsBtn = element('button', 'ww-btn', 'Refresh Metrics');
     refreshMetricsBtn.type = 'button';
     refreshMetricsBtn.addEventListener('click', () => callbacks.onRefreshMetrics?.());
@@ -1302,10 +1308,10 @@ export class WingwalkStudioShell {
     cliCard.append(cliTitle, this.detectedClisEl);
 
     const guardrailsLeft = element('div', 'ww-col');
-    guardrailsLeft.append(profileCard, policyCard);
+    guardrailsLeft.append(profileCard, metricsCard);
 
     const guardrailsRight = element('div', 'ww-col');
-    guardrailsRight.append(cliCard, metricsCard);
+    guardrailsRight.append(cliCard, policyCard);
 
     guardrailsGrid.append(guardrailsLeft, guardrailsRight);
     guardrailsPanel.append(guardrailsGrid);
@@ -1314,10 +1320,10 @@ export class WingwalkStudioShell {
     this.panels.set('threads_diff', threadsPanel);
     this.panels.set('project_guardrails', guardrailsPanel);
 
-    const main = element('main', 'ww-col');
-    main.append(cockpitPanel, threadsPanel, guardrailsPanel);
+    this.mainEl = element('main', 'ww-col');
+    this.mainEl.append(cockpitPanel, threadsPanel, guardrailsPanel);
 
-    shell.append(header, nav, main);
+    shell.append(header, nav, this.mainEl);
     this.root = shell;
     this.setWorkspace('cockpit');
     this.renderWatchEvents([]);
@@ -1393,9 +1399,21 @@ export class WingwalkStudioShell {
     this.clearApproval();
   }
 
-  setAuthRequired(required: boolean): void {
+  setAuthRequired(required: boolean, hint?: string): void {
     this.authBannerEl.hidden = !required;
+    this.authHintEl.textContent = hint ?? '';
+    this.authHintEl.hidden = !required || !hint;
     this.lockButton.hidden = required;
+    this.quickWatchBtn.disabled = required;
+    if (required) {
+      this.root.dataset['wwLocked'] = '1';
+      this.mainEl.setAttribute('inert', '');
+      this.mainEl.setAttribute('aria-disabled', 'true');
+    } else {
+      delete this.root.dataset['wwLocked'];
+      this.mainEl.removeAttribute?.('inert');
+      this.mainEl.removeAttribute?.('aria-disabled');
+    }
   }
 
   setExplainBusy(busy: boolean): void {
@@ -1475,7 +1493,7 @@ export class WingwalkStudioShell {
       status.mutationsEnabled ? 'Enabled (Worktree Gated)' : 'Read-Only'
     );
     addKvItem(this.doc, this.targetKvGrid, 'Protocol', `v${status.protocolVersion}`);
-    if (!this.profilePathInput.value && status.workspacePath && status.workspacePath !== '—') {
+    if ((!this.profilePathInput.value || this.profilePathInput.value === '.') && status.workspacePath && status.workspacePath !== '—' && status.workspacePath !== '.') {
       this.profilePathInput.value = status.workspacePath;
     }
   }
@@ -1567,6 +1585,11 @@ export class WingwalkStudioShell {
 
   updateSurfaceState(state: StudioSurfaceStateView): void {
     this.surfaceDisconnectBtn.disabled = !state.connected;
+    this.selectAreaBtn.disabled = !state.connected;
+    this.selectAreaBtn.title = state.connected
+      ? 'Drag inside the viewport to capture a region'
+      : 'Connect a live surface to select a region';
+    if (!state.connected && this.selectAreaActive) this.toggleSelectArea(false);
     this.surfaceConnectBtn.textContent = state.connected ? 'Reconnect' : 'Connect';
     this.frameNaturalW = state.width;
     this.frameNaturalH = state.height;
@@ -1771,8 +1794,8 @@ export class WingwalkStudioShell {
     addKvItem(this.doc, this.metricsKvGrid, 'API Requests', String(m.apiRequestsTotal));
     addKvItem(this.doc, this.metricsKvGrid, 'Errors Total', String(m.errorsTotal));
     addKvItem(this.doc, this.metricsKvGrid, 'Active Profile', m.activeProfile);
-    addKvItem(this.doc, this.metricsKvGrid, 'Watch Live', m.watchLive ? 'true' : 'false');
-    addKvItem(this.doc, this.metricsKvGrid, 'Mic Live', m.micLive ? 'true' : 'false');
+    addKvItem(this.doc, this.metricsKvGrid, 'Watch Live', m.watchLive ? 'Live' : 'Off');
+    addKvItem(this.doc, this.metricsKvGrid, 'Mic Live', m.micLive ? 'Live' : 'Off');
     addKvItem(this.doc, this.metricsKvGrid, 'Frame Telemetry', m.frameTelemetry);
   }
 }

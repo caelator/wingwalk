@@ -121,6 +121,15 @@ body {
   font-family: var(--ww-font-mono);
 }
 
+.ww-slot[data-slot='target'] {
+  display: inline-block;
+  max-width: min(320px, 100%);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
 .ww-sensor-mic-live {
   background: var(--ww-sensor-mic-live-bg);
   color: var(--ww-sensor-mic-live-fg);
@@ -186,15 +195,22 @@ body {
 .ww-jobs-heading {
   cursor: pointer;
   color: var(--ww-text-primary);
-  padding-block: 4px;
+  padding-block: 6px;
+}
+
+.ww-jobs > .ww-btn {
+  margin-top: 6px;
+  margin-right: 8px;
 }
 
 .ww-job-list {
   list-style: none;
   margin: 0 0 8px;
-  padding: 0;
+  padding: 0 0 24px;
   max-height: min(32vh, 270px);
   overflow: auto;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
 }
 
 .ww-job {
@@ -253,13 +269,30 @@ body {
   border-color: var(--ww-success);
 }
 
+.ww-auth-banner {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
 .ww-auth-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--ww-space-2, 8px);
-  flex: 1 1 260px;
   min-width: 0;
+}
+
+.ww-auth-hint {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ww-studio-shell[data-ww-locked='1'] main {
+  opacity: 0.48;
+  pointer-events: none;
+  user-select: none;
+  filter: saturate(0.45);
 }
 
 /* WAI-ARIA Tablist */
@@ -323,16 +356,6 @@ body {
   border-color: var(--ww-focus-ring);
 }
 
-.ww-btn:disabled,
-.ww-btn[aria-disabled='true'] {
-  opacity: 0.45;
-  cursor: not-allowed;
-  background: var(--ww-bg-elevated);
-  color: var(--ww-text-muted);
-  border-color: var(--ww-border-subtle);
-  filter: grayscale(0.4);
-}
-
 .ww-stage-helper {
   margin: 0;
 }
@@ -363,6 +386,21 @@ body {
   background: transparent;
   border-color: var(--ww-border-subtle);
   color: var(--ww-text-secondary);
+}
+
+.ww-btn.primary:disabled,
+.ww-btn.warn:disabled,
+.ww-btn.danger:disabled,
+.ww-btn.ghost:disabled,
+.ww-btn:disabled,
+.ww-btn[aria-disabled='true'] {
+  opacity: 0.85;
+  cursor: not-allowed;
+  background: var(--ww-bg-canvas);
+  color: var(--ww-text-muted);
+  border-color: var(--ww-border-subtle);
+  filter: none;
+  box-shadow: none;
 }
 
 .ww-input,
@@ -702,9 +740,27 @@ body {
 }
 
 .ww-file-input {
-  max-width: 240px;
+  max-width: 100%;
   font-size: 12px;
   color: var(--ww-text-secondary);
+}
+
+.ww-file-input::file-selector-button {
+  appearance: none;
+  min-height: var(--ww-standard-hit, 32px);
+  padding: 6px 12px;
+  margin-right: 10px;
+  border-radius: var(--ww-radius-sm, 6px);
+  border: 1px solid var(--ww-border-strong);
+  background: var(--ww-bg-elevated);
+  color: var(--ww-text-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ww-file-input::file-selector-button:hover {
+  border-color: var(--ww-focus-ring);
 }
 
 .ww-scrubber-row {
@@ -712,6 +768,12 @@ body {
   align-items: center;
   gap: var(--ww-space-2, 8px);
   min-width: 0;
+}
+
+.ww-scrubber-row .ww-mono {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Unified Diff Viewer (strictly contained horizontal scroll!) */
@@ -766,6 +828,26 @@ body {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .ww-safety-bar {
+    gap: 6px;
+    padding: 6px 8px;
+  }
+
+  .ww-slot[data-slot='target'] {
+    max-width: 100%;
+  }
+
+  summary.ww-jobs-heading {
+    display: list-item;
+    min-height: var(--ww-target-touch, 44px);
+    padding-block: 11px;
+  }
+
+  .ww-file-input,
+  .ww-file-input::file-selector-button {
+    min-height: var(--ww-target-touch, 44px);
+  }
+
   .ww-btn,
   .ww-tab,
   .ww-input,
@@ -787,11 +869,18 @@ body {
 
   .ww-tablist {
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
   }
 
   .ww-tab {
     width: 100%;
+    min-width: 0;
+    padding: 6px 6px;
+    font-size: 12px;
+    line-height: 1.2;
     text-align: center;
+    white-space: normal;
+    overflow-wrap: break-word;
   }
 }

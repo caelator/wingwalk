@@ -28,8 +28,18 @@ interface PopupStatusResult {
   readonly error?: string;
 }
 
+export function hasExtensionRuntime(api: unknown): boolean {
+  if (!api || typeof api !== 'object') return false;
+  const rec = api as { runtime?: { sendMessage?: unknown }; tabs?: { query?: unknown } };
+  return typeof rec.runtime?.sendMessage === 'function' && typeof rec.tabs?.query === 'function';
+}
+
 function callBg<T>(msg: Record<string, unknown>): Promise<T> {
   return new Promise((resolve, reject) => {
+    if (!hasExtensionRuntime(typeof chrome !== 'undefined' ? chrome : undefined)) {
+      reject(new Error('Open Wingwalk from the browser extension toolbar popup.'));
+      return;
+    }
     chrome.runtime.sendMessage(msg, (resp) => {
       if (!resp || !resp.ok) reject(new Error(resp?.error ?? 'Bridge unreachable'));
       else resolve(resp.result as T);
@@ -38,6 +48,7 @@ function callBg<T>(msg: Record<string, unknown>): Promise<T> {
 }
 
 async function getActiveTabOrigin(): Promise<string> {
+  if (!hasExtensionRuntime(typeof chrome !== 'undefined' ? chrome : undefined)) return '';
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
   if (!tab?.url || !/^https?:\/\//i.test(tab.url)) return '';
   try {
@@ -116,7 +127,7 @@ export function mountPopupUi(doc: Document, root: HTMLElement): void {
   unlockBtn.textContent = 'Unlock';
   const lockBtn = doc.createElement('button');
   lockBtn.type = 'button';
-  lockBtn.className = 'ww-pop-btn danger';
+  lockBtn.className = 'ww-pop-btn';
   lockBtn.textContent = 'Lock';
   lockBtn.hidden = true;
   cfgRow.append(saveBtn, unlockBtn, lockBtn);
@@ -183,7 +194,7 @@ export function mountPopupUi(doc: Document, root: HTMLElement): void {
       if (st.error) setNotice(st.error, 'info');
     } catch (err) {
       pill.textContent = 'Error';
-      pill.className = 'ww-pill warn';
+      pill.className = 'ww-pill err';
       setNotice(err instanceof Error ? err.message : String(err), 'error');
     }
   };
@@ -229,15 +240,39 @@ export function mountPopupUi(doc: Document, root: HTMLElement): void {
   void refreshStatus();
 }
 
+function mountUnavailableNotice(doc: Document, root: HTMLElement): void {
+  const wrap = doc.createElement('div');
+  wrap.className = 'ww-pop';
+  const head = doc.createElement('div');
+  head.className = 'ww-pop-head';
+  const title = doc.createElement('h1');
+  title.className = 'ww-pop-title';
+  title.textContent = 'Wingwalk';
+  const pill = doc.createElement('span');
+  pill.className = 'ww-pill';
+  pill.textContent = 'Preview';
+  head.append(title, pill);
+  const msg = doc.createElement('p');
+  msg.className = 'ww-pop-status';
+  msg.setAttribute('role', 'status');
+  msg.textContent = 'Open Wingwalk from the Chrome extension toolbar popup to inspect tabs and unlock your local session.';
+  wrap.append(head, msg);
+  root.replaceChildren(wrap);
+}
+
 function autoMountPopup(): void {
-  if (typeof document === 'undefined' || typeof chrome === 'undefined') return;
+  if (typeof document === 'undefined') return;
   const root = document.getElementById('popup-root');
   if (!root || root.dataset['wwPopupMounted'] === '1') return;
   root.dataset['wwPopupMounted'] = '1';
+  if (!hasExtensionRuntime(typeof chrome !== 'undefined' ? chrome : undefined)) {
+    mountUnavailableNotice(document, root);
+    return;
+  }
   mountPopupUi(document, root);
 }
 
-if (typeof document !== 'undefined' && typeof chrome !== 'undefined') {
+if (typeof document !== 'undefined') {
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', autoMountPopup, { once: true });
   } else {

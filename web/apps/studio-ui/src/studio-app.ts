@@ -560,6 +560,7 @@ export class StudioAppController {
   #watchStartedAtMs = 0;
   #watchSeq = 0;
   #sseConnected = false;
+  #authRequired = false;
   #connectionLabel = 'Connecting…';
   #lastUpdatedMs = 0;
   #lastErrorSummary = '';
@@ -744,14 +745,16 @@ export class StudioAppController {
       await this.#performHandshake(cfg.bridgeToken ?? '');
       this.#sessionToken = cfg.bridgeToken ?? '';
       if (!this.#sessionToken) {
-        this.shell.setAuthRequired(true);
-        this.#syncTargetStatus('Auth Required');
-        if (cfg.enrollmentRequired) {
-          this.shell.showStatus(cfg.enrollmentReady
+        this.#authRequired = true;
+        const hint = cfg.enrollmentRequired
+          ? cfg.enrollmentReady
             ? `Enroll a security key with the code in ${cfg.enrollmentFile || 'the local file shown at launch'}. Then select WebAuthn Unlock.`
-            : 'Enrollment requires attestation trust settings. Configure trust, restart Wingwalk, then enroll.',
-            'warn');
-        }
+            : 'Enrollment requires attestation trust settings. Configure trust, restart Wingwalk, then enroll.'
+          : undefined;
+        this.shell.setAuthRequired(true, hint);
+        this.#syncChrome();
+        this.#syncTargetStatus('Auth Required');
+        this.#syncFreshness();
         return;
       }
       await this.#refreshAll();
@@ -778,8 +781,10 @@ export class StudioAppController {
     try {
       await this.#performHandshake();
       if (!this.#sessionToken) {
+        this.#authRequired = true;
         this.shell.setAuthRequired(true);
         this.#syncTargetStatus('Auth Required');
+        this.#syncFreshness();
         return;
       }
       await this.#refreshAll();
@@ -807,6 +812,10 @@ export class StudioAppController {
   }
 
   #syncFreshness(): void {
+    if (this.#authRequired) {
+      this.shell.updateFreshness('Locked', false, false);
+      return;
+    }
     if (this.#sseReconnectInfo) {
       this.shell.updateFreshness(this.#sseReconnectInfo, true, true);
       return;
@@ -926,8 +935,10 @@ export class StudioAppController {
     this.shell.clearPrivateInputs();
     this.shell.updateMetrics(normalizeMetrics({}));
     this.#renderSessionsView();
+    this.#authRequired = true;
     this.#syncTargetStatus('Auth Required');
     this.shell.setAuthRequired(true);
+    this.#syncFreshness();
   }
 
   #connectSse(): void {
@@ -1103,6 +1114,7 @@ export class StudioAppController {
         this.shell.showStatus(`${msg} — click Retry to reconnect.`, 'warn');
         return;
       }
+      this.#authRequired = false;
       this.shell.setAuthRequired(false);
       const data = asRec(res.data);
       this.#mutationsEnabled = pickBool(data, this.#mutationsEnabled, 'mutationsEnabled', 'mutations_enabled');

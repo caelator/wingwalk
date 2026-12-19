@@ -204,10 +204,18 @@ export async function mountAuthCeremonyPage(
   try {
     viewState = await ctrl.init(cid);
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    if (actionBtn) actionBtn.disabled = true;
+    const raw = err instanceof Error ? err.message : String(err);
+    const reason = raw.replace(/^([^:]{2,24}):\s*(?=.*\1)/i, '').replace(/\.+$/, '');
+    const sub = doc.getElementById('subtitle');
+    if (sub) sub.hidden = true;
+    if (actionBtn) {
+      actionBtn.disabled = true;
+      actionBtn.hidden = true;
+    }
+    const ret = doc.getElementById('returnLink');
+    if (ret) ret.hidden = false;
     setStatus(
-      `Unable to load verification challenge: ${reason}. Return to Wingwalk Studio or the extension and retry the action to issue a fresh challenge.`,
+      `Unable to load verification challenge: ${reason}. Return to Wingwalk Studio or the extension and retry to issue a fresh challenge.`,
       'error'
     );
     return ctrl;
@@ -295,7 +303,17 @@ function mountEnrollment(doc: Document, btn: HTMLButtonElement): void {
   btn.textContent = 'Enroll key';
   status.textContent = 'Have your security key or platform passkey ready.';
   if (location.hostname !== 'localhost') {
-    status.textContent = 'Open this page on localhost to enroll.';
+    status.dataset['tone'] = 'warn';
+    const warn = resolveWebAuthnRpId(location.hostname).warning;
+    status.textContent = warn || 'Open this page on localhost to enroll.';
+    if (location.hostname === '127.0.0.1' || location.hostname === '::1') {
+      const u = new URL(location.href);
+      u.hostname = 'localhost';
+      const a = doc.createElement('a');
+      a.href = u.href;
+      a.textContent = 'Open on localhost';
+      status.append(' ', a);
+    }
     return;
   }
   additional.addEventListener('change', () => {

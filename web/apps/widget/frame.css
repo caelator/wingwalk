@@ -1,6 +1,189 @@
-body { margin: 0; font: 15px/1.4 system-ui, sans-serif; color: #f2f6fa; }
-button, a { color: #071325; background: #83beff; border: 0; font: inherit; font-weight: 700; cursor: pointer; }
-button { position: fixed; right: 4px; bottom: 4px; border-radius: 50%; width: 56px; height: 56px; }
-main { background: #121c2a; border-radius: 16px; padding: 18px; overflow-wrap: anywhere; }
-textarea { display: block; box-sizing: border-box; width: 100%; background: #0a121e; color: inherit; padding: 8px; margin-top: 6px; font: inherit; border-radius: 8px; resize: none; }
-a { padding: 8px 12px; display: inline-block; border-radius: 8px; text-decoration: none; }
+:root {
+  color-scheme: dark;
+  --ww-bg-panel: #131824;
+  --ww-bg-input: #090C12;
+  --ww-text-primary: #F3F6FA;
+  --ww-text-secondary: #B6C2D6;
+  --ww-text-muted: #8F9FB8;
+  --ww-accent: #2563EB;
+  --ww-accent-hover: #1D4ED8;
+  --ww-accent-fg: #FFFFFF;
+  --ww-border-subtle: #263046;
+  --ww-border-strong: #637599;
+  --ww-focus-ring: #60A5FA;
+  --ww-shadow-md: 0 12px 28px rgba(0, 0, 0, 0.34);
+  --ww-shadow-launcher: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --ww-bg-panel: #FFFFFF;
+    --ww-bg-input: #F6F8FB;
+    --ww-text-primary: #0F172A;
+    --ww-text-secondary: #334155;
+    --ww-text-muted: #4B5A70;
+    --ww-accent: #2563EB;
+    --ww-accent-hover: #1D4ED8;
+    --ww-accent-fg: #FFFFFF;
+    --ww-border-subtle: #D5DDE8;
+    --ww-border-strong: #64748B;
+    --ww-focus-ring: #1D4ED8;
+    --ww-shadow-md: 0 12px 28px rgba(15, 23, 42, 0.16);
+    --ww-shadow-launcher: 0 6px 18px rgba(15, 23, 42, 0.24);
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: transparent;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-end;
+  gap: 12px;
+  padding: 4px;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  color: var(--ww-text-primary);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ww-focus-ring);
+  outline-offset: 2px;
+}
+
+#toggle {
+  flex-shrink: 0;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--ww-border-subtle);
+  border-radius: 50%;
+  background: var(--ww-accent);
+  color: var(--ww-accent-fg);
+  font: inherit;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: var(--ww-shadow-launcher);
+  transition: background 120ms ease, transform 120ms ease;
+}
+
+#toggle:hover:not(:disabled) {
+  background: var(--ww-accent-hover);
+  transform: translateY(-1px);
+}
+
+#toggle:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+main {
+  order: -1;
+  width: 100%;
+  max-height: calc(100vh - 76px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--ww-border-strong);
+  background: var(--ww-bg-panel);
+  color: var(--ww-text-primary);
+  box-shadow: var(--ww-shadow-md);
+  overflow-wrap: anywhere;
+}
+
+.ww-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.ww-site {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ww-text-secondary);
+}
+
+.ww-site-label {
+  font-weight: 600;
+  color: var(--ww-text-muted);
+}
+
+#site {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--ww-text-primary);
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ww-text-secondary);
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--ww-border-strong);
+  border-radius: 8px;
+  background: var(--ww-bg-input);
+  color: var(--ww-text-primary);
+  font: inherit;
+  font-weight: 400;
+  resize: none;
+}
+
+textarea:focus {
+  outline: 2px solid var(--ww-focus-ring);
+  outline-offset: 1px;
+  border-color: var(--ww-focus-ring);
+}
+
+.ww-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ww-text-muted);
+}
+
+a#open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--ww-accent);
+  color: var(--ww-accent-fg);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background 120ms ease;
+}
+
+a#open:hover {
+  background: var(--ww-accent-hover);
+}

@@ -91,6 +91,10 @@ export function defineSandboxedWidgetElement(defaultBridgeOriginRaw?: string): v
         if (parsed.type === 'RESIZE_FRAME') {
           this.iframe.style.width = `${parsed.width}px`;
           this.iframe.style.height = `${parsed.height}px`;
+          this.iframe.style.opacity = '1';
+          this.iframe.style.visibility = 'visible';
+          this.iframe.style.pointerEvents = 'auto';
+          this.iframe.removeAttribute?.('aria-hidden');
         } else if (parsed.type === 'SET_WATCH_ACTIVE') {
           this.dataset['wwWatchActive'] = parsed.active ? '1' : '0';
           if (typeof CustomEvent === 'function') {
@@ -127,11 +131,15 @@ export function defineSandboxedWidgetElement(defaultBridgeOriginRaw?: string): v
         }, resolvedOrigin));
         iframe.setAttribute('sandbox', WIDGET_IFRAME_SANDBOX);
         iframe.setAttribute('title', 'Wingwalk Assistant');
+        iframe.setAttribute('aria-hidden', 'true');
         iframe.style.position = 'fixed';
         iframe.style.right = '18px';
         iframe.style.bottom = '18px';
-        iframe.style.width = '64px';
-        iframe.style.height = '64px';
+        iframe.style.width = '0px';
+        iframe.style.height = '0px';
+        iframe.style.opacity = '0';
+        iframe.style.visibility = 'hidden';
+        iframe.style.pointerEvents = 'none';
         iframe.style.border = 'none';
         iframe.style.zIndex = '2147483647';
         iframe.style.background = 'transparent';

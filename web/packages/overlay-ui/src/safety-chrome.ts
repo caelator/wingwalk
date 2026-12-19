@@ -130,9 +130,10 @@ export class SafetyChromeBar {
           ? 'ww-slot ww-sensor-worktree'
           : 'ww-slot';
 
-    this.targetSlot.textContent = state.workspaceLabel
-      ? `${state.targetLabel} (${state.workspaceLabel})`
-      : state.targetLabel;
+    const ws = state.workspaceLabel?.trim() ?? '';
+    const base = ws && ws !== '.' && ws !== '—' ? ws.split('/').filter(Boolean).pop() || ws : '';
+    this.targetSlot.textContent = base ? `${state.targetLabel} (${base})` : state.targetLabel;
+    this.targetSlot.title = ws && ws !== '.' && ws !== '—' ? `${state.targetLabel} — ${ws}` : state.targetLabel;
     this.targetSlot.className = state.remoteInputActive
       ? 'ww-slot ww-sensor-caution'
       : state.targetLabel.toLowerCase().includes('remote')

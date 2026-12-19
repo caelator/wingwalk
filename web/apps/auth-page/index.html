@@ -19,7 +19,7 @@
     <div id="enrollment" hidden>
       <label>Key name <input id="keyLabel" maxlength="80" autocomplete="off" value="Security Key" /></label>
       <label>One-time enrollment code <input type="password" autocomplete="off" id="bootstrapToken" /></label>
-      <label><input type="checkbox" id="additional" /> Approve with an existing security key instead</label>
+      <label class="ww-check-row"><input type="checkbox" id="additional" /><span>Approve with an existing security key instead</span></label>
     </div>
     <dl id="details" hidden>
       <div><dt>Action</dt><dd id="d-summary">—</dd></div>
@@ -34,6 +34,7 @@
     </dl>
     <button id="actionBtn" type="button" disabled>Verify with Security Key</button>
     <p id="status" role="status" aria-live="polite">Loading verification summary…</p>
+    <a id="returnLink" class="ww-return-link" href="/" hidden>Return to Studio</a>
   </main>
   <script type="module" src="/auth/auth.js"></script>
 </body>
