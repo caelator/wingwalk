@@ -319,6 +319,20 @@ private final class PreflightCompletionBox: @unchecked Sendable {
     }
 }
 
+private func classifySeekableTransportError(
+    _ error: Error,
+    timeoutSeconds: TimeInterval
+) -> SeekableVideoGuardError {
+    if (error as? URLError)?.code == .timedOut {
+        return .timedOut(seconds: timeoutSeconds)
+    }
+    let nsError = error as NSError
+    if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut {
+        return .timedOut(seconds: timeoutSeconds)
+    }
+    return .transportError(error.localizedDescription)
+}
+
 /// Fail-closed HEAD preflight with `BrowserNavigationPolicy`, redirect cap, status check, and timeout enforcement.
 /// Note: callers MUST still fetch media bytes through `SeekableMediaFetcher` so GET/range redirects are guarded too.
 public func preflightSeekableRedirects(
@@ -367,7 +381,7 @@ public func preflightSeekableRedirects(
 
     let completed = completionBox.snapshot()
     if let transportErr = completed.error {
-        return .failure(.transportError(transportErr.localizedDescription))
+        return .failure(classifySeekableTransportError(transportErr, timeoutSeconds: boundedTimeout))
     }
 
     guard let httpResp = completed.response as? HTTPURLResponse else {
@@ -456,6 +470,7 @@ public final class SeekableMediaFetcher: NSObject, URLSessionDataDelegate, @unch
     }
 
     private let lock = NSLock()
+    private let requestTimeout: TimeInterval
     private var states: [Int: TaskState] = [:]
     private var poisonedError: SeekableVideoGuardError?
     private var invalidated = false
@@ -470,6 +485,8 @@ public final class SeekableMediaFetcher: NSObject, URLSessionDataDelegate, @unch
     ) {
         self.policy = policy
         self.maxRedirects = max(0, maxRedirects)
+        let boundedTimeout = max(0.05, requestTimeout)
+        self.requestTimeout = boundedTimeout
         self.onSecurityFailure = onSecurityFailure
         let queue = OperationQueue()
         queue.name = "io.wingwalk.seekable-media-fetcher"
@@ -477,7 +494,7 @@ public final class SeekableMediaFetcher: NSObject, URLSessionDataDelegate, @unch
         self.delegateQueue = queue
         super.init()
         let cfg = RedirectGuardDelegate.makeHardenedEphemeralConfiguration(
-            requestTimeout: max(0.05, requestTimeout),
+            requestTimeout: boundedTimeout,
             resourceTimeout: 0
         )
         self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
@@ -880,7 +897,10 @@ public final class SeekableMediaFetcher: NSObject, URLSessionDataDelegate, @unch
             return
         }
         if let error {
-            finishState(state, result: .failure(.transportError(error.localizedDescription)))
+            finishState(
+                state,
+                result: .failure(classifySeekableTransportError(error, timeoutSeconds: requestTimeout))
+            )
         } else {
             finishState(state, result: .success(()))
         }
