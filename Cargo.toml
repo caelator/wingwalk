@@ -97,3 +97,13 @@ required-features = ["runtime"]
 [[test]]
 name = "v2_security_invariants"
 required-features = ["runtime"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+
+# Fast local optimized builds (no LTO). Shipped binaries use `release`.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
